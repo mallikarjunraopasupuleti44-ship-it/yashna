@@ -68,11 +68,18 @@ py -3.12 -m venv .venv
 
 In a second PowerShell window run `Invoke-RestMethod http://127.0.0.1:8765/health`. The JSON response is `{"status":"ok"}`. Stop the process with Ctrl+C. On Linux substitute `python3.12` for the launcher and `.venv/bin/python` for the environment interpreter.
 
-## Assistant (Phase 3, milestone 1)
+## Assistant (Phase 3, milestones 1–2)
 
-In a normal browser window, the right-hand **Assistant** sidebar connects over a per-launch authenticated local channel to the Python command coordinator. Enter a read-only command such as `What is the page title?` or `Get page title` and select **Run** to read the active authorized normal tab's title (`tab.read_title`), or select **Cancel** while running to abort the request.
+In a normal browser window, the right-hand **Assistant** sidebar connects over a per-launch authenticated local channel to the Python command coordinator. Supported read-only capabilities on the explicitly authorized normal tab are:
 
-Write commands, arbitrary script execution, shell commands, cookie inspection, and private windows are rejected. Private windows omit the Assistant controls and have no AI channel access.
+- `tab.read_title` — read page title (`What is the page title?`)
+- `tab.read_url` — read sanitized HTTP(S) URL without query or fragment (`Get the current URL`)
+- `tab.read_text` — read bounded visible page text (`Read the visible page text`)
+- `tab.read_headings_links` — extract visible headings and sanitized HTTP(S) links (`Extract headings and links`)
+- `tab.read_metadata` — retrieve permitted tab metadata (`Get tab metadata`)
+- `tab.summarize` — multi-step summarization (`Summarize this page`, reading visible text first then summarizing)
+
+The sidebar shows command interpretation, deterministic vs. local Ollama source, per-step execution progress, clarification prompts for ambiguous input, and **Cancel** controls. Write commands, arbitrary script execution, shell commands, password/hidden-field/cookie inspection, and private windows are rejected. Private windows omit the Assistant controls and have no AI channel access.
 
 ## Configuration
 
@@ -80,10 +87,10 @@ Write commands, arbitrary script execution, shell commands, cookie inspection, a
 | --- | --- | --- |
 | YASHNA_PORT | 8765 | 1–65535 |
 | YASHNA_LOG_LEVEL | INFO | INFO, WARNING, ERROR, CRITICAL |
-| YASHNA_OLLAMA_ENABLED | false | true, false |
+| YASHNA_OLLAMA_ENABLED | auto | auto, true, false |
 | YASHNA_OLLAMA_URL | http://127.0.0.1:11434 | Loopback HTTP (`127.0.0.1` or `localhost`) |
-| YASHNA_OLLAMA_MODEL | (empty) | Optional local Ollama model identifier |
-| YASHNA_OLLAMA_TIMEOUT_MS | 3000 | 200-15000 |
+| YASHNA_OLLAMA_MODEL | (auto-select) | Optional local Ollama model override |
+| YASHNA_OLLAMA_TIMEOUT_MS | 20000 | 200-45000 |
 
 Set variables in the launching shell, for example `$env:YASHNA_PORT = "8770"`. The launcher binds IPv4 loopback. An occupied port causes startup to fail. Health reports that this process can serve an HTTP request. Future components will have independent readiness checks.
 

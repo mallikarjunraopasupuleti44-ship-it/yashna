@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import urlparse
 
 HOST = "127.0.0.1"
@@ -51,30 +52,41 @@ def validate_loopback_ollama_url(raw_url: str) -> str:
 @dataclass(frozen=True)
 class LocalAISettings:
     enabled: bool = False
+    mode: Literal["auto", "enabled", "disabled"] = "auto"
     base_url: str = DEFAULT_OLLAMA_URL
     model: str = ""
-    timeout_ms: int = 3000
+    timeout_ms: int = 20000
 
     @classmethod
     def from_env(cls) -> "LocalAISettings":
-        enabled_raw = os.getenv("YASHNA_OLLAMA_ENABLED", "false").strip().lower()
-        if enabled_raw not in {"true", "false", "1", "0"}:
-            raise ValueError("YASHNA_OLLAMA_ENABLED must be true or false")
-        enabled = enabled_raw in {"true", "1"}
+        enabled_raw = os.getenv("YASHNA_OLLAMA_ENABLED", "auto").strip().lower()
+        if enabled_raw not in {"auto", "true", "false", "1", "0"}:
+            raise ValueError("YASHNA_OLLAMA_ENABLED must be auto, true, or false")
+        if enabled_raw in {"false", "0"}:
+            mode: Literal["auto", "enabled", "disabled"] = "disabled"
+            enabled = False
+        elif enabled_raw in {"true", "1"}:
+            mode = "enabled"
+            enabled = True
+        else:
+            mode = "auto"
+            enabled = True
+
         base_url = validate_loopback_ollama_url(
             os.getenv("YASHNA_OLLAMA_URL", DEFAULT_OLLAMA_URL)
         )
         model = os.getenv("YASHNA_OLLAMA_MODEL", "").strip()
         if len(model) > 128 or any(ord(ch) < 32 for ch in model):
             raise ValueError("Invalid YASHNA_OLLAMA_MODEL")
-        raw_timeout = os.getenv("YASHNA_OLLAMA_TIMEOUT_MS", "3000").strip()
+        raw_timeout = os.getenv("YASHNA_OLLAMA_TIMEOUT_MS", "20000").strip()
         if not raw_timeout.isascii() or not raw_timeout.isdigit():
             raise ValueError("YASHNA_OLLAMA_TIMEOUT_MS must be an integer")
         timeout_ms = int(raw_timeout)
-        if not 200 <= timeout_ms <= 15000:
-            raise ValueError("YASHNA_OLLAMA_TIMEOUT_MS must be between 200 and 15000")
+        if not 200 <= timeout_ms <= 45000:
+            raise ValueError("YASHNA_OLLAMA_TIMEOUT_MS must be between 200 and 45000")
         return cls(
             enabled=enabled,
+            mode=mode,
             base_url=base_url,
             model=model,
             timeout_ms=timeout_ms,

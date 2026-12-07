@@ -6,6 +6,7 @@ import type {
   TabCommand,
   TabState,
   AssistantCommandResult,
+  LocalModelStatus,
 } from "./contract";
 const isPrivate = document.body.classList.contains("private");
 const TERMINAL_STATES = new Set([
@@ -89,11 +90,11 @@ function Shell() {
             <button
               key={tab.id}
               aria-pressed={tab.id === state.active}
-              title={tab.title || tab.url || "New tab"}
+              title={tab.title || tab.url || "Blank tab"}
               onClick={() => command("select", tab.id)}
             >
               {tab.loading ? "… " : ""}
-              {tab.title || tab.url || "New tab"}
+              {tab.title || tab.url || "Blank tab"}
             </button>
           ))}
         </div>
@@ -128,6 +129,7 @@ function Shell() {
           state={active}
           backend={state.backend}
           assistantReady={Boolean(state.assistantReady)}
+          localModel={state.localModel}
           assistant={state.assistant ?? null}
           shellError={shellError}
         />
@@ -141,12 +143,14 @@ function Toolbar({
   state,
   backend,
   assistantReady,
+  localModel,
   assistant,
   shellError,
 }: {
   state: TabState;
   backend: string;
   assistantReady: boolean;
+  localModel?: LocalModelStatus;
   assistant: AssistantCommandResult | null;
   shellError: string;
 }) {
@@ -217,6 +221,7 @@ function Toolbar({
             tabId={state.id}
             backend={backend}
             assistantReady={assistantReady}
+            localModel={localModel}
             assistant={assistant}
           />
         )}
@@ -229,11 +234,13 @@ function AssistantSidebar({
   tabId,
   backend,
   assistantReady,
+  localModel,
   assistant,
 }: {
   tabId: string;
   backend: string;
   assistantReady: boolean;
+  localModel?: LocalModelStatus;
   assistant: AssistantCommandResult | null;
 }) {
   const [instruction, setInstruction] = useState("");
@@ -277,19 +284,24 @@ function AssistantSidebar({
     }
   }
 
-  const titleOutput =
-    displayed?.output &&
-    typeof displayed.output === "object" &&
-    "title" in displayed.output
-      ? (displayed.output as { title?: unknown; is_blank?: unknown })
+  const out =
+    displayed?.output && typeof displayed.output === "object"
+      ? (displayed.output as Record<string, unknown>)
       : null;
+
+  const usesModel =
+    displayed?.intent_source === "local_model" ||
+    out?.summary_source === "local_model" ||
+    Boolean(displayed?.model_name);
 
   return (
     <section aria-label="Assistant">
       <h2>Assistant</h2>
       <p className="assistant-status">
         {assistantReady
-          ? "Authenticated channel ready"
+          ? localModel?.enabled
+            ? `Authenticated channel ready · Local AI (${localModel.modelName || localModel.provider})`
+            : "Authenticated channel ready · Deterministic mode"
           : backend === "Online"
             ? "Connecting channel…"
             : `Backend ${backend.toLowerCase()}`}
@@ -297,7 +309,7 @@ function AssistantSidebar({
       <form className="assistant-form" onSubmit={runCommand}>
         <input
           aria-label="Assistant command"
-          placeholder="Ask e.g. What is the page title?"
+          placeholder="Ask e.g. Summarize this page"
           value={instruction}
           onChange={(e) => setInstruction(e.target.value)}
         />
@@ -329,27 +341,153 @@ function AssistantSidebar({
               ? ` · ${displayed.duration_ms} ms`
               : ""}
           </p>
-          {titleOutput && (
-            <p className="assistant-output">
-              Page title (untrusted):{" "}
-              <span>
-                {titleOutput.is_blank
-                  ? "(Blank page — no title)"
-                  : String(titleOutput.title ?? "")}
-              </span>
+          {displayed.intent_source && (
+            <p className="assistant-source">
+              {usesModel
+                ? `Source: Local model (${displayed.model_name || String(out?.model_name || "ollama")})`
+                : "Source: Deterministic fast path"}
             </p>
           )}
+          {displayed.interpretation && (
+            <p className="assistant-interpretation">
+              Plan: {displayed.interpretation}
+            </p>
+          )}
+          {Array.isArray(displayed.steps) && displayed.steps.length > 0 && (
+            <ul className="assistant-steps" aria-label="Plan steps">
+              {displayed.steps.map((step) => (
+                <li key={step.step_id}>
+                  <span>{step.step_id}</span> · <span>{step.capability}</span> ·{" "}
+                  <strong>{step.state}</strong>
+                  {typeof step.duration_ms === "number"
+                    ? ` (${step.duration_ms} ms)`
+                    : ""}
+                </li>
+              ))}
+            </ul>
+          )}
+          {out && <AssistantOutputView output={out} />}
           {displayed.error && (
             <p className="assistant-error" data-assistant-error="true">
               {displayed.error.message}
             </p>
           )}
           {displayed.clarification && (
-            <p className="assistant-clarification">{displayed.clarification}</p>
+            <p className="assistant-clarification">
+              Clarification: {displayed.clarification}
+            </p>
           )}
         </div>
       )}
     </section>
+  );
+}
+function AssistantOutputView({ output }: { output: Record<string, unknown> }) {
+  const stepOutputs =
+    output.step_outputs && typeof output.step_outputs === "object"
+      ? Object.values(
+          output.step_outputs as Record<string, Record<string, unknown>>,
+        )
+      : [output];
+
+  return (
+    <div className="assistant-output">
+      {stepOutputs.map((item, idx) => {
+        if (!item || typeof item !== "object") return null;
+        return (
+          <div key={idx} className="assistant-output-block">
+            {"title" in item &&
+              !("summary" in item) &&
+              !("loading" in item) &&
+              !("text" in item) && (
+                <p>
+                  Page title (untrusted):{" "}
+                  <span>
+                    {item.is_blank
+                      ? "(Blank page — no title)"
+                      : String(item.title ?? "")}
+                  </span>
+                </p>
+              )}
+            {"sanitized_url" in item &&
+              !("text" in item) &&
+              !("summary" in item) &&
+              !("loading" in item) && (
+                <p>
+                  URL (untrusted):{" "}
+                  <span>
+                    {item.is_blank
+                      ? "(Blank tab)"
+                      : String(item.sanitized_url ?? "")}
+                  </span>
+                </p>
+              )}
+            {"text" in item && (
+              <p>
+                Visible text ({String(item.char_count ?? 0)} chars, untrusted):{" "}
+                <span>{String(item.text || "(Empty page)")}</span>
+              </p>
+            )}
+            {"loading" in item && (
+              <p>
+                Metadata (untrusted):{" "}
+                <span>
+                  {String(item.title || "(Untitled)")} ·{" "}
+                  {String(item.sanitized_url || "(Blank)")} ·{" "}
+                  {item.loading ? "loading" : "idle"} · back:{" "}
+                  {item.can_go_back ? "yes" : "no"} · forward:{" "}
+                  {item.can_go_forward ? "yes" : "no"}
+                </span>
+              </p>
+            )}
+            {"headings" in item && Array.isArray(item.headings) && (
+              <div>
+                <p>Headings ({item.headings.length}, untrusted):</p>
+                <ul>
+                  {(item.headings as { level?: number; text?: string }[])
+                    .slice(0, 8)
+                    .map((h, i) => (
+                      <li key={i}>
+                        H{h.level}: {h.text}
+                      </li>
+                    ))}
+                </ul>
+              </div>
+            )}
+            {"links" in item && Array.isArray(item.links) && (
+              <div>
+                <p>Links ({item.links.length}, untrusted):</p>
+                <ul>
+                  {(item.links as { text?: string; sanitized_url?: string }[])
+                    .slice(0, 8)
+                    .map((l, i) => (
+                      <li key={i}>
+                        {l.text || "(Link)"} → {l.sanitized_url}
+                      </li>
+                    ))}
+                </ul>
+              </div>
+            )}
+            {"summary" in item && (
+              <div>
+                <p>
+                  Summary ({String(item.summary_source || "deterministic")},
+                  untrusted): <span>{String(item.summary ?? "")}</span>
+                </p>
+                {Array.isArray(item.key_points) &&
+                  item.key_points.length > 0 && (
+                    <ul>
+                      {(item.key_points as string[]).map((pt, i) => (
+                        <li key={i}>{pt}</li>
+                      ))}
+                    </ul>
+                  )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 createRoot(document.getElementById("root")!).render(<Shell />);

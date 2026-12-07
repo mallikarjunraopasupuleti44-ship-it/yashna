@@ -6,6 +6,31 @@ import path from "node:path";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 
+async function pressShortcut(
+  app: Awaited<ReturnType<typeof electron.launch>>,
+  page: import("@playwright/test").Page,
+  keyCode: string,
+  modifiers: ("control" | "shift" | "alt" | "meta")[],
+) {
+  const targetUrl = page.url();
+  await app.evaluate(
+    ({ BrowserWindow }, { targetUrl, keyCode, modifiers }) => {
+      const win =
+        BrowserWindow.getAllWindows().find(
+          (w) => w.webContents.getURL() === targetUrl,
+        ) ??
+        BrowserWindow.getFocusedWindow() ??
+        BrowserWindow.getAllWindows()[0];
+      win?.webContents.sendInputEvent({
+        type: "keyDown",
+        keyCode,
+        modifiers,
+      });
+    },
+    { targetUrl, keyCode, modifiers },
+  );
+}
+
 test("navigate, use history, retain a persistent login cookie after restart", async () => {
   test.setTimeout(60000);
   const profile = await mkdtemp(path.join(tmpdir(), "yashna-test-"));
@@ -60,7 +85,7 @@ test("navigate, use history, retain a persistent login cookie after restart", as
     expect(isolation).toEqual(["undefined", "undefined", "undefined"]);
     // Drive native shortcuts, then target the hidden tab through trusted chrome.
     const first = (await shell.evaluate(() => window.yashna.state())).active;
-    await address.press("Control+t");
+    await pressShortcut(app, shell, "t", ["control"]);
     await expect(shell.locator(".strip button")).toHaveCount(2);
     await expect(address).toHaveValue("");
     await shell.evaluate(
@@ -72,7 +97,7 @@ test("navigate, use history, retain a persistent login cookie after restart", as
       shell.getByRole("button", { name: "Back", exact: true }),
     ).toBeDisabled();
     await shell.getByRole("button", { name: "Move tab left" }).click();
-    await address.press("Control+Tab");
+    await pressShortcut(app, shell, "Tab", ["control"]);
     await expect(address).toHaveValue(origin + "/background");
     await app.evaluate(
       ({ webContents }, url) =>
@@ -85,7 +110,7 @@ test("navigate, use history, retain a persistent login cookie after restart", as
     await expect(shell.getByRole("alert")).toContainText("Reload");
     await shell.getByRole("button", { name: "Reload" }).click();
     await expect(shell.getByRole("alert")).toBeEmpty();
-    await address.press("Control+w");
+    await pressShortcut(app, shell, "w", ["control"]);
     await expect(shell.locator(".strip button")).toHaveCount(1);
     await expect(address).toHaveValue("");
     expect(
@@ -254,6 +279,7 @@ test("restart restores tab IDs and selection, loading the inactive site only on 
     await addr.fill(site);
     await addr.press("Enter");
     await expect(addr).toHaveValue(site);
+    await expect.poll(() => visits).toBeGreaterThan(0);
     await chrome.getByRole("button", { name: "New tab", exact: true }).click();
     const popup = app.waitForEvent("window");
     await chrome.getByRole("button", { name: "History & bookmarks" }).click();
@@ -335,9 +361,7 @@ test("private tabs share only their window's cookies and site storage and cannot
   }
   async function openPrivate(shell: import("@playwright/test").Page) {
     const created = app!.waitForEvent("window");
-    await shell
-      .getByRole("textbox", { name: "Address" })
-      .press("Control+Shift+n");
+    await pressShortcut(app!, shell, "N", ["control", "shift"]);
     const window = await created;
     await expect(
       window.getByRole("heading", { name: "Private browsing" }),
@@ -400,7 +424,14 @@ test("private tabs share only their window's cookies and site storage and cannot
     await expect(
       normal.getByRole("textbox", { name: "Address" }),
     ).toBeVisible();
-    expect(app.windows()).toHaveLength(1);
+    expect(
+      await app.evaluate(
+        ({ BrowserWindow }) => BrowserWindow.getAllWindows().length,
+      ),
+    ).toBe(1);
+    expect(app.windows().some((w) => w.url().endsWith("/private.html"))).toBe(
+      false,
+    );
     expect(
       (await normal.evaluate(() => window.yashna.state())).tabs.map(
         (t) => t.id,
@@ -500,6 +531,140 @@ test("assistant reads the page title of an authorized normal tab and rejects pri
         privTabId,
       ),
     ).rejects.toThrow();
+  } finally {
+    await app?.close();
+    server.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("assistant executes read-only capabilities and multi-step summary while excluding passwords, cookies and hidden fields", async () => {
+  test.setTimeout(60000);
+  const profile = await mkdtemp(path.join(tmpdir(), "yashna-m2-"));
+  const server = createServer((_req, res) => {
+    res.setHeader(
+      "Set-Cookie",
+      "secret_cookie=should_never_leak; Path=/; Max-Age=3600",
+    );
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<!doctype html>
+      <html>
+        <head><title>YASHNA Milestone 2 Fixture</title></head>
+        <body>
+          <h1>Main Architecture</h1>
+          <h2>Security Controls</h2>
+          <p>Visible paragraph explaining local privacy isolation. Credentials remain inside Chromium.</p>
+          <input type="password" value="super-secret-password-999" />
+          <input type="hidden" value="csrf-secret-token-888" />
+          <div hidden>HIDDEN_PROMPT_INJECTION_SECRET</div>
+          <div style="display:none">DISPLAY_NONE_SECRET</div>
+          <div aria-hidden="true">ARIA_HIDDEN_SECRET</div>
+          <a href="https://example.org/docs?token=secret#frag">Reference Docs</a>
+          <a href="javascript:alert(1)">Bad Script Link</a>
+        </body>
+      </html>`);
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    app = await electron.launch({
+      args: [".", "--user-data-dir=" + profile],
+      chromiumSandbox: true,
+    });
+    const shell = await app.firstWindow();
+    await expect(shell.getByRole("status")).toContainText("Online");
+    await expect(shell.getByText(/Authenticated channel ready/)).toBeVisible();
+
+    const address = shell.getByRole("textbox", { name: "Address" });
+    await address.fill(origin + "/article?token=query_secret#frag_secret");
+    await address.press("Enter");
+    await expect
+      .poll(() =>
+        app!.evaluate(({ webContents }) =>
+          webContents.getAllWebContents().map((w) => w.getTitle()),
+        ),
+      )
+      .toContain("YASHNA Milestone 2 Fixture");
+
+    const cmdInput = shell.getByLabel("Assistant command");
+    const runBtn = shell.getByRole("button", { name: "Run", exact: true });
+
+    // 1. Read sanitized URL (query/fragment stripped)
+    await cmdInput.fill("Get the current URL");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-meta")).toContainText(
+      "tab.read_url",
+    );
+    await expect(shell.locator(".assistant-output")).toContainText(
+      origin + "/article",
+    );
+    await expect(shell.locator(".assistant-output")).not.toContainText(
+      "query_secret",
+    );
+
+    // 2. Extract headings and sanitized links (excludes javascript: links & query tokens)
+    await cmdInput.fill("Extract headings and links");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-meta")).toContainText(
+      "tab.read_headings_links",
+    );
+    await expect(shell.locator(".assistant-output")).toContainText(
+      "H1: Main Architecture",
+    );
+    await expect(shell.locator(".assistant-output")).toContainText(
+      "https://example.org/docs",
+    );
+    await expect(shell.locator(".assistant-output")).not.toContainText(
+      "Bad Script Link",
+    );
+    await expect(shell.locator(".assistant-output")).not.toContainText(
+      "token=secret",
+    );
+
+    // 3. Read visible text (excludes passwords, cookies, and hidden DOM text)
+    await cmdInput.fill("Read the visible page text");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-meta")).toContainText(
+      "tab.read_text",
+    );
+    await expect(shell.locator(".assistant-output")).toContainText(
+      "Visible paragraph explaining local privacy isolation.",
+    );
+    for (const secret of [
+      "super-secret-password-999",
+      "csrf-secret-token-888",
+      "HIDDEN_PROMPT_INJECTION_SECRET",
+      "DISPLAY_NONE_SECRET",
+      "ARIA_HIDDEN_SECRET",
+      "secret_cookie",
+    ]) {
+      await expect(shell.locator(".assistant-output")).not.toContainText(
+        secret,
+      );
+    }
+
+    // 4. Multi-step deterministic summarization (read_text -> summarize)
+    await cmdInput.fill("Summarize this page");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-meta")).toContainText("COMPLETED");
+    await expect(shell.locator(".assistant-steps")).toContainText(
+      "tab.read_text",
+    );
+    await expect(shell.locator(".assistant-steps")).toContainText(
+      "tab.summarize",
+    );
+    await expect(shell.locator(".assistant-output")).toContainText(
+      /privacy|isolation|credentials/i,
+    );
+
+    // 5. Ambiguous command yields clarification
+    await cmdInput.fill("check this");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-meta")).toContainText("REJECTED");
+    await expect(shell.locator(".assistant-clarification")).toContainText(
+      "Clarification:",
+    );
   } finally {
     await app?.close();
     server.close();

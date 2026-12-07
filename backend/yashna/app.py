@@ -9,9 +9,11 @@ from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .ai.provider import (
+    AutoDiscoveryLocalModelProvider,
     DisabledLocalModelProvider,
     LocalModelProvider,
     OllamaLocalModelProvider,
+    describe_provider_status,
 )
 from .auth import (
     ChannelForbiddenError,
@@ -46,6 +48,7 @@ class ChannelStatus(BaseModel):
     capabilities: list[str]
     local_model_provider: str
     local_model_enabled: bool
+    local_model_name: str | None = None
 
 
 def _build_local_model() -> LocalModelProvider:
@@ -53,14 +56,20 @@ def _build_local_model() -> LocalModelProvider:
         ai_cfg = LocalAISettings.from_env()
     except ValueError:
         return DisabledLocalModelProvider()
-    if ai_cfg.enabled and ai_cfg.model:
+    if ai_cfg.mode == "disabled":
+        return DisabledLocalModelProvider()
+    if ai_cfg.mode == "enabled":
         return OllamaLocalModelProvider(
             model=ai_cfg.model,
             base_url=ai_cfg.base_url,
             enabled=True,
             default_timeout_ms=ai_cfg.timeout_ms,
         )
-    return DisabledLocalModelProvider()
+    return AutoDiscoveryLocalModelProvider(
+        model=ai_cfg.model,
+        base_url=ai_cfg.base_url,
+        default_timeout_ms=ai_cfg.timeout_ms,
+    )
 
 
 def create_app(
@@ -76,6 +85,7 @@ def create_app(
         registry=registry,
         recognizer=IntentRecognizer(registry=registry, local_model=model_provider),
         dispatcher=HttpBrokerDispatcher(),
+        local_model=model_provider,
     )
 
     @asynccontextmanager
@@ -129,7 +139,14 @@ def create_app(
             capabilities=active_coordinator.registry.list_names(),
             local_model_provider=model_provider.provider_name,
             local_model_enabled=model_provider.enabled,
+            local_model_name=model_provider.model_name,
         )
+
+    @app.get("/v1/ai/status")
+    async def ai_status(
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return describe_provider_status(model_provider)
 
     @app.post("/v1/commands", response_model=CommandResult)
     async def submit_command(
@@ -236,6 +253,8 @@ def create_app(
                     "description": tool.description,
                     "effect_class": tool.effect_class.value,
                     "allowed_scopes": sorted(tool.allowed_scopes),
+                    "requires_broker": tool.requires_broker,
+                    "expected_output": tool.output_model.__name__,
                     "default_deadline_ms": tool.default_deadline_ms,
                     "max_deadline_ms": tool.max_deadline_ms,
                 }

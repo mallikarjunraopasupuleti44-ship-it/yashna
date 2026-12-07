@@ -14,26 +14,20 @@ interface CoordinatorState extends AssistantCommandResult {
   pending_action?: BrokerActionRequest | null;
 }
 
+export interface BrokerExecutor {
+  execute(
+    action: BrokerActionRequest,
+    signal?: AbortSignal,
+  ): BrokerActionResult | Promise<BrokerActionResult>;
+}
+
 export class AssistantClient {
   private channel: BackendChannel | null = null;
-  private broker: {
-    execute(
-      action: BrokerActionRequest,
-      signal?: AbortSignal,
-    ): BrokerActionResult;
-  } | null = null;
+  private broker: BrokerExecutor | null = null;
   private activeControllers = new Map<string, AbortController>();
   private handledActions = new Set<string>();
 
-  setChannel(
-    channel: BackendChannel | null,
-    broker: {
-      execute(
-        action: BrokerActionRequest,
-        signal?: AbortSignal,
-      ): BrokerActionResult;
-    } | null,
-  ) {
+  setChannel(channel: BackendChannel | null, broker: BrokerExecutor | null) {
     this.channel = channel;
     this.broker = broker;
   }
@@ -42,12 +36,16 @@ export class AssistantClient {
     return Boolean(this.channel && this.broker);
   }
 
+  get localModel() {
+    return this.channel?.localModel;
+  }
+
   async run(
     instruction: string,
     authorizedTabId: string,
     executionScope: "normal" | "private" | "unknown",
     onUpdate: (result: AssistantCommandResult) => void,
-    deadlineMs = 5000,
+    deadlineMs = 25000,
   ): Promise<AssistantCommandResult> {
     if (!this.channel || !this.broker)
       throw Error("Local AI backend channel is unavailable.");
@@ -120,13 +118,28 @@ export class AssistantClient {
               ) {
                 const pending = snapshot.pending_action;
                 this.handledActions.add(pending.action_id);
-                const actionResult = broker.execute(pending, controller.signal);
-                void this.submitActionResult(
-                  channel,
-                  snapshot.command_id,
-                  pending.action_id,
-                  actionResult,
-                );
+                void Promise.resolve(broker.execute(pending, controller.signal))
+                  .then((actionResult) =>
+                    this.submitActionResult(
+                      channel,
+                      snapshot.command_id,
+                      pending.action_id,
+                      actionResult,
+                    ),
+                  )
+                  .catch(() =>
+                    this.submitActionResult(
+                      channel,
+                      snapshot.command_id,
+                      pending.action_id,
+                      {
+                        action_id: pending.action_id,
+                        ok: false,
+                        error_code: "BROKER_ERROR",
+                        error_message: "Browser tab inspection failed.",
+                      },
+                    ),
+                  );
               }
               if (TERMINAL.has(snapshot.state)) {
                 return stripInternal(snapshot);

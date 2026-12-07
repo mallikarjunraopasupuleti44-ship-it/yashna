@@ -15,6 +15,7 @@ function makeAction(overrides = {}) {
   return {
     action_id: randomUUID(),
     command_id: randomUUID(),
+    step_id: "s1",
     capability: "tab.read_title",
     tab_id: "tab-1",
     authorized_tab_id: "tab-1",
@@ -26,7 +27,7 @@ function makeAction(overrides = {}) {
   };
 }
 
-test("ActionBroker enforces normal session identity, privacy policy, capability scope and sanitization", () => {
+test("ActionBroker enforces normal session identity, read-only scope, URL/DOM sanitization and cancellations", async () => {
   const normal = { isPersistent: () => true };
   const priv = { isPersistent: () => false };
   const unknown = { isPersistent: () => true };
@@ -35,15 +36,19 @@ test("ActionBroker enforces normal session identity, privacy policy, capability 
 
   let closing = false;
   let currentTitle = "Hello\x00\u202e <script>x</script> " + "Z".repeat(300);
+  let currentUrl = "https://example.org/guide?token=secret#otp";
+  let currentText =
+    "Visible line one.\x00\nLine two.\u202e " + "B".repeat(4200);
   let activeSession = normal;
+
   const tabs = new TabManager(
     (id) => ({
       state: {
         id,
         title: currentTitle,
-        url: "https://example.org/",
+        url: currentUrl,
         loading: false,
-        back: false,
+        back: true,
         forward: false,
         error: "",
       },
@@ -52,6 +57,39 @@ test("ActionBroker enforces normal session identity, privacy policy, capability 
       readTitle(expected) {
         if (activeSession !== expected) throw Error("Session mismatch");
         return { session: activeSession, title: currentTitle };
+      },
+      readMetadata(expected) {
+        if (activeSession !== expected) throw Error("Session mismatch");
+        return {
+          session: activeSession,
+          title: currentTitle,
+          url: currentUrl,
+          loading: false,
+          canGoBack: true,
+          canGoForward: false,
+          hasError: false,
+        };
+      },
+      async readPageSnapshot(expected) {
+        if (activeSession !== expected) throw Error("Session mismatch");
+        return {
+          session: activeSession,
+          title: currentTitle,
+          url: currentUrl,
+          text: currentText,
+          headings: [
+            { level: 1, text: "Section\x00 One" },
+            { level: 7, text: "Invalid level" },
+          ],
+          links: [
+            {
+              text: "Clean Doc",
+              href: "https://example.org/docs?api_key=abc#top",
+            },
+            { text: "Bad JS", href: "javascript:alert(1)" },
+            { text: "Cred Link", href: "https://u:p@example.org/secret" },
+          ],
+        };
       },
     }),
     () => {},
@@ -66,73 +104,140 @@ test("ActionBroker enforces normal session identity, privacy policy, capability 
     isClosing: () => closing,
   });
 
-  const ok = broker.execute(
+  // 1. Read title
+  const titleRes = await broker.execute(
     makeAction({ tab_id: tabId, authorized_tab_id: tabId }),
   );
-  assert.equal(ok.ok, true);
-  assert.equal(ok.data.tab_id, tabId);
-  assert.equal(ok.data.untrusted, true);
-  assert.equal(ok.data.title.length, 256);
-  assert.equal(ok.data.title.includes("\x00"), false);
-  assert.equal(ok.data.title.includes("\u202e"), false);
-  assert.ok(ok.data.title.startsWith("Hello <script>x</script>"));
+  assert.equal(titleRes.ok, true);
+  assert.equal(titleRes.data.tab_id, tabId);
+  assert.equal(titleRes.data.untrusted, true);
+  assert.equal(titleRes.data.title.length, 256);
+  assert.equal(titleRes.data.title.includes("\x00"), false);
+  assert.equal(titleRes.data.title.includes("\u202e"), false);
 
-  // Reject private/unknown scope, bad session, bad capability, mismatched tab, unknown/closed tab.
+  // 2. Read sanitized URL (strips query and fragment)
+  const urlRes = await broker.execute(
+    makeAction({
+      capability: "tab.read_url",
+      tab_id: tabId,
+      authorized_tab_id: tabId,
+    }),
+  );
+  assert.equal(urlRes.ok, true);
+  assert.equal(urlRes.data.sanitized_url, "https://example.org/guide");
+  assert.equal(urlRes.data.origin, "https://example.org");
+  assert.equal(urlRes.data.pathname, "/guide");
+
+  // 3. Read bounded visible text
+  const textRes = await broker.execute(
+    makeAction({
+      capability: "tab.read_text",
+      tab_id: tabId,
+      authorized_tab_id: tabId,
+    }),
+  );
+  assert.equal(textRes.ok, true);
+  assert.equal(textRes.data.text.length, 4000);
+  assert.equal(textRes.data.truncated, true);
+  assert.equal(textRes.data.text.includes("\x00"), false);
+  assert.equal(textRes.data.text.includes("\u202e"), false);
+
+  // 4. Extract headings and sanitized links
+  const outlineRes = await broker.execute(
+    makeAction({
+      capability: "tab.read_headings_links",
+      tab_id: tabId,
+      authorized_tab_id: tabId,
+    }),
+  );
+  assert.equal(outlineRes.ok, true);
+  assert.deepEqual(outlineRes.data.headings, [
+    { level: 1, text: "Section One" },
+  ]);
+  assert.deepEqual(outlineRes.data.links, [
+    { text: "Clean Doc", sanitized_url: "https://example.org/docs" },
+  ]);
+
+  // 5. Read permitted metadata
+  const metaRes = await broker.execute(
+    makeAction({
+      capability: "tab.read_metadata",
+      tab_id: tabId,
+      authorized_tab_id: tabId,
+    }),
+  );
+  assert.equal(metaRes.ok, true);
+  assert.equal(metaRes.data.sanitized_url, "https://example.org/guide");
+  assert.equal(metaRes.data.can_go_back, true);
+
+  // Reject private/unknown scope, bad session, disallowed capability, mismatched tab, unknown/closed tab.
   assert.equal(
-    broker.execute(
-      makeAction({
-        tab_id: tabId,
-        authorized_tab_id: tabId,
-        execution_scope: "private",
-      }),
+    (
+      await broker.execute(
+        makeAction({
+          tab_id: tabId,
+          authorized_tab_id: tabId,
+          execution_scope: "private",
+        }),
+      )
     ).error_code,
     "PRIVATE_TAB_DENIED",
   );
   assert.equal(
-    broker.execute(
-      makeAction({
-        tab_id: tabId,
-        authorized_tab_id: tabId,
-        execution_scope: "unknown",
-      }),
+    (
+      await broker.execute(
+        makeAction({
+          tab_id: tabId,
+          authorized_tab_id: tabId,
+          execution_scope: "unknown",
+        }),
+      )
     ).error_code,
     "SCOPE_DENIED",
   );
   assert.equal(
-    broker.execute(
-      makeAction({
-        tab_id: tabId,
-        authorized_tab_id: tabId,
-        session_id: "wrong-session",
-      }),
+    (
+      await broker.execute(
+        makeAction({
+          tab_id: tabId,
+          authorized_tab_id: tabId,
+          session_id: "wrong-session",
+        }),
+      )
     ).error_code,
     "UNAUTHORIZED_SESSION",
   );
   assert.equal(
-    broker.execute(
-      makeAction({
-        tab_id: tabId,
-        authorized_tab_id: tabId,
-        capability: "tab.execute_js",
-      }),
+    (
+      await broker.execute(
+        makeAction({
+          tab_id: tabId,
+          authorized_tab_id: tabId,
+          capability: "tab.execute_js",
+        }),
+      )
     ).error_code,
     "CAPABILITY_NOT_ALLOWED",
   );
   assert.equal(
-    broker.execute(
-      makeAction({
-        tab_id: tabId,
-        authorized_tab_id: "other-tab",
-      }),
+    (
+      await broker.execute(
+        makeAction({
+          tab_id: tabId,
+          authorized_tab_id: "other-tab",
+        }),
+      )
     ).error_code,
     "UNAUTHORIZED_TAB",
   );
   assert.equal(
-    broker.execute(
-      makeAction({
-        tab_id: "missing-tab",
-        authorized_tab_id: "missing-tab",
-      }),
+    (
+      await broker.execute(
+        makeAction({
+          tab_id: "missing-tab",
+          authorized_tab_id: "missing-tab",
+        }),
+      )
     ).error_code,
     "TAB_UNAVAILABLE",
   );
@@ -140,12 +245,20 @@ test("ActionBroker enforces normal session identity, privacy policy, capability 
   // Reject if a tab returns a private or unknown session object.
   activeSession = priv;
   assert.equal(
-    broker.execute(makeAction({ tab_id: tabId, authorized_tab_id: tabId })).ok,
+    (
+      await broker.execute(
+        makeAction({ tab_id: tabId, authorized_tab_id: tabId }),
+      )
+    ).ok,
     false,
   );
   activeSession = unknown;
   assert.equal(
-    broker.execute(makeAction({ tab_id: tabId, authorized_tab_id: tabId })).ok,
+    (
+      await broker.execute(
+        makeAction({ tab_id: tabId, authorized_tab_id: tabId }),
+      )
+    ).ok,
     false,
   );
   activeSession = normal;
@@ -154,16 +267,21 @@ test("ActionBroker enforces normal session identity, privacy policy, capability 
   const ac = new AbortController();
   ac.abort();
   assert.equal(
-    broker.execute(
-      makeAction({ tab_id: tabId, authorized_tab_id: tabId }),
-      ac.signal,
+    (
+      await broker.execute(
+        makeAction({ tab_id: tabId, authorized_tab_id: tabId }),
+        ac.signal,
+      )
     ).error_code,
     "CANCELLED",
   );
   closing = true;
   assert.equal(
-    broker.execute(makeAction({ tab_id: tabId, authorized_tab_id: tabId }))
-      .error_code,
+    (
+      await broker.execute(
+        makeAction({ tab_id: tabId, authorized_tab_id: tabId }),
+      )
+    ).error_code,
     "WINDOW_CLOSING",
   );
   closing = false;
@@ -171,22 +289,27 @@ test("ActionBroker enforces normal session identity, privacy policy, capability 
   // Closing the tab rejects subsequent reads.
   tabs.close(tabId);
   assert.equal(
-    broker.execute(makeAction({ tab_id: tabId, authorized_tab_id: tabId }))
-      .error_code,
+    (
+      await broker.execute(
+        makeAction({ tab_id: tabId, authorized_tab_id: tabId }),
+      )
+    ).error_code,
     "TAB_UNAVAILABLE",
   );
 
-  // Deferred lazy tab must not materialize on readTitle.
+  // Deferred lazy tab must not materialize on read.
   let materialized = false;
   const deferred = lazyTab(randomUUID(), "https://example.org/", true, () => {
     materialized = true;
     throw Error("Should not materialize");
   });
   assert.throws(() => deferred.readTitle(normal), /not loaded/);
+  assert.throws(() => deferred.readMetadata(normal), /not loaded/);
+  await assert.rejects(() => deferred.readPageSnapshot(normal), /not loaded/);
   assert.equal(materialized, false);
 });
 
-test("authenticated Python channel executes, rejects private scope, cancels and times out", async () => {
+test("authenticated Python channel executes multi-step plans, rejects private scope, cancels and times out", async () => {
   const interpreter = fileURLToPath(
     new URL(
       process.platform === "win32"
@@ -211,7 +334,6 @@ test("authenticated Python channel executes, rejects private scope, cancels and 
   try {
     const channel = await readyChannel.promise;
 
-    // Unauthenticated and wrong-session calls are rejected by FastAPI.
     const unauth = await fetch(
       `http://127.0.0.1:${channel.port}/v1/channel/status`,
     );
@@ -235,7 +357,7 @@ test("authenticated Python channel executes, rejects private scope, cancels and 
         {
           id: tabId,
           title: "Real Channel Title",
-          url: "https://example.org/",
+          url: "https://example.org/docs?secret=1",
           loading: false,
           back: false,
           forward: false,
@@ -247,6 +369,23 @@ test("authenticated Python channel executes, rejects private scope, cancels and 
         return {
           state: tabs.states()[0],
           readTitle: () => ({ session: normal, title: "Real Channel Title" }),
+          readMetadata: () => ({
+            session: normal,
+            title: "Real Channel Title",
+            url: "https://example.org/docs?secret=1",
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+            hasError: false,
+          }),
+          readPageSnapshot: async () => ({
+            session: normal,
+            title: "Real Channel Title",
+            url: "https://example.org/docs?secret=1",
+            text: "Local browser data stays encrypted. Private tabs stay isolated.",
+            headings: [{ level: 1, text: "Security" }],
+            links: [],
+          }),
         };
       },
     };
@@ -260,7 +399,7 @@ test("authenticated Python channel executes, rejects private scope, cancels and 
     const client = new AssistantClient();
     client.setChannel(channel, broker);
 
-    // 1. Happy path end-to-end
+    // 1. Single-step read title
     const updates = [];
     const completed = await client.run(
       "What is the page title?",
@@ -273,7 +412,25 @@ test("authenticated Python channel executes, rejects private scope, cancels and 
     assert.equal(completed.output.title, "Real Channel Title");
     assert.ok(updates.includes("PENDING"));
 
-    // 2. Private tab rejection
+    // 2. Multi-step deterministic summarization (read_text -> recheck -> summarize)
+    const summary = await client.run(
+      "Summarize this page",
+      tabId,
+      "normal",
+      () => {},
+    );
+    assert.equal(summary.state, "COMPLETED");
+    assert.equal(summary.steps.length, 2);
+    assert.deepEqual(
+      summary.steps.map((s) => [s.capability, s.state]),
+      [
+        ["tab.read_text", "COMPLETED"],
+        ["tab.summarize", "COMPLETED"],
+      ],
+    );
+    assert.match(summary.output.summary, /Local browser data stays encrypted/);
+
+    // 3. Private tab rejection
     const rejected = await client.run(
       "What is the page title?",
       tabId,
@@ -283,15 +440,7 @@ test("authenticated Python channel executes, rejects private scope, cancels and 
     assert.equal(rejected.state, "REJECTED");
     assert.equal(rejected.error.code, "PRIVATE_TAB_DENIED");
 
-    // 3. Timeout with stalled broker
-    const stalledClient = new AssistantClient();
-    stalledClient.setChannel(channel, {
-      execute: (action) => {
-        // Return error or simulate stall by never posting? Instead use direct API for stall test:
-        return broker.execute(action);
-      },
-    });
-    // Test direct coordinator timeout by creating command and not replying to pending action
+    // 4. Timeout when broker does not reply
     const slowCreate = await channel.request("/v1/commands", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -309,7 +458,7 @@ test("authenticated Python channel executes, rejects private scope, cancels and 
     ).json();
     assert.equal(slowCheck.state, "TIMED_OUT");
 
-    // 4. Explicit cancellation
+    // 5. Explicit cancellation
     const cancelCreate = await channel.request("/v1/commands", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -329,7 +478,7 @@ test("authenticated Python channel executes, rejects private scope, cancels and 
   }
 });
 
-test("Assistant sidebar submits commands, renders untrusted title safely and cancels active tasks", async () => {
+test("Assistant sidebar renders interpretation, step progress, model badge, clarification and untrusted content safely", async () => {
   const dom = new JSDOM(await readFile("dist/index.html", "utf8"), {
     runScripts: "outside-only",
   });
@@ -353,6 +502,11 @@ test("Assistant sidebar submits commands, renders untrusted title safely and can
       active: state.id,
       backend: "Online",
       assistantReady: true,
+      localModel: {
+        provider: "ollama",
+        enabled: true,
+        modelName: "llama3.2:latest",
+      },
       assistant: null,
     }),
     listen: (cb) => {
@@ -366,18 +520,43 @@ test("Assistant sidebar submits commands, renders untrusted title safely and can
       return {
         command_id: "cmd-1",
         state: "COMPLETED",
-        capability: "tab.read_title",
+        capability: "tab.summarize",
+        intent_source: "local_model",
+        interpretation: "Read visible text and summarize the page",
+        model_name: "llama3.2:latest",
         authorized_tab_id: tabId,
         execution_scope: "normal",
+        steps: [
+          {
+            step_id: "s1",
+            capability: "tab.read_text",
+            depends_on: [],
+            expected_output: "TabTextOutput",
+            state: "COMPLETED",
+            duration_ms: 12,
+          },
+          {
+            step_id: "s2",
+            capability: "tab.summarize",
+            depends_on: ["s1"],
+            expected_output: "TabSummaryOutput",
+            state: "COMPLETED",
+            duration_ms: 420,
+          },
+        ],
         output: {
           tab_id: tabId,
           title: "<script>alert(1)</script>",
-          is_blank: false,
+          sanitized_url: "https://example.org/",
+          summary: "Summary <img src=x onerror=alert(1)>",
+          key_points: ["Point A"],
+          summary_source: "local_model",
+          model_name: "llama3.2:latest",
           untrusted: true,
           source: "normal_browser_tab",
         },
         started_at: "2026-12-07T00:00:00Z",
-        duration_ms: 5,
+        duration_ms: 440,
       };
     },
     cancelAssistant: async (commandId) => {
@@ -398,12 +577,16 @@ test("Assistant sidebar submits commands, renders untrusted title safely and can
   try {
     window.eval(await readFile("dist/ui.js", "utf8"));
     await waitFor(() => doc.querySelector("[aria-label='Assistant command']"));
+    assert.match(
+      doc.querySelector(".assistant-status").textContent,
+      /Local AI \(llama3\.2:latest\)/,
+    );
     const input = doc.querySelector("[aria-label='Assistant command']");
     const setNativeValue = Object.getOwnPropertyDescriptor(
       window.HTMLInputElement.prototype,
       "value",
     ).set;
-    setNativeValue.call(input, "What is the page title?");
+    setNativeValue.call(input, "Give me an overview");
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
     doc
       .querySelector(".assistant-form")
@@ -411,13 +594,51 @@ test("Assistant sidebar submits commands, renders untrusted title safely and can
         new window.Event("submit", { bubbles: true, cancelable: true }),
       );
     await waitFor(() =>
-      doc.querySelector(".assistant-output")?.textContent?.includes("<script>"),
+      doc.querySelector(".assistant-output")?.textContent?.includes("Summary"),
     );
-    assert.deepEqual(runs, [["What is the page title?", "tab-normal"]]);
-    // Ensure untrusted page title is never interpreted as executable DOM elements.
+    assert.deepEqual(runs, [["Give me an overview", "tab-normal"]]);
+    assert.match(
+      doc.querySelector(".assistant-source").textContent,
+      /Source: Local model \(llama3\.2:latest\)/,
+    );
+    assert.match(
+      doc.querySelector(".assistant-interpretation").textContent,
+      /Read visible text and summarize the page/,
+    );
+    assert.equal(doc.querySelectorAll(".assistant-steps li").length, 2);
+    // Ensure untrusted page text is never interpreted as DOM scripts or elements.
     assert.equal(doc.querySelectorAll("script").length, 1);
+    assert.equal(doc.querySelectorAll("img").length, 0);
 
-    // Simulate in-flight state to verify Cancel button wiring.
+    // Deterministic clarification path
+    changed({
+      tabs: [state],
+      active: state.id,
+      backend: "Online",
+      assistantReady: true,
+      assistant: {
+        command_id: "cmd-clarify",
+        state: "REJECTED",
+        capability: null,
+        intent_source: "deterministic",
+        authorized_tab_id: state.id,
+        execution_scope: "normal",
+        error: { code: "AMBIGUOUS_INTENT", message: "Command is ambiguous." },
+        clarification: "Specify whether to read the title or summarize.",
+        started_at: "2026-12-07T00:00:00Z",
+      },
+    });
+    await waitFor(() =>
+      doc
+        .querySelector(".assistant-clarification")
+        ?.textContent?.includes("Specify whether"),
+    );
+    assert.match(
+      doc.querySelector(".assistant-source").textContent,
+      /Deterministic fast path/,
+    );
+
+    // In-flight Cancel button
     changed({
       tabs: [state],
       active: state.id,

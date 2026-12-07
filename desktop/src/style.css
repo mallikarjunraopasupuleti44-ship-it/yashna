@@ -69,12 +69,27 @@ aside .assistant-result {
   border-top: 1px solid #39414c;
   padding-top: 10px;
   overflow-wrap: anywhere;
+  max-height: calc(100vh - 300px);
+  overflow-y: auto;
 }
-aside .assistant-meta {
+aside .assistant-meta,
+aside .assistant-source,
+aside .assistant-interpretation {
   font-size: 12px;
   margin: 0 0 6px 0;
 }
-aside .assistant-output {
+aside .assistant-source {
+  color: #9ec5ab;
+}
+aside .assistant-steps,
+aside .assistant-output ul {
+  margin: 4px 0 8px 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: #cfd7e0;
+}
+aside .assistant-output,
+aside .assistant-output p {
   color: #e8ecf2;
   margin: 6px 0;
 }

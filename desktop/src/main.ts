@@ -177,6 +177,7 @@ else
         tabs: tabs.states(),
         backend,
         assistantReady: assistant.ready,
+        localModel: assistant.localModel,
         assistant: assistantState,
         storageProblem,
         workspaceIssue,

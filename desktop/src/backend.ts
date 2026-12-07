@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
+import type { LocalModelStatus } from "./contract";
 
 export interface BackendChannel {
   port: number;
   sessionId: string;
+  localModel: LocalModelStatus;
   request(route: string, init?: RequestInit): Promise<Response>;
 }
 
@@ -23,6 +25,11 @@ export function startBackend(
     finished = false,
     probing = false,
     channelVerified = false;
+  let localModel: LocalModelStatus = {
+    provider: "disabled",
+    enabled: false,
+    modelName: null,
+  };
   const lines = createInterface({ input: child.stdout });
   lines.once("line", (line) => {
     if (/^\d{1,5}$/.test(line) && Number(line) <= 65535) port = Number(line);
@@ -42,6 +49,9 @@ export function startBackend(
       return port;
     },
     sessionId,
+    get localModel() {
+      return localModel;
+    },
     request(route: string, init: RequestInit = {}) {
       if (!port || finished)
         return Promise.reject(Error("Backend channel unavailable"));
@@ -78,8 +88,16 @@ export function startBackend(
           const body = (await authResp.json()) as {
             authenticated?: boolean;
             session_id?: string;
+            local_model_provider?: string;
+            local_model_enabled?: boolean;
+            local_model_name?: string | null;
           };
           if (body.authenticated === true && body.session_id === sessionId) {
+            localModel = {
+              provider: body.local_model_provider || "disabled",
+              enabled: Boolean(body.local_model_enabled),
+              modelName: body.local_model_name ?? null,
+            };
             channelVerified = true;
             onChannel?.(channel);
           }

@@ -1,10 +1,31 @@
 import type { TabState } from "./contract";
 import { restoreAddress } from "./workspace.ts";
+export interface TabMetadataSnapshot<TSession> {
+  session: TSession;
+  title: string;
+  url: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  hasError: boolean;
+}
+export interface TabPageSnapshot<TSession> {
+  session: TSession;
+  title: string;
+  url: string;
+  text: string;
+  headings: { level: number; text: string }[];
+  links: { text: string; href: string }[];
+}
 interface LiveTab<TSession = unknown> {
   state: TabState;
   resize(): void;
   owns(contents: unknown): boolean;
   readTitle?(expectedSession: TSession): { session: TSession; title: string };
+  readMetadata?(expectedSession: TSession): TabMetadataSnapshot<TSession>;
+  readPageSnapshot?(
+    expectedSession: TSession,
+  ): Promise<TabPageSnapshot<TSession>>;
   show(visible: boolean): void;
   navigate(url: unknown): Promise<void>;
   action(name: unknown): void;
@@ -45,6 +66,12 @@ export function lazyTab<TSession = unknown>(
     }
     return tab;
   }
+  function requireLive(): LiveTab<TSession> {
+    if (closed) throw Error("Tab closed");
+    if (!normal) throw Error("Private tab is excluded from AI access");
+    if (!live) throw Error("Tab has not loaded yet");
+    return live;
+  }
   return {
     get state() {
       return live?.state ?? placeholder;
@@ -65,12 +92,22 @@ export function lazyTab<TSession = unknown>(
       return live?.owns(contents) ?? false;
     },
     readTitle(expectedSession: TSession) {
-      if (closed) throw Error("Tab closed");
-      if (!normal) throw Error("Private tab is excluded from AI access");
-      if (!live) throw Error("Tab has not loaded yet");
-      if (typeof live.readTitle !== "function")
+      const tab = requireLive();
+      if (typeof tab.readTitle !== "function")
         throw Error("Tab inspection unavailable");
-      return live.readTitle(expectedSession);
+      return tab.readTitle(expectedSession);
+    },
+    readMetadata(expectedSession: TSession) {
+      const tab = requireLive();
+      if (typeof tab.readMetadata !== "function")
+        throw Error("Tab metadata unavailable");
+      return tab.readMetadata(expectedSession);
+    },
+    async readPageSnapshot(expectedSession: TSession) {
+      const tab = requireLive();
+      if (typeof tab.readPageSnapshot !== "function")
+        throw Error("Tab content inspection unavailable");
+      return tab.readPageSnapshot(expectedSession);
     },
     show(visible: boolean) {
       if (visible) loadInitial().show(true);
