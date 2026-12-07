@@ -1,3 +1,4 @@
+import { StartupSettings } from "./startup-settings";
 import React, { useState, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import type { Entry, Preferences, LibraryCommand, Kind } from "./library-types";
@@ -240,18 +241,26 @@ function Panel({ kind }: { kind: Kind }) {
   );
 }
 function Library() {
-  const [kind, select] = useState<Kind>("history");
+  const [kind, select] = useState<Kind | "startup">("history");
   return (
     <main className="library">
       <h1>History &amp; bookmarks</h1>
       <div className="tools">
-        {(["history", "bookmark"] as const).map((k) => (
+        {(["history", "bookmark", "startup"] as const).map((k) => (
           <button key={k} aria-pressed={kind === k} onClick={() => select(k)}>
-            {k === "history" ? "History" : "Bookmarks"}
+            {k === "history"
+              ? "History"
+              : k === "startup"
+                ? "Startup settings"
+                : "Bookmarks"}
           </button>
         ))}
       </div>
-      <Panel key={kind} kind={kind} />
+      {kind === "startup" ? (
+        <StartupSettings />
+      ) : (
+        <Panel key={kind} kind={kind} />
+      )}
     </main>
   );
 }

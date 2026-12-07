@@ -121,7 +121,9 @@ test("migration, retention and future schema refusal preserve existing data", (t
   db.record(true, 200, "https://example.org/", "");
   db.close();
   const old = new DatabaseSync(f.file);
-  old.exec("DROP INDEX entries_recent; PRAGMA user_version=1");
+  old.exec(
+    "DROP TABLE workspace; DROP INDEX entries_recent; PRAGMA user_version=1",
+  );
   old
     .prepare("UPDATE entries SET time=? WHERE kind='history'")
     .run(Date.now() - 8 * 86400000);
@@ -133,7 +135,7 @@ test("migration, retention and future schema refusal preserve existing data", (t
   assert.equal(db.list("history").length, 0);
   db.close();
   const future = new DatabaseSync(f.file);
-  assert.equal(future.prepare("PRAGMA user_version").get().user_version, 2);
+  assert.equal(future.prepare("PRAGMA user_version").get().user_version, 3);
   future.exec("PRAGMA user_version=99");
   future.close();
   assert.throws(f.open, /Unsupported/);

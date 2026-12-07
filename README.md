@@ -22,6 +22,16 @@ Normal browsing uses a named profile in Electron's per-user application data dir
 
 Run `npm test`, `npm run format` and, in a graphical desktop session, `npm run test:browser` from desktop/. The browser test uses a temporary profile and a local HTTP fixture. No real account is needed.
 
+## Restore your workspace
+
+Open **History & bookmarks → Startup settings**. A fresh installation opens one blank tab. To continue where you left off, enable **Save normal tabs for restoration and crash recovery**, choose **Continue previous session**, and save. Alternatively, choose **Open configured websites** and enter one full HTTP(S) homepage or supported public reference URL per line. Configured startup sites work independently of tab collection.
+
+Tab order and selection return at startup. Only the selected tab gets a Chromium view immediately. Inactive restored tabs load when selected or explicitly targeted for navigation. Normal tabs use the existing Chromium login profile. Sites may still require you to sign in again.
+
+Workspace saving strips query strings and fragments, retains supported public MDN and English Wikipedia reference paths, and reduces other accepted pages to their site homepage. Blocked credentials, recognized authentication links and unsafe addresses become blank tabs. Restored tabs start fresh navigation histories. Form input, scroll position and previous actions are outside the saved layout.
+
+After an unexpected exit, **Restore tabs** reopens the last saved layout. **Start blank** discards it. If the recovery run itself crashes, the next launch opens blank automatically. To remove the saved layout and startup-site list, use **Clear saved workspace** and confirm. Clearing also disables saving and resets startup to a new tab. Bookmarks and Chromium login data remain available.
+
 ## Downloads
 
 Start a download from a website in a normal tab. Review the initiating site, filename, type warning and available size in the native prompt. Choose a local destination folder and select **Save here**. Cancelling either prompt declines the transfer. A selected destination applies to that file only.

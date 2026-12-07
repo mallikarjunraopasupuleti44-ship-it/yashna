@@ -41,6 +41,7 @@ const migrations = [
    CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL, lookup BLOB NOT NULL,
      payload BLOB NOT NULL, time INTEGER NOT NULL,count INTEGER NOT NULL, UNIQUE(kind,lookup));`,
   "CREATE INDEX entries_recent ON entries(kind,time DESC);",
+  "CREATE TABLE workspace(id INTEGER PRIMARY KEY CHECK(id=1),payload BLOB NOT NULL);",
 ];
 export class Repository {
   private db: DatabaseSync;
@@ -119,14 +120,45 @@ export class Repository {
   }
   private fields(kind: Kind, url: string, title: string, folder: string) {
     const index = this.lookup(kind, url);
+    return [index, this.seal(index, { url, title, folder })] as const;
+  }
+  private seal(aad: Buffer, value: unknown) {
     const iv = randomBytes(12),
       cipher = createCipheriv("aes-256-gcm", this.key, iv);
-    cipher.setAAD(index);
+    cipher.setAAD(aad);
     const bytes = Buffer.concat([
-      cipher.update(JSON.stringify({ url, title, folder }), "utf8"),
+      cipher.update(JSON.stringify(value), "utf8"),
       cipher.final(),
     ]);
-    return [index, Buffer.concat([iv, cipher.getAuthTag(), bytes])] as const;
+    return Buffer.concat([iv, cipher.getAuthTag(), bytes]);
+  }
+  private unseal(aad: Buffer, b: Buffer) {
+    const cipher = createDecipheriv("aes-256-gcm", this.key, b.subarray(0, 12));
+    cipher.setAuthTag(b.subarray(12, 28));
+    cipher.setAAD(aad);
+    return JSON.parse(
+      Buffer.concat([cipher.update(b.subarray(28)), cipher.final()]).toString(
+        "utf8",
+      ),
+    );
+  }
+  loadWorkspace(): unknown {
+    const row = this.db
+      .prepare("SELECT payload FROM workspace WHERE id=1")
+      .get();
+    return row
+      ? this.unseal(
+          Buffer.from("workspace-v1"),
+          Buffer.from(row.payload as Uint8Array),
+        )
+      : null;
+  }
+  writeWorkspace(value: unknown) {
+    this.db
+      .prepare(
+        "INSERT INTO workspace VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+      )
+      .run(this.seal(Buffer.from("workspace-v1"), value));
   }
   record(normal: boolean, status: number, raw: string, title: string) {
     if (normal !== true || !((status >= 200 && status < 300) || status === 304))
@@ -182,14 +214,7 @@ export class Repository {
   }
   private decode(row: Record<string, unknown>): Entry {
     const b = Buffer.from(row.payload as Uint8Array);
-    const cipher = createDecipheriv("aes-256-gcm", this.key, b.subarray(0, 12));
-    cipher.setAuthTag(b.subarray(12, 28));
-    cipher.setAAD(Buffer.from(row.lookup as Uint8Array));
-    const data = JSON.parse(
-      Buffer.concat([cipher.update(b.subarray(28)), cipher.final()]).toString(
-        "utf8",
-      ),
-    );
+    const data = this.unseal(Buffer.from(row.lookup as Uint8Array), b);
     return {
       ...data,
       id: Number(row.id),

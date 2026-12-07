@@ -229,3 +229,60 @@ test("a website attachment goes through native download authorization and the Do
       await rm(dir, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test("restart restores tab IDs and selection, loading the inactive site only on selection", async () => {
+  test.setTimeout(60000);
+  const profile = await mkdtemp(path.join(tmpdir(), "yashna-workspace-"));
+  let visits = 0;
+  const server = createServer((req, res) => {
+    if (req.url === "/") visits++;
+    res.end("Workspace fixture");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const site =
+    "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/";
+  const launch = () =>
+    electron.launch({
+      args: [".", "--user-data-dir=" + profile],
+      chromiumSandbox: true,
+    });
+  let app: Awaited<ReturnType<typeof launch>> | undefined;
+  try {
+    app = await launch();
+    let chrome = await app.firstWindow();
+    const addr = chrome.getByRole("textbox", { name: "Address" });
+    await addr.fill(site);
+    await addr.press("Enter");
+    await expect(addr).toHaveValue(site);
+    await chrome.getByRole("button", { name: "New tab", exact: true }).click();
+    const popup = app.waitForEvent("window");
+    await chrome.getByRole("button", { name: "History & bookmarks" }).click();
+    const library = await popup;
+    await library.getByRole("button", { name: "Startup settings" }).click();
+    await library.getByRole("checkbox").check();
+    await library.getByLabel("On startup").selectOption("continue");
+    await library
+      .getByRole("button", { name: "Save settings", exact: true })
+      .click();
+    await expect(library.getByRole("status")).toHaveText(
+      "Startup settings saved.",
+    );
+    const before = await chrome.evaluate(() => window.yashna.state());
+    await library.close();
+    await app.close();
+    const priorVisits = visits;
+    app = await launch();
+    chrome = await app.firstWindow();
+    await expect(chrome.locator(".strip button")).toHaveCount(2);
+    const after = await chrome.evaluate(() => window.yashna.state());
+    expect(after.tabs.map((t) => t.id)).toEqual(before.tabs.map((t) => t.id));
+    expect(after.active).toBe(before.active);
+    expect(visits).toBe(priorVisits);
+    await chrome.locator(".strip button").first().click();
+    await expect.poll(() => visits).toBeGreaterThan(priorVisits);
+  } finally {
+    await app?.close();
+    server.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

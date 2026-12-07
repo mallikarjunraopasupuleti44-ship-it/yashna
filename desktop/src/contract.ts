@@ -13,6 +13,7 @@ export interface Snapshot {
   active: string;
   backend: string;
   storageProblem?: boolean;
+  workspaceIssue?: boolean;
 }
 export type TabCommand = "create" | "close" | "select" | "left" | "right";
 export interface Bridge {

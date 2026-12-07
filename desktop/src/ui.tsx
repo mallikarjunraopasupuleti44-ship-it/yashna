@@ -52,6 +52,9 @@ function Shell() {
         >
           History &amp; bookmarks
         </button>
+        {state.workspaceIssue && (
+          <span>Saved workspace unavailable · see Startup settings</span>
+        )}
         {state.storageProblem && <span>Browser storage unavailable</span>}
         <span role="status">Backend · {state.backend}</span>
       </header>

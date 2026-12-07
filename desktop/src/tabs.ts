@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { Layout } from "./workspace";
 import type { TabState } from "./contract";
 interface Tab {
   state: TabState;
@@ -9,9 +10,12 @@ export class TabManager<T extends Tab> {
   private ordered: T[] = [];
   active = "";
   private stopped = false;
-  private readonly factory: (id: string) => T;
+  private readonly factory: (id: string, initial?: string) => T;
   private readonly changed: () => void;
-  constructor(factory: (id: string) => T, changed: () => void) {
+  constructor(
+    factory: (id: string, initial?: string) => T,
+    changed: () => void,
+  ) {
     this.factory = factory;
     this.changed = changed;
   }
@@ -28,6 +32,13 @@ export class TabManager<T extends Tab> {
     const tab = this.factory(randomUUID());
     this.ordered.push(tab);
     this.select(tab.state.id);
+  }
+  restore(layout: Layout) {
+    if (this.stopped || this.ordered.length)
+      throw Error("Restore requires an empty window");
+    for (const tab of layout.tabs)
+      this.ordered.push(this.factory(tab.id, tab.url));
+    this.select(layout.active);
   }
   select(id: unknown) {
     const next = this.get(id);

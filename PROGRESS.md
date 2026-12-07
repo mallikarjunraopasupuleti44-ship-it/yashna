@@ -39,3 +39,11 @@ Started at 6c1f203. Implemented Electron DownloadItem handling in the normal pro
 Linux validation includes nine backend tests and eighteen desktop tests, TypeScript, production bundles, Prettier, Ruff and pip checks. Download tests use an event-driven native-item test double with real filesystem operations. They cover denial, simultaneous transfers, cancellation, shutdown, interruption, resume eligibility, conflicts, tampered targets, scoped events, UI commands and IPC rejection. All three sandboxed Playwright scenarios were attempted. The host denied Chromium's process-singleton socket before window creation, including the live HTTP attachment scenario. Native transfer behavior, platform dialogs, Windows NTFS attributes and Explorer actions remain unverified on Windows.
 
 Next milestone is browser session restoration. On a graphical Windows machine first run the README build and browser tests, then exercise the actual system dialogs and Explorer with a harmless text file. Download history and paused transfers are session-only. Abrupt termination can leave staging data in the selected folder.
+
+## Phase 2, milestone 5
+
+Started from bcbd1f1. Implemented atomic encrypted workspace saving, stable workspace and tab identities, authorized recovery, startup preferences and lazy native view creation. Startup settings are in the trusted history/bookmarks window. Normal login sessions continue to use Chromium's managed profile. The backend has no new endpoints.
+
+Nine backend tests and 24 desktop tests passed on Linux. Separate Node processes wrote checkpoints and exited both gracefully and abruptly. Tests reopened the real database, checked selection and order, crash approval and loop suppression, future/corrupt snapshot rejection, private scope exclusions, expiry of restoration grants and deferred view creation. TypeScript, production bundles, formatting, Ruff, npm dependency resolution and pip checks passed.
+
+All four sandboxed native Playwright scenarios were attempted. Chromium's process-singleton socket was denied before window creation. Actual Windows startup, native crash prompts, lazy Chromium view behavior, OS key wrapping and login continuity still require graphical verification. Next milestone is isolated private browsing.

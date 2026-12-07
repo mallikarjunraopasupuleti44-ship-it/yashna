@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  dialog,
   ipcMain,
   session,
   safeStorage,
@@ -11,6 +12,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { startBackend } from "./backend";
 import { installDownloads } from "./download-window";
+import { Workspace } from "./workspace";
+import { lazyTab } from "./lazy-tab";
 import { TabManager } from "./tabs";
 import { createGuest } from "./guest";
 
@@ -106,13 +109,44 @@ else
     }, 3600000);
     let library: BrowserWindow | undefined;
     const libraryFile = path.join(__dirname, "library.html");
+    let workspace: Workspace | undefined;
+    let starting = true,
+      workspaceIssue = false,
+      saveTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (repository) workspace = new Workspace(repository);
+    } catch {
+      workspaceIssue = true;
+    }
     const tabs = new TabManager(
-      (id) =>
-        createGuest(id, win, profile, recordVisit, publish, (e, input) => {
-          if (tabs.active === id) shortcut(e, input);
-        }),
+      (id, initial = "") =>
+        lazyTab(id, initial, profile.isPersistent(), () =>
+          createGuest(id, win, profile, recordVisit, publish, (e, input) => {
+            if (tabs.active === id) shortcut(e, input);
+          }),
+        ),
       publish,
     );
+    function capture() {
+      const slots = workspace?.enabled
+        ? tabs.states().flatMap((t) => tabs.get(t.id).checkpoint() ?? [])
+        : [];
+      return slots.length
+        ? {
+            tabs: slots,
+            active: slots.some((t) => t.id === tabs.active)
+              ? tabs.active
+              : slots[0].id,
+          }
+        : null;
+    }
+    function checkpoint() {
+      try {
+        workspace?.save(capture());
+      } catch {
+        workspaceIssue = true;
+      }
+    }
     const downloads = installDownloads(
       win,
       profile,
@@ -130,9 +164,16 @@ else
         tabs: tabs.states(),
         backend,
         storageProblem,
+        workspaceIssue,
       };
     }
     function publish() {
+      if (!starting && !closing && workspace?.enabled && !saveTimer)
+        saveTimer = setTimeout(() => {
+          saveTimer = undefined;
+          checkpoint();
+        }, 250);
+
       if (shellReady && !closing && !win.isDestroyed())
         win.webContents.send("changed", snapshot());
     }
@@ -163,7 +204,26 @@ else
       shellReady = true;
       publish();
     });
-    tabs.create();
+    let previous = null;
+    try {
+      previous = workspace?.start(
+        () =>
+          dialog.showMessageBoxSync(win, {
+            type: "question",
+            message: "YASHNA closed unexpectedly. Restore your saved tabs?",
+            buttons: ["Start blank", "Restore tabs"],
+            defaultId: 0,
+            cancelId: 0,
+          }) === 1,
+      );
+    } catch {
+      workspaceIssue = true;
+      workspace = undefined;
+    }
+    if (previous) tabs.restore(previous);
+    else tabs.create();
+    starting = false;
+    publish();
     win.on("resize", () => {
       if (tabs.active) tabs.get(tabs.active).resize();
     });
@@ -203,6 +263,22 @@ else
         closing,
       );
       if (!repository) throw Error("Encrypted storage unavailable");
+      switch (c?.op) {
+        case "workspace-settings":
+          if (!workspace) throw Error("Saved workspace unavailable");
+          return workspace.settings;
+        case "workspace-configure":
+          if (!workspace) throw Error("Saved workspace unavailable");
+          workspace.configure(c.prefs);
+          checkpoint();
+          return;
+        case "workspace-clear":
+          if (workspace) workspace.clear();
+          else workspace = Workspace.reset(repository);
+          workspaceIssue = false;
+          publish();
+          return;
+      }
       return libraryCommand(
         repository,
         c,
@@ -269,15 +345,23 @@ else
       e.preventDefault();
       closing = true;
       clearInterval(retention);
+      clearTimeout(saveTimer);
+      const finalLayout = capture();
       library?.destroy();
       const draining = downloads.close();
       tabs.dispose();
-      repository?.close();
+
       void Promise.allSettled([
         draining,
         stop(),
         profile.cookies.flushStore(),
       ]).then(() => {
+        try {
+          workspace?.save(finalLayout, true);
+        } catch {
+          /* leave dirty on disk for recovery */
+        }
+        repository?.close();
         win.destroy();
       });
     });

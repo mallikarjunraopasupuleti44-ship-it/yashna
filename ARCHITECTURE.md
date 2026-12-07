@@ -61,3 +61,13 @@ A normal profile will-download callback binds each Electron DownloadItem to the 
 The file layer uses a private per-transfer staging directory on the chosen volume. Atomic link creation selects the first available final name without overwriting; same-volume hard links retain the native downloaded file and its attributes. Unsupported filesystems can report finalization failure. Normal shutdown cancels items and waits up to 2.5 seconds for terminal callbacks before exiting. Restart resumption is outside this milestone.
 
 Trusted future task code may obtain a capability scoped to one live, already-approved ID, tab and origin. Its control and event subscription methods target that transfer. The policy layer owns the native prompts, completed-file handles and path checks. No download IPC is exposed to website renderers or the Python service.
+
+## Workspace lifecycle
+
+SQLite migration 3 adds a singleton workspace record with versioned JSON encrypted using the existing OS-wrapped profile key and AES-GCM, with distinct authenticated data for this record. One atomic upsert covers startup preferences, stable workspace UUID, ordered normal-tab UUIDs and sanitized addresses, selected tab, run marker and recovery marker. The library and main shell retain separate authenticated IPC identities.
+
+Main marks the run dirty before opening sites. On a clean launch it applies the chosen startup mode. On a dirty launch with an eligible saved layout it asks for a restore decision. Accepting recovery commits a guard before materializing the selected view. A second unclean exit during that run suppresses another recovery attempt. A corrupt, incomplete or unsupported record falls back to a blank tab and can be reset in Startup settings. Deserialization validates the full layout before creating views.
+
+Normal tab changes schedule a coalesced checkpoint after 250 ms. Identical snapshots skip the database write. On window close, main captures the final layout before disposing the views and atomically saves it with the clean marker after shutdown work settles. A hard exit can lose edits since the last committed checkpoint. A deferred tab holds its UUID and minimized URL in memory until selection or targeted navigation requires a native view.
+
+A future trusted broker may request a one-use restoration grant bound to the workspace UUID and current revision. The main-process caller supplies authorization. Consumption returns a validated layout and does not grant general browser, IPC or filesystem access. Configuration and checkpoint changes invalidate outstanding grants. Persistent identity is separate from execution authority.

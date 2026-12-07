@@ -1,3 +1,4 @@
+import type { StartupPrefs } from "./workspace";
 export type Kind = "history" | "bookmark";
 export interface Entry {
   id: number;
@@ -13,6 +14,8 @@ export interface Preferences {
   days: number;
 }
 export type LibraryCommand =
+  | { op: "workspace-settings" | "workspace-clear" }
+  | { op: "workspace-configure"; prefs: StartupPrefs }
   | { op: "list"; kind: Kind }
   | { op: "settings" }
   | { op: "configure"; enabled: boolean; days: number }
