@@ -8,8 +8,10 @@ Verified on Linux with CPython 3.12.16 in an isolated environment. Nine pytest c
 
 The official private repository displayed its empty-repository setup page and identified main as the initial branch. Local Git uses that remote as origin. Publication should be verified against the remote branch tip. The Git CLI initially lacked credentials in the development host.
 
-## Open work
+## Phase 2, milestone 1
 
-Run the documented installation and smoke test on Windows. CPU/GPU model performance, voice recognition, browser profile persistence and installer behavior remain unmeasured. No desktop, model, speech, memory or action engine has been implemented yet.
+Phase 1 was published at 83153a0. The desktop package now contains React chrome, an isolated Chromium WebContentsView, a persistent guest session, address and history controls, a restricted preload API and a managed backend. The new Python desktop entry point leaves the standalone service intact.
 
-Next implementation task is the Phase 2 single-view Electron shell and backend lifecycle integration described in TASKS.md.
+Validated on Linux with Node 24 and CPython 3.12. Nine existing backend tests, four desktop tests (URL policy, live backend lifecycle, missing interpreter and React shell controls), TypeScript, the production build, formatting, Ruff and pip checks passed. The Electron binary downloaded. The Playwright browser test attempted to launch Electron and was blocked before window creation because this environment denies Unix sockets. The browser test covers navigation, history, reload, guest isolation and persistent cookie reuse after relaunch.
+
+Windows launch, interactive layout, sandbox behavior, real-site sign-ins and the browser smoke test remain unverified. Run the README desktop steps on a graphical Windows machine. Next implement independent tabs after the single-view smoke test passes. Bookmarks, downloads, private browsing, AI and voice remain pending.

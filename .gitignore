@@ -53,3 +53,6 @@ models/
 *.mp3
 *.ogg
 *.webm
+test-results/
+playwright-report/
+crashpad/

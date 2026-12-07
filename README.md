@@ -1,8 +1,26 @@
 # YASHNA
 
-Yashna is a personal, Windows-first Chromium browser project. The first working component is a local FastAPI process with one read-only liveness endpoint. The desktop interface, voice, model inference and automation are planned milestones.
+Yashna is a personal, Windows-first Chromium browser project. The desktop shell combines a single Chromium browsing view with a local FastAPI health service. Voice, model inference and automation are later milestones.
 
-## Run on Windows
+## Launch the desktop on Windows
+
+Use 64-bit Python 3.12 and Node.js 24 with npm. From the repository root in PowerShell:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+cd desktop
+npm ci
+npm start
+```
+
+The initial installation downloads packages and Electron. Enter an HTTPS address or hostname and press Enter. Back, Forward and Reload operate on the embedded page. The sidebar reserves space for the assistant. The backend indicator shows whether the managed local service answers health checks. If unavailable, browsing remains usable. Check the root virtual environment and relaunch the desktop to restart the service.
+
+Normal browsing uses a named profile in Electron's per-user application data directory. Persistent cookies and site storage survive restart subject to the site's expiration rules. Popups, downloads and permission prompts are blocked in this milestone, which limits some login flows.
+
+Run `npm test`, `npm run format` and, in a graphical desktop session, `npm run test:browser` from desktop/. The browser test uses a temporary profile and a local HTTP fixture. No real account is needed.
+
+## Run the standalone backend on Windows
 
 Install 64-bit CPython 3.12. From the repository root in PowerShell run the following. The initial dependency installation needs internet access. Running the service requires only the local machine.
 

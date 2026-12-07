@@ -1,0 +1,59 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: #15181d;
+  color: #e8ecf2;
+  font:
+    14px "Segoe UI",
+    sans-serif;
+}
+header,
+form {
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  gap: 8px;
+}
+header {
+  height: 44px;
+  justify-content: space-between;
+}
+strong {
+  letter-spacing: 0.12em;
+}
+header span,
+aside p {
+  color: #bac3cd;
+}
+form {
+  height: 54px;
+  border-bottom: 1px solid #39414c;
+}
+button,
+input {
+  font: inherit;
+  color: inherit;
+  background: #242a32;
+  border: 1px solid #46505c;
+  border-radius: 6px;
+  padding: 7px 12px;
+}
+button:disabled {
+  opacity: 0.4;
+}
+input {
+  flex: 1;
+}
+aside {
+  margin-left: auto;
+  width: 180px;
+  padding: 16px;
+}
+h2 {
+  font-size: 16px;
+}
+p {
+  line-height: 1.5;
+}

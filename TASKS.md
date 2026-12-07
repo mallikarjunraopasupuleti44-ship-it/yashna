@@ -1,7 +1,7 @@
 # Ordered roadmap
 
 1. Foundation. Package the local FastAPI service, validate configuration, test health, document boundaries and verify the initial upstream commit.
-2. Desktop browser. First build a Windows Electron shell with one sandboxed Chromium view, address navigation and a backend startup/shutdown smoke test. Then verify independent tabs, back/forward, history, bookmarks, download controls, session restart and private isolation.
+2. Desktop browser. Milestone 1 single-view implementation and backend lifecycle tests are in place. Verify the graphical smoke test on Windows. Milestone 2 adds independent tabs with correct active-tab navigation and close behavior. Subsequent milestones cover saved history, bookmarks, download controls, session restart and private isolation.
 3. Central AI. Implement a typed command envelope, deterministic intent routing, a local model provider, plan validation, policy checks, timeouts and cancellation. Test ambiguous instructions and denial before enabling writes.
 4. Voice. Deliver push-to-talk first, then local wake detection, VAD, speech synthesis and uncertain-command clarification. Evaluate with Indian English samples and background noise.
 5. Automation. Implement capability-scoped navigation, read and interaction tools. Add foreground/background scheduling and verified adapters. Test target changes, interruptions, login expiry and uncertain send outcomes.
