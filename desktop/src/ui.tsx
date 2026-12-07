@@ -249,10 +249,19 @@ function AssistantSidebar({
   );
   const [assistantError, setAssistantError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [decidingProposalId, setDecidingProposalId] = useState<string | null>(
+    null,
+  );
 
   const displayed = assistant ?? localResult;
   const isRunning =
     submitting || (displayed ? !TERMINAL_STATES.has(displayed.state) : false);
+  const awaitingApproval =
+    displayed?.state === "AWAITING_APPROVAL" && Boolean(displayed.proposal);
+  const deciding = Boolean(
+    displayed?.proposal?.proposal_id &&
+    decidingProposalId === displayed.proposal.proposal_id,
+  );
 
   async function runCommand(e: React.FormEvent) {
     e.preventDefault();
@@ -271,6 +280,56 @@ function AssistantSidebar({
     }
   }
 
+  async function approveActive() {
+    if (
+      !displayed?.command_id ||
+      !displayed.proposal?.proposal_id ||
+      !window.yashna.approveAssistant
+    )
+      return;
+    const pid = displayed.proposal.proposal_id;
+    setAssistantError("");
+    setDecidingProposalId(pid);
+    try {
+      const res = await window.yashna.approveAssistant(
+        displayed.command_id,
+        pid,
+      );
+      setLocalResult(res);
+    } catch (err) {
+      setAssistantError(
+        err instanceof Error ? err.message : "Unable to approve action.",
+      );
+    } finally {
+      setDecidingProposalId((cur) => (cur === pid ? null : cur));
+    }
+  }
+
+  async function rejectActive() {
+    if (
+      !displayed?.command_id ||
+      !displayed.proposal?.proposal_id ||
+      !window.yashna.rejectAssistant
+    )
+      return;
+    const pid = displayed.proposal.proposal_id;
+    setAssistantError("");
+    setDecidingProposalId(pid);
+    try {
+      const res = await window.yashna.rejectAssistant(
+        displayed.command_id,
+        pid,
+      );
+      setLocalResult(res);
+    } catch (err) {
+      setAssistantError(
+        err instanceof Error ? err.message : "Unable to reject action.",
+      );
+    } finally {
+      setDecidingProposalId((cur) => (cur === pid ? null : cur));
+    }
+  }
+
   async function cancelActive() {
     if (!displayed?.command_id || !window.yashna.cancelAssistant) return;
     setAssistantError("");
@@ -280,6 +339,20 @@ function AssistantSidebar({
     } catch (err) {
       setAssistantError(
         err instanceof Error ? err.message : "Unable to cancel command.",
+      );
+    }
+  }
+
+  async function resetConversation() {
+    if (!window.yashna.resetAssistant) return;
+    setAssistantError("");
+    try {
+      await window.yashna.resetAssistant();
+      setInstruction("");
+      setLocalResult(null);
+    } catch (err) {
+      setAssistantError(
+        err instanceof Error ? err.message : "Unable to reset conversation.",
       );
     }
   }
@@ -309,7 +382,7 @@ function AssistantSidebar({
       <form className="assistant-form" onSubmit={runCommand}>
         <input
           aria-label="Assistant command"
-          placeholder="Ask e.g. Summarize this page"
+          placeholder="Ask or command e.g. Open example.org"
           value={instruction}
           onChange={(e) => setInstruction(e.target.value)}
         />
@@ -323,6 +396,11 @@ function AssistantSidebar({
           {isRunning && displayed?.command_id && (
             <button type="button" onClick={cancelActive}>
               Cancel
+            </button>
+          )}
+          {!isRunning && window.yashna.resetAssistant && (
+            <button type="button" onClick={resetConversation}>
+              Reset
             </button>
           )}
         </div>
@@ -352,6 +430,46 @@ function AssistantSidebar({
             <p className="assistant-interpretation">
               Plan: {displayed.interpretation}
             </p>
+          )}
+          {awaitingApproval && displayed.proposal && (
+            <div className="assistant-proposal" aria-label="Action proposal">
+              <h3>Confirm browser action</h3>
+              <p>
+                <strong>Action:</strong> {displayed.proposal.action_label} (
+                {displayed.proposal.capability})
+              </p>
+              <p>
+                <strong>Target tab:</strong>{" "}
+                {displayed.proposal.target_tab_title ||
+                  displayed.proposal.target_tab_id}
+              </p>
+              <p>
+                <strong>Destination:</strong> {displayed.proposal.destination}
+              </p>
+              <p>
+                <strong>Expected effect:</strong>{" "}
+                {displayed.proposal.expected_effect}
+              </p>
+              <p className="assistant-proposal-meta">
+                Single-use · rev {displayed.proposal.document_revision}
+              </p>
+              <div className="assistant-actions">
+                <button
+                  type="button"
+                  disabled={deciding}
+                  onClick={approveActive}
+                >
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  disabled={deciding}
+                  onClick={rejectActive}
+                >
+                  Reject
+                </button>
+              </div>
+            </div>
           )}
           {Array.isArray(displayed.steps) && displayed.steps.length > 0 && (
             <ul className="assistant-steps" aria-label="Plan steps">
@@ -396,10 +514,51 @@ function AssistantOutputView({ output }: { output: Record<string, unknown> }) {
         if (!item || typeof item !== "object") return null;
         return (
           <div key={idx} className="assistant-output-block">
+            {"action" in item &&
+              item.action === "reset" &&
+              "message" in item && (
+                <p>
+                  Session: <span>{String(item.message ?? "")}</span>
+                </p>
+              )}
+            {"verified" in item && "sanitized_final_url" in item && (
+              <div>
+                <p>
+                  Verified ({String(item.action ?? "action")}):{" "}
+                  <span>
+                    {String(item.sanitized_final_url || "(Blank page)")}
+                  </span>
+                </p>
+                <p>
+                  Title (untrusted):{" "}
+                  <span>{String(item.title || "(Untitled)")}</span>
+                </p>
+                {Boolean(item.redirected) && (
+                  <p>
+                    Note: Destination redirected to a verified HTTP(S) page.
+                  </p>
+                )}
+              </div>
+            )}
+            {"verified" in item && "target_tab_id" in item && (
+              <div>
+                <p>
+                  Switched to tab:{" "}
+                  <span>
+                    {String(item.target_title || item.target_tab_id || "")}
+                  </span>
+                </p>
+                <p>
+                  URL (untrusted):{" "}
+                  <span>{String(item.sanitized_url || "(Blank tab)")}</span>
+                </p>
+              </div>
+            )}
             {"title" in item &&
               !("summary" in item) &&
               !("loading" in item) &&
-              !("text" in item) && (
+              !("text" in item) &&
+              !("verified" in item) && (
                 <p>
                   Page title (untrusted):{" "}
                   <span>
@@ -412,7 +571,8 @@ function AssistantOutputView({ output }: { output: Record<string, unknown> }) {
             {"sanitized_url" in item &&
               !("text" in item) &&
               !("summary" in item) &&
-              !("loading" in item) && (
+              !("loading" in item) &&
+              !("verified" in item) && (
                 <p>
                   URL (untrusted):{" "}
                   <span>

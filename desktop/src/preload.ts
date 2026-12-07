@@ -9,8 +9,13 @@ const api: Bridge = {
   action: (id, name) => ipcRenderer.invoke("action", id, name),
   runAssistant: (instruction, tabId) =>
     ipcRenderer.invoke("assistant-run", instruction, tabId),
+  approveAssistant: (commandId, proposalId) =>
+    ipcRenderer.invoke("assistant-approve", commandId, proposalId),
+  rejectAssistant: (commandId, proposalId) =>
+    ipcRenderer.invoke("assistant-reject", commandId, proposalId),
   cancelAssistant: (commandId) =>
     ipcRenderer.invoke("assistant-cancel", commandId),
+  resetAssistant: () => ipcRenderer.invoke("assistant-reset"),
   state: () => ipcRenderer.invoke("state"),
   listen: (handler) => {
     const listener = (_event: unknown, state: Snapshot) => handler(state);

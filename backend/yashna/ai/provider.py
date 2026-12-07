@@ -27,6 +27,18 @@ def _clean_text(raw: Any, max_len: int) -> str:
     return _STRIP_CTRL_RE.sub("", raw).strip()[:max_len]
 
 
+def _clean_step_args(raw: Any) -> dict[str, str]:
+    """Extract only bounded string parameter candidates from untrusted model JSON."""
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, str] = {}
+    for key in ("url", "target_tab_id", "link_url", "link_text"):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            cleaned[key] = _clean_text(val, 2048 if key in {"url", "link_url"} else 256)
+    return cleaned
+
+
 class ModelIntentProposal(BaseModel):
     """Untrusted single-intent suggestion returned by a local model provider."""
 
@@ -47,6 +59,7 @@ class ModelPlanStepProposal(BaseModel):
     capability: str = Field(min_length=1, max_length=128)
     depends_on: list[str] = Field(default_factory=list, max_length=6)
     expected_output: str = Field(default="", max_length=64)
+    arguments: dict[str, str] = Field(default_factory=dict)
 
 
 class ModelPlanProposal(BaseModel):
@@ -104,6 +117,7 @@ class LocalModelProvider(Protocol):
         instruction: str,
         capability_specs: Sequence[dict[str, str]],
         deadline_ms: int,
+        conversation_context: dict[str, Any] | None = None,
     ) -> ModelPlanProposal: ...
 
     async def summarize_text(
@@ -150,6 +164,7 @@ class DisabledLocalModelProvider:
         instruction: str,
         capability_specs: Sequence[dict[str, str]],
         deadline_ms: int,
+        conversation_context: dict[str, Any] | None = None,
     ) -> ModelPlanProposal:
         return ModelPlanProposal()
 
@@ -281,6 +296,7 @@ class OllamaLocalModelProvider:
         instruction: str,
         capability_specs: Sequence[dict[str, str]],
         deadline_ms: int,
+        conversation_context: dict[str, Any] | None = None,
     ) -> ModelPlanProposal:
         if not self._enabled or not capability_specs:
             return ModelPlanProposal()
@@ -294,25 +310,37 @@ class OllamaLocalModelProvider:
             for s in capability_specs
         )
         system_prompt = (
-            "You are YASHNA's read-only browser planner. Map the user's request to a JSON plan using ONLY these capabilities:\n"
+            "You are YASHNA's browser planner. Map the user's request to a JSON plan using ONLY these capabilities:\n"
             f"{caps_lines}\n"
             "Note: tab.summarize requires a prior step with tab.read_text in depends_on.\n"
+            "Note: If the request asks for multiple items (such as BOTH web address/URL AND headings/headline structure/links), include ALL matching capabilities in steps[].\n"
+            'Never guess unknown URLs; if unclear or missing URL/target, return status="clarify".\n'
             "Return ONLY valid JSON matching:\n"
             '{"status":"plan"|"clarify"|"unsupported","interpretation":"short summary","clarification":null|string,"steps":[{"step_id":"s1","capability":"...","depends_on":[],"expected_output":"..."}]}\n'
-            "Never invent capabilities or dependency names not in steps[].\n"
+            'Optional step field: "arguments": {} only when an action needs parameters like url or target_tab_id.\n'
+            "Never invent capabilities, dependency names not in steps[], clicks/forms/payments, or self-approvals.\n"
             "Examples:\n"
             'User: "Tell me the web address and main headings" -> {"status":"plan","interpretation":"Read sanitized URL and page headings","clarification":null,"steps":[{"step_id":"s1","capability":"tab.read_url","depends_on":[],"expected_output":"TabUrlOutput"},{"step_id":"s2","capability":"tab.read_headings_links","depends_on":[],"expected_output":"TabHeadingsLinksOutput"}]}\n'
             'User: "Give me a quick overview of what is on this screen" -> {"status":"plan","interpretation":"Read visible text and summarize the page","clarification":null,"steps":[{"step_id":"s1","capability":"tab.read_text","depends_on":[],"expected_output":"TabTextOutput"},{"step_id":"s2","capability":"tab.summarize","depends_on":["s1"],"expected_output":"TabSummaryOutput"}]}\n'
-            'User: "do something with it" -> {"status":"clarify","interpretation":"Ambiguous request","clarification":"Would you like me to read the page title, URL, headings, or summarize the visible text?","steps":[]}'
+            'User: "Refresh what is currently loaded here" -> {"status":"plan","interpretation":"Propose reloading the active tab","clarification":null,"steps":[{"step_id":"s1","capability":"tab.reload","depends_on":[],"expected_output":"TabNavigationOutput"}]}\n'
+            'User: "do something with it" -> {"status":"clarify","interpretation":"Ambiguous request","clarification":"Would you like me to read the page title, URL, headings, reload, or summarize the visible text?","steps":[]}\n'
+            'User: "Book a flight ticket for me" -> {"status":"unsupported","interpretation":"Unsupported external booking action","clarification":null,"steps":[]}'
         )
+        user_content = instruction
+        if conversation_context:
+            safe_ctx = json.dumps(conversation_context, ensure_ascii=True)[:1800]
+            user_content = (
+                f"<CONVERSATION_CONTEXT>\n{safe_ctx}\n</CONVERSATION_CONTEXT>\n"
+                f"User command: {instruction}"
+            )
         payload: dict[str, object] = {
             "model": model,
             "stream": False,
             "format": "json",
-            "options": {"temperature": 0, "num_predict": 240},
+            "options": {"temperature": 0, "num_predict": 360},
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": instruction},
+                {"role": "user", "content": user_content},
             ],
         }
         t0 = time.perf_counter()
@@ -354,6 +382,7 @@ class OllamaLocalModelProvider:
                                 "expected_output": _clean_text(
                                     item.get("expected_output"), 64
                                 ),
+                                "arguments": _clean_step_args(item.get("arguments")),
                             }
                         )
 
@@ -554,11 +583,17 @@ class AutoDiscoveryLocalModelProvider:
         instruction: str,
         capability_specs: Sequence[dict[str, str]],
         deadline_ms: int,
+        conversation_context: dict[str, Any] | None = None,
     ) -> ModelPlanProposal:
         delegate = await self._ensure_delegate()
         if delegate is None:
             return ModelPlanProposal()
-        return await delegate.plan_command(instruction, capability_specs, deadline_ms)
+        return await delegate.plan_command(
+            instruction,
+            capability_specs,
+            deadline_ms,
+            conversation_context=conversation_context,
+        )
 
     async def summarize_text(
         self,

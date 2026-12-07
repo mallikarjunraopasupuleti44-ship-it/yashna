@@ -1,12 +1,17 @@
-"""Command envelope and multi-step execution-plan validation (enforced outside models)."""
+"""Command envelope, multi-step execution-plan, and single-use approval validation."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from pydantic import ValidationError
 
 from .models import (
+    ActionProposal,
     CommandEnvelope,
     CommandSubmission,
     EffectClass,
@@ -24,8 +29,64 @@ class CommandValidationError(Exception):
         self.message = message
 
 
+def compute_proposal_digest(
+    *,
+    proposal_id: str,
+    command_id: str,
+    step_id: str,
+    capability: str,
+    target_tab_id: str,
+    destination_tab_id: str | None,
+    destination: str,
+    parameters: dict[str, Any],
+    document_revision: int,
+    page_url: str,
+    session_id: str,
+    expires_at: str,
+) -> str:
+    """Compute canonical SHA-256 binding digest for a single-use action proposal."""
+    payload = json.dumps(
+        {
+            "proposal_id": proposal_id,
+            "command_id": command_id,
+            "step_id": step_id,
+            "capability": capability,
+            "target_tab_id": target_tab_id,
+            "destination_tab_id": destination_tab_id,
+            "destination": destination,
+            "parameters": parameters,
+            "document_revision": document_revision,
+            "page_url": page_url,
+            "session_id": session_id,
+            "expires_at": expires_at,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def verify_proposal_digest(proposal: ActionProposal) -> bool:
+    expected = compute_proposal_digest(
+        proposal_id=proposal.proposal_id,
+        command_id=proposal.command_id,
+        step_id=proposal.step_id,
+        capability=proposal.capability,
+        target_tab_id=proposal.target_tab_id,
+        destination_tab_id=proposal.destination_tab_id,
+        destination=proposal.destination,
+        parameters=proposal.parameters,
+        document_revision=proposal.document_revision,
+        page_url=proposal.page_url,
+        session_id=proposal.session_id,
+        expires_at=proposal.expires_at,
+    )
+    return hmac.compare_digest(expected, proposal.binding_digest)
+
+
 class CommandValidator:
-    """Validates single-command envelopes and complete multi-step execution plans."""
+    """Validates single-command envelopes, multi-step plans, and user approvals."""
 
     def __init__(self, registry: ToolRegistry) -> None:
         self._registry = registry
@@ -87,10 +148,10 @@ class CommandValidator:
         except CapabilityNotAllowedError as exc:
             raise CommandValidationError("CAPABILITY_NOT_ALLOWED", str(exc)) from None
 
-        if tool.effect_class != EffectClass.READ_ONLY:
+        if tool.effect_class == EffectClass.WRITE:
             raise CommandValidationError(
                 "CAPABILITY_NOT_ALLOWED",
-                "Only read-only capabilities are allowed in this milestone.",
+                "Sensitive write or external capabilities are disabled in this milestone.",
             )
 
         if submission.execution_scope not in tool.allowed_scopes:
@@ -148,7 +209,7 @@ class CommandValidator:
         session_id: str,
         expected_session_id: str,
     ) -> list[ToolDefinition]:
-        """Validate all steps, capabilities, targets, and dependencies before execution."""
+        """Validate all steps, capabilities, targets, approval rules, and dependencies."""
         self.validate_session_and_scope(submission, session_id, expected_session_id)
 
         if plan.execution_scope != "normal":
@@ -183,9 +244,16 @@ class CommandValidator:
                     "Requested capability is not present in the validated plan.",
                 )
 
+        known_normal_tabs = (
+            {t.tab_id for t in submission.browser_context.open_tabs}
+            if submission.browser_context and submission.browser_context.open_tabs
+            else None
+        )
+
         seen_ids: set[str] = set()
         step_by_id = {}
         tools: list[ToolDefinition] = []
+        action_step_count = 0
 
         for step in plan.steps:
             if step.step_id in seen_ids:
@@ -210,28 +278,49 @@ class CommandValidator:
                     "CAPABILITY_NOT_ALLOWED", str(exc)
                 ) from None
 
-            if tool.effect_class != EffectClass.READ_ONLY:
+            if tool.effect_class == EffectClass.WRITE:
                 raise CommandValidationError(
                     "CAPABILITY_NOT_ALLOWED",
-                    "Write capabilities are disabled in this milestone.",
+                    "Sensitive write capabilities are disabled in this milestone.",
                 )
             if "normal" not in tool.allowed_scopes:
                 raise CommandValidationError(
                     "SCOPE_DENIED",
                     "Capability is not allowed in normal scope.",
                 )
+            if tool.requires_approval:
+                action_step_count += 1
+                if not step.requires_approval or not plan.requires_approval:
+                    raise CommandValidationError(
+                        "APPROVAL_REQUIRED",
+                        f"Capability '{step.capability}' requires explicit user approval.",
+                    )
+                if action_step_count > 1:
+                    raise CommandValidationError(
+                        "INVALID_PLAN",
+                        "At most one user-approved action step is allowed per plan.",
+                    )
+
             if step.expected_output != tool.output_model.__name__:
                 raise CommandValidationError(
                     "INVALID_PLAN",
                     f"Unexpected output contract '{step.expected_output}' for '{step.capability}'.",
                 )
             try:
-                tool.input_model.model_validate(step.arguments)
+                validated_args = tool.input_model.model_validate(step.arguments)
             except ValidationError:
                 raise CommandValidationError(
                     "INVALID_ARGUMENTS",
                     f"Invalid arguments for capability '{step.capability}'.",
                 ) from None
+
+            if step.capability == "tab.switch" and known_normal_tabs is not None:
+                target_id = validated_args.model_dump().get("target_tab_id")
+                if target_id not in known_normal_tabs:
+                    raise CommandValidationError(
+                        "UNAUTHORIZED_TAB",
+                        "Target switch tab is not an authorized normal tab.",
+                    )
 
             # Enforce acyclic forward-only dependencies against already declared steps.
             for dep in step.depends_on:

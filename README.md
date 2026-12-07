@@ -68,18 +68,26 @@ py -3.12 -m venv .venv
 
 In a second PowerShell window run `Invoke-RestMethod http://127.0.0.1:8765/health`. The JSON response is `{"status":"ok"}`. Stop the process with Ctrl+C. On Linux substitute `python3.12` for the launcher and `.venv/bin/python` for the environment interpreter.
 
-## Assistant (Phase 3, milestones 1–2)
+## Assistant (Phase 3, milestones 1–3)
 
-In a normal browser window, the right-hand **Assistant** sidebar connects over a per-launch authenticated local channel to the Python command coordinator. Supported read-only capabilities on the explicitly authorized normal tab are:
+In a normal browser window, the right-hand **Assistant** sidebar connects over a per-launch authenticated local channel to the Python command coordinator.
 
-- `tab.read_title` — read page title (`What is the page title?`)
-- `tab.read_url` — read sanitized HTTP(S) URL without query or fragment (`Get the current URL`)
-- `tab.read_text` — read bounded visible page text (`Read the visible page text`)
-- `tab.read_headings_links` — extract visible headings and sanitized HTTP(S) links (`Extract headings and links`)
-- `tab.read_metadata` — retrieve permitted tab metadata (`Get tab metadata`)
-- `tab.summarize` — multi-step summarization (`Summarize this page`, reading visible text first then summarizing)
+- **Read-only capabilities**:
+  - `tab.read_title` — read page title (`What is the page title?`)
+  - `tab.read_url` — read sanitized HTTP(S) URL without query or fragment (`Get the current URL`)
+  - `tab.read_text` — read bounded visible page text (`Read the visible page text`)
+  - `tab.read_headings_links` — extract visible headings and sanitized HTTP(S) links (`Extract headings and links`)
+  - `tab.read_metadata` — retrieve permitted tab metadata (`Get tab metadata`)
+  - `tab.summarize` — multi-step summarization (`Summarize this page`, reading visible text first then summarizing)
+- **User-authorized browser actions** (each pauses in `AWAITING_APPROVAL` and requires clicking **Approve** in the single-use confirmation card):
+  - `tab.navigate` — navigate the active normal tab to an explicitly approved HTTP(S) destination (`Open https://example.org`)
+  - `tab.open_new` — open a website in a new normal tab (`Open https://example.org in a new tab`)
+  - `tab.reload` — reload the authorized normal tab (`Reload this page`)
+  - `tab.go_back` / `tab.go_forward` — navigate backward or forward only when history destination is known and safe HTTP(S) (`Go back`, `Go forward`)
+  - `tab.switch` — switch focus between authorized normal tabs (`Switch to tab 2`)
+  - `tab.activate_link` — propose opening a verified visible HTTP(S) webpage link (`Open the Docs link`)
 
-The sidebar shows command interpretation, deterministic vs. local Ollama source, per-step execution progress, clarification prompts for ambiguous input, and **Cancel** controls. Write commands, arbitrary script execution, shell commands, password/hidden-field/cookie inspection, and private windows are rejected. Private windows omit the Assistant controls and have no AI channel access.
+The sidebar supports multi-turn clarification (for example refining a vague request across turns before providing a destination URL), **Approve** / **Reject** action confirmation, **Cancel**, and **Reset** for temporary in-memory conversation context. Arbitrary DOM clicks, form submissions, messaging, purchases, script execution, shell commands, password/cookie inspection, and private windows remain rejected. Private windows omit the Assistant controls and have no AI channel access.
 
 ## Configuration
 

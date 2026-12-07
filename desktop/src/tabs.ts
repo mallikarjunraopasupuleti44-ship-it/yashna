@@ -30,11 +30,12 @@ export class TabManager<T extends Tab> {
     if (!tab) throw Error("Tab no longer exists");
     return tab;
   }
-  create() {
+  create(): string {
     if (this.stopped) throw Error("Window is closing");
     const tab = this.factory(randomUUID());
     this.ordered.push(tab);
     this.select(tab.state.id);
+    return tab.state.id;
   }
   restore(layout: Layout) {
     if (this.stopped || this.ordered.length)

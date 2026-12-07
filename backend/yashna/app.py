@@ -23,6 +23,7 @@ from .auth import (
 )
 from .commands import (
     ActionNotFoundError,
+    ApprovalDecisionSubmission,
     BrokerActionResult,
     CommandCoordinator,
     CommandNotFoundError,
@@ -148,6 +149,20 @@ def create_app(
     ) -> dict[str, Any]:
         return describe_provider_status(model_provider)
 
+    @app.get("/v1/conversation")
+    async def get_conversation(
+        conversation_id: str | None = None,
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return active_coordinator.get_conversation_summary(session_id, conversation_id)
+
+    @app.post("/v1/conversation/reset")
+    async def reset_conversation(
+        conversation_id: str | None = None,
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return active_coordinator.reset_conversation(session_id, conversation_id)
+
     @app.post("/v1/commands", response_model=CommandResult)
     async def submit_command(
         submission: CommandSubmission,
@@ -200,6 +215,68 @@ def create_app(
                 yield f"event: state\ndata: {payload}\n\n"
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    @app.post("/v1/commands/{command_id}/approve", response_model=CommandResult)
+    async def approve_command_proposal(
+        command_id: str,
+        decision: ApprovalDecisionSubmission,
+        session_id: str = Depends(require_desktop_channel),
+    ) -> CommandResult:
+        expected_session_id = auth.session_id or ""
+        try:
+            return await active_coordinator.approve_proposal(
+                command_id,
+                decision.proposal_id,
+                session_id=session_id,
+                expected_session_id=expected_session_id,
+                binding_digest=decision.binding_digest,
+            )
+        except CommandNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Command not found",
+            ) from None
+        except CommandValidationError as exc:
+            status_code = (
+                status.HTTP_409_CONFLICT
+                if exc.code
+                in {
+                    "APPROVAL_REPLAYED",
+                    "APPROVAL_EXPIRED",
+                    "APPROVAL_INVALIDATED",
+                    "APPROVAL_NOT_PENDING",
+                }
+                else status.HTTP_400_BAD_REQUEST
+            )
+            raise HTTPException(
+                status_code=status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.post("/v1/commands/{command_id}/reject", response_model=CommandResult)
+    async def reject_command_proposal(
+        command_id: str,
+        decision: ApprovalDecisionSubmission,
+        session_id: str = Depends(require_desktop_channel),
+    ) -> CommandResult:
+        expected_session_id = auth.session_id or ""
+        try:
+            return await active_coordinator.reject_proposal(
+                command_id,
+                decision.proposal_id,
+                session_id=session_id,
+                expected_session_id=expected_session_id,
+            )
+        except CommandNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Command not found",
+            ) from None
+        except CommandValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
 
     @app.post(
         "/v1/commands/{command_id}/actions/{action_id}/result",
@@ -254,6 +331,7 @@ def create_app(
                     "effect_class": tool.effect_class.value,
                     "allowed_scopes": sorted(tool.allowed_scopes),
                     "requires_broker": tool.requires_broker,
+                    "requires_approval": tool.requires_approval,
                     "expected_output": tool.output_model.__name__,
                     "default_deadline_ms": tool.default_deadline_ms,
                     "max_deadline_ms": tool.max_deadline_ms,

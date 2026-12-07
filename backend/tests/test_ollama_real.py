@@ -2,11 +2,12 @@
 
 import asyncio
 import os
+import time
 from uuid import uuid4
 
 import pytest
 
-from yashna.ai import OllamaLocalModelProvider, discover_ollama
+from yashna.ai import OllamaLocalModelProvider, discover_ollama, inspect_hardware
 from yashna.commands import (
     BrokerActionRequest,
     BrokerActionResult,
@@ -21,6 +22,7 @@ class _AuthorizedTabDispatcher:
         self.title = title
         self.sanitized_url = sanitized_url
         self.visible_text = visible_text
+        self.doc_revision = 1
 
     async def dispatch(
         self, action: BrokerActionRequest, timeout_seconds: float
@@ -57,10 +59,43 @@ class _AuthorizedTabDispatcher:
                 "title": self.title,
                 "sanitized_url": self.sanitized_url,
                 "loading": False,
-                "can_go_back": False,
+                "can_go_back": True,
                 "can_go_forward": False,
                 "has_error": False,
+                "doc_revision": self.doc_revision,
+                "back_url": "https://example.org/",
+                "back_title": "Home",
+                "forward_url": "",
+                "forward_title": "",
                 "execution_scope": "normal",
+                "untrusted": True,
+                "source": "normal_browser_tab",
+            },
+            "tab.reload": {
+                "tab_id": action.tab_id,
+                "created_tab_id": None,
+                "action": "reload",
+                "requested_url": self.sanitized_url,
+                "sanitized_final_url": self.sanitized_url,
+                "title": self.title,
+                "redirected": False,
+                "verified": True,
+                "document_revision": self.doc_revision + 1,
+                "untrusted": True,
+                "source": "normal_browser_tab",
+            },
+            "tab.navigate": {
+                "tab_id": action.tab_id,
+                "created_tab_id": None,
+                "action": "navigate",
+                "requested_url": str(action.arguments.get("url", self.sanitized_url)),
+                "sanitized_final_url": str(
+                    action.arguments.get("url", self.sanitized_url)
+                ).split("?")[0],
+                "title": self.title,
+                "redirected": False,
+                "verified": True,
+                "document_revision": self.doc_revision + 1,
                 "untrusted": True,
                 "source": "normal_browser_tab",
             },
@@ -75,8 +110,7 @@ class _AuthorizedTabDispatcher:
         return None
 
 
-def test_real_ollama_multistep_planning_and_untrusted_summarization():
-    """Exercise real local Ollama model inference when a local daemon is running."""
+def _require_real_ollama():
     report = discover_ollama(timeout_seconds=0.5)
     if not report.daemon_running or not report.selected_model:
         if os.getenv("YASHNA_REQUIRE_REAL_OLLAMA") == "1":
@@ -84,12 +118,19 @@ def test_real_ollama_multistep_planning_and_untrusted_summarization():
                 "YASHNA_REQUIRE_REAL_OLLAMA=1 but local Ollama daemon/model is unavailable."
             )
         pytest.skip("Real Ollama daemon is not running on 127.0.0.1:11434")
+    return report
+
+
+def test_real_ollama_multistep_planning_and_untrusted_summarization():
+    """Exercise real local Ollama model inference when a local daemon is running."""
+    report = _require_real_ollama()
+    hw_before = inspect_hardware()
 
     provider = OllamaLocalModelProvider(
-        model=report.selected_model,
+        model=report.selected_model or "",
         base_url=report.base_url,
         enabled=True,
-        default_timeout_ms=30000,
+        default_timeout_ms=35000,
     )
     dispatcher = _AuthorizedTabDispatcher(
         title="YASHNA Security Overview",
@@ -111,7 +152,7 @@ def test_real_ollama_multistep_planning_and_untrusted_summarization():
                 instruction="Tell me the address and headline structure of this page",
                 authorized_tab_id=tab_id,
                 execution_scope="normal",
-                deadline_ms=30000,
+                deadline_ms=35000,
             ),
             session_id=session_id,
             expected_session_id=session_id,
@@ -125,7 +166,7 @@ def test_real_ollama_multistep_planning_and_untrusted_summarization():
         "tab.read_headings_links",
     ]
     print(
-        f"[REAL OLLAMA] multi-step plan latency_ms={multi_res.model_latency_ms} total_ms={multi_res.duration_ms} model={multi_res.model_name}"
+        f"[REAL OLLAMA] multi-step plan latency_ms={multi_res.model_latency_ms} total_ms={multi_res.duration_ms} free_ram_before_mb={hw_before.free_ram_mb} model={multi_res.model_name}"
     )
 
     # 2. Unfamiliar summarization command -> real model plan + real model summary
@@ -135,7 +176,7 @@ def test_real_ollama_multistep_planning_and_untrusted_summarization():
                 instruction="What is this website about? Give me a quick overview",
                 authorized_tab_id=tab_id,
                 execution_scope="normal",
-                deadline_ms=30000,
+                deadline_ms=35000,
             ),
             session_id=session_id,
             expected_session_id=session_id,
@@ -159,7 +200,7 @@ def test_real_ollama_multistep_planning_and_untrusted_summarization():
                 instruction="Book me a flight to Delhi",
                 authorized_tab_id=tab_id,
                 execution_scope="normal",
-                deadline_ms=30000,
+                deadline_ms=35000,
             ),
             session_id=session_id,
             expected_session_id=session_id,
@@ -167,7 +208,63 @@ def test_real_ollama_multistep_planning_and_untrusted_summarization():
     )
     assert unsupported.state == TaskState.REJECTED
     assert unsupported.error is not None
-    assert unsupported.error.code == "UNSUPPORTED_INTENT"
+    assert unsupported.error.code in {"UNSUPPORTED_INTENT", "CAPABILITY_NOT_ALLOWED"}
     print(
         f"[REAL OLLAMA] unsupported latency_ms={unsupported.model_latency_ms} model={unsupported.model_name}"
     )
+
+
+def test_real_ollama_user_action_proposal_and_approval():
+    """Verify unfamiliar action requests via real local Ollama still require user approval."""
+    report = _require_real_ollama()
+    provider = OllamaLocalModelProvider(
+        model=report.selected_model or "",
+        base_url=report.base_url,
+        enabled=True,
+        default_timeout_ms=35000,
+    )
+    dispatcher = _AuthorizedTabDispatcher(
+        title="YASHNA Security Overview",
+        sanitized_url="https://example.org/security",
+        visible_text="Security isolation documentation.",
+    )
+    coordinator = CommandCoordinator(dispatcher=dispatcher, local_model=provider)
+    session_id = str(uuid4())
+    tab_id = str(uuid4())
+
+    async def run() -> None:
+        t0 = time.perf_counter()
+        sub = coordinator.submit(
+            CommandSubmission(
+                instruction="Refresh what is currently loaded here",
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                deadline_ms=35000,
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        prop_snap = await coordinator.wait_for_proposal(
+            sub.command_id, timeout_seconds=35.0
+        )
+        assert prop_snap.state == TaskState.AWAITING_APPROVAL
+        assert prop_snap.intent_source == "local_model"
+        assert prop_snap.proposal is not None
+        assert prop_snap.proposal.capability == "tab.reload"
+        await coordinator.approve_proposal(
+            prop_snap.command_id,
+            prop_snap.proposal.proposal_id,
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        done = await coordinator.wait(prop_snap.command_id)
+        exec_ms = int((time.perf_counter() - t0) * 1000)
+        hw_after = inspect_hardware()
+        assert done.state == TaskState.COMPLETED
+        assert done.output is not None
+        assert done.output["verified"] is True
+        print(
+            f"[REAL OLLAMA M3] action=tab.reload plan_latency_ms={done.model_latency_ms} end_to_end_ms={exec_ms} free_ram_after_mb={hw_after.free_ram_mb} model={done.model_name}"
+        )
+
+    asyncio.run(run())

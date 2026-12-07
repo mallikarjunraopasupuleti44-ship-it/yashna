@@ -1,4 +1,9 @@
-import type { AssistantCommandResult } from "./contract";
+import { randomUUID } from "node:crypto";
+import type {
+  ActionProposalSnapshot,
+  AssistantCommandResult,
+  BrowserContextSnapshot,
+} from "./contract";
 import type { BackendChannel } from "./backend";
 import type { BrokerActionRequest, BrokerActionResult } from "./action-broker";
 
@@ -19,13 +24,18 @@ export interface BrokerExecutor {
     action: BrokerActionRequest,
     signal?: AbortSignal,
   ): BrokerActionResult | Promise<BrokerActionResult>;
+  authorizeApproval?(proposal: ActionProposalSnapshot): void;
+  revokeApproval?(proposalId: string): void;
 }
 
 export class AssistantClient {
   private channel: BackendChannel | null = null;
   private broker: BrokerExecutor | null = null;
+  private conversationId: string = randomUUID();
   private activeControllers = new Map<string, AbortController>();
   private handledActions = new Set<string>();
+  private pendingProposals = new Map<string, ActionProposalSnapshot>();
+  private decidingProposals = new Set<string>();
 
   setChannel(channel: BackendChannel | null, broker: BrokerExecutor | null) {
     this.channel = channel;
@@ -40,12 +50,34 @@ export class AssistantClient {
     return this.channel?.localModel;
   }
 
+  get currentConversationId() {
+    return this.conversationId;
+  }
+
+  async resetConversation() {
+    if (!this.channel) {
+      this.conversationId = randomUUID();
+      return;
+    }
+    const resp = await this.channel.request(
+      `/v1/conversation/reset?conversation_id=${encodeURIComponent(this.conversationId)}`,
+      { method: "POST" },
+    );
+    if (resp.ok) {
+      const body = (await resp.json()) as { conversation_id?: string };
+      this.conversationId = body.conversation_id || randomUUID();
+    } else {
+      this.conversationId = randomUUID();
+    }
+  }
+
   async run(
     instruction: string,
     authorizedTabId: string,
     executionScope: "normal" | "private" | "unknown",
     onUpdate: (result: AssistantCommandResult) => void,
-    deadlineMs = 25000,
+    deadlineMs = 45000,
+    browserContext?: BrowserContextSnapshot,
   ): Promise<AssistantCommandResult> {
     if (!this.channel || !this.broker)
       throw Error("Local AI backend channel is unavailable.");
@@ -56,10 +88,12 @@ export class AssistantClient {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        conversation_id: this.conversationId,
         instruction,
         authorized_tab_id: authorizedTabId,
         execution_scope: executionScope,
         deadline_ms: deadlineMs,
+        ...(browserContext ? { browser_context: browserContext } : {}),
       }),
     });
     if (!createResp.ok) {
@@ -77,6 +111,7 @@ export class AssistantClient {
     }
 
     let latest = (await createResp.json()) as CoordinatorState;
+    if (latest.conversation_id) this.conversationId = latest.conversation_id;
     onUpdate(stripInternal(latest));
     if (TERMINAL.has(latest.state)) return stripInternal(latest);
 
@@ -111,6 +146,21 @@ export class AssistantClient {
                 dataLines.join("\n"),
               ) as CoordinatorState;
               latest = snapshot;
+              if (snapshot.conversation_id) {
+                this.conversationId = snapshot.conversation_id;
+              }
+              if (
+                snapshot.state === "AWAITING_APPROVAL" &&
+                snapshot.proposal &&
+                snapshot.proposal.status === "pending"
+              ) {
+                this.pendingProposals.set(
+                  snapshot.command_id,
+                  snapshot.proposal,
+                );
+              } else if (TERMINAL.has(snapshot.state)) {
+                this.pendingProposals.delete(snapshot.command_id);
+              }
               onUpdate(stripInternal(snapshot));
               if (
                 snapshot.pending_action &&
@@ -136,7 +186,7 @@ export class AssistantClient {
                         action_id: pending.action_id,
                         ok: false,
                         error_code: "BROKER_ERROR",
-                        error_message: "Browser tab inspection failed.",
+                        error_message: "Browser tab action failed.",
                       },
                     ),
                   );
@@ -167,7 +217,109 @@ export class AssistantClient {
       }
       throw err;
     } finally {
+      this.pendingProposals.delete(latest.command_id);
       this.activeControllers.delete(latest.command_id);
+    }
+  }
+
+  async approve(
+    commandId: string,
+    proposalId: string,
+  ): Promise<AssistantCommandResult> {
+    if (!this.channel || !this.broker)
+      throw Error("Backend channel is unavailable.");
+    const proposal = this.pendingProposals.get(commandId);
+    if (
+      !proposal ||
+      proposal.proposal_id !== proposalId ||
+      this.decidingProposals.has(proposalId)
+    ) {
+      throw Error("Action proposal is not pending or has expired.");
+    }
+    this.decidingProposals.add(proposalId);
+    if (typeof this.broker.authorizeApproval === "function") {
+      this.broker.authorizeApproval(proposal);
+    }
+    try {
+      const resp = await this.channel.request(
+        `/v1/commands/${encodeURIComponent(commandId)}/approve`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            proposal_id: proposalId,
+            binding_digest: proposal.binding_digest,
+          }),
+        },
+      );
+      if (!resp.ok) {
+        this.broker.revokeApproval?.(proposalId);
+        let msg = "Could not approve action.";
+        try {
+          const detail = (await resp.json()) as {
+            detail?: { message?: string } | string;
+          };
+          if (typeof detail?.detail === "string") msg = detail.detail;
+          else if (detail?.detail?.message) msg = detail.detail.message;
+        } catch {
+          /* Ignore parse failure. */
+        }
+        throw Error(msg);
+      }
+      this.pendingProposals.delete(commandId);
+      return stripInternal((await resp.json()) as CoordinatorState);
+    } catch (err) {
+      this.broker.revokeApproval?.(proposalId);
+      throw err;
+    } finally {
+      this.decidingProposals.delete(proposalId);
+    }
+  }
+
+  async reject(
+    commandId: string,
+    proposalId: string,
+  ): Promise<AssistantCommandResult> {
+    if (!this.channel) throw Error("Backend channel is unavailable.");
+    const proposal = this.pendingProposals.get(commandId);
+    if (
+      !proposal ||
+      proposal.proposal_id !== proposalId ||
+      this.decidingProposals.has(proposalId)
+    ) {
+      throw Error("Action proposal is not pending.");
+    }
+    this.decidingProposals.add(proposalId);
+    this.broker?.revokeApproval?.(proposalId);
+    this.pendingProposals.delete(commandId);
+    try {
+      const resp = await this.channel.request(
+        `/v1/commands/${encodeURIComponent(commandId)}/reject`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            proposal_id: proposalId,
+            binding_digest: proposal.binding_digest,
+          }),
+        },
+      );
+      if (!resp.ok) {
+        let msg = "Could not reject action.";
+        try {
+          const detail = (await resp.json()) as {
+            detail?: { message?: string } | string;
+          };
+          if (typeof detail?.detail === "string") msg = detail.detail;
+          else if (detail?.detail?.message) msg = detail.detail.message;
+        } catch {
+          /* Ignore parse failure. */
+        }
+        throw Error(msg);
+      }
+      return stripInternal((await resp.json()) as CoordinatorState);
+    } finally {
+      this.decidingProposals.delete(proposalId);
     }
   }
 
@@ -204,6 +356,11 @@ export class AssistantClient {
   }
 
   async cancel(commandId: string): Promise<AssistantCommandResult> {
+    const proposal = this.pendingProposals.get(commandId);
+    if (proposal) {
+      this.broker?.revokeApproval?.(proposal.proposal_id);
+      this.pendingProposals.delete(commandId);
+    }
     this.activeControllers.get(commandId)?.abort();
     if (!this.channel) throw Error("Backend channel is unavailable.");
     const resp = await this.channel.request(
@@ -225,6 +382,7 @@ export class AssistantClient {
           .catch(() => {});
       }
     }
+    this.pendingProposals.clear();
     this.activeControllers.clear();
   }
 }

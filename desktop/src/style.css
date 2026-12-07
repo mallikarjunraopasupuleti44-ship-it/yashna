@@ -101,6 +101,27 @@ aside .assistant-clarification {
   color: #a9c7e8;
   margin: 6px 0;
 }
+aside .assistant-proposal {
+  border: 1px solid #4e6986;
+  background: #1d242e;
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin: 8px 0;
+}
+aside .assistant-proposal h3 {
+  font-size: 13px;
+  margin: 0 0 6px 0;
+  color: #e8ecf2;
+}
+aside .assistant-proposal p {
+  font-size: 12px;
+  margin: 3px 0;
+  color: #cfd7e0;
+}
+aside .assistant-proposal-meta {
+  color: #93a7be;
+  margin-bottom: 6px;
+}
 h2 {
   font-size: 16px;
 }

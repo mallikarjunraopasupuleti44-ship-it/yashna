@@ -3,6 +3,15 @@ import type { BrowserWindow, Session, Input, Event } from "electron";
 import type { TabState } from "./contract";
 import { webURL } from "./policy";
 
+export interface VerifiedNavigationResult {
+  ok: boolean;
+  actualUrl: string;
+  title: string;
+  docRevision: number;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
 // Fixed parameterless read-only DOM inspector executed only inside the sandboxed
 // guest renderer. Excludes form inputs, passwords, hidden elements, cookies, and storage.
 const SAFE_READ_ONLY_INSPECT_SCRIPT = `(() => {
@@ -96,6 +105,24 @@ export function createGuest(
     error: "",
   };
   let disposed = false;
+  let docRevision = 0;
+  let onRestrictedNavigation: ((blockedUrl: string) => void) | undefined;
+
+  function safeEntrySummary(
+    entry: Electron.NavigationEntry | null | undefined,
+  ) {
+    if (!entry || typeof entry.url !== "string") return { url: "", title: "" };
+    try {
+      const checked = webURL(entry.url, false);
+      return {
+        url: checked,
+        title: typeof entry.title === "string" ? entry.title.slice(0, 256) : "",
+      };
+    } catch {
+      return { url: "", title: "" };
+    }
+  }
+
   function refresh() {
     if (disposed || page.isDestroyed()) return;
     if (!page.isCrashed()) {
@@ -112,6 +139,7 @@ export function createGuest(
       webURL(event.url);
     } catch {
       event.preventDefault();
+      onRestrictedNavigation?.(event.url);
     }
   }
   function assertAuthorized(expectedSession: Session) {
@@ -127,6 +155,7 @@ export function createGuest(
   page.on("before-input-event", shortcut);
   page.on("did-start-navigation", (e) => {
     if (e.isMainFrame) {
+      docRevision += 1;
       state.error = "";
       refresh();
     }
@@ -146,7 +175,10 @@ export function createGuest(
         recordVisit(page.session, visit.status, visit.url, page.getTitle());
     });
   } else page.on("did-navigate", refresh);
-  page.on("did-navigate-in-page", refresh);
+  page.on("did-navigate-in-page", () => {
+    docRevision += 1;
+    refresh();
+  });
   page.on("page-title-updated", (_event, title) => {
     state.title = title.slice(0, 256);
     changed();
@@ -173,6 +205,205 @@ export function createGuest(
       height: Math.max(0, h - 138),
     });
   }
+
+  async function runVerifiedNavigation(
+    expectedSession: Session,
+    trigger: () => Promise<void> | void,
+    timeoutMs = 15000,
+    settleOnTriggerResolve = false,
+  ): Promise<VerifiedNavigationResult> {
+    assertAuthorized(expectedSession);
+    let blockedUrl = "";
+    let failedCode: number | null = null;
+    let httpStatus = 0;
+    let gone = false;
+
+    return new Promise<VerifiedNavigationResult>((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        if (onRestrictedNavigation === handleRestricted) {
+          onRestrictedNavigation = undefined;
+        }
+        page.removeListener("did-fail-load", onFail);
+        page.removeListener("did-navigate", onNavigate);
+        page.removeListener("did-finish-load", onFinish);
+        page.removeListener("did-navigate-in-page", onInPage);
+        page.removeListener("render-process-gone", onGone);
+        page.removeListener("destroyed", onGone);
+      };
+      const finish = (res: VerifiedNavigationResult) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      };
+      const handleRestricted = (url: string) => {
+        blockedUrl = url;
+        finish({
+          ok: false,
+          actualUrl: page.isDestroyed() ? "" : page.getURL(),
+          title: page.isDestroyed() ? "" : page.getTitle(),
+          docRevision,
+          errorCode: "BLOCKED_REDIRECT",
+          errorMessage: "Navigation redirect to a disallowed URL was blocked.",
+        });
+      };
+      const onFail = (
+        _e: unknown,
+        code: number,
+        _desc: string,
+        _url: string,
+        main: boolean,
+      ) => {
+        if (!main) return;
+        if (blockedUrl) {
+          handleRestricted(blockedUrl);
+          return;
+        }
+        if (code !== -3) {
+          failedCode = code;
+          finish({
+            ok: false,
+            actualUrl: page.isDestroyed() ? "" : page.getURL(),
+            title: page.isDestroyed() ? "" : page.getTitle(),
+            docRevision,
+            errorCode: "NAVIGATION_FAILED",
+            errorMessage: "Page load failed (" + code + ").",
+          });
+        }
+      };
+      const onNavigate = (_e: unknown, _url: string, status: number) => {
+        httpStatus = status;
+      };
+      const settleSuccess = () => {
+        if (disposed || page.isDestroyed() || page.isCrashed() || gone) {
+          finish({
+            ok: false,
+            actualUrl: "",
+            title: "",
+            docRevision,
+            errorCode: "TAB_UNAVAILABLE",
+            errorMessage: "Tab closed or stopped during navigation.",
+          });
+          return;
+        }
+        if (blockedUrl) {
+          finish({
+            ok: false,
+            actualUrl: page.getURL(),
+            title: page.getTitle(),
+            docRevision,
+            errorCode: "BLOCKED_REDIRECT",
+            errorMessage:
+              "Navigation redirect to a disallowed URL was blocked.",
+          });
+          return;
+        }
+        if (failedCode !== null) {
+          finish({
+            ok: false,
+            actualUrl: page.getURL(),
+            title: page.getTitle(),
+            docRevision,
+            errorCode: "NAVIGATION_FAILED",
+            errorMessage: "Page load failed (" + failedCode + ").",
+          });
+          return;
+        }
+        if (httpStatus >= 400) {
+          finish({
+            ok: false,
+            actualUrl: page.getURL(),
+            title: page.getTitle(),
+            docRevision,
+            errorCode: "NAVIGATION_FAILED",
+            errorMessage:
+              "Destination returned HTTP error status " + httpStatus + ".",
+          });
+          return;
+        }
+        const finalUrl = page.getURL();
+        try {
+          const valid = webURL(finalUrl, false);
+          finish({
+            ok: true,
+            actualUrl: valid,
+            title: page.getTitle(),
+            docRevision,
+          });
+        } catch {
+          finish({
+            ok: false,
+            actualUrl: finalUrl,
+            title: page.getTitle(),
+            docRevision,
+            errorCode: "NAVIGATION_FAILED",
+            errorMessage: "Tab did not reach a valid HTTP(S) destination.",
+          });
+        }
+      };
+      const onFinish = () => settleSuccess();
+      const onInPage = () => settleSuccess();
+      const onGone = () => {
+        gone = true;
+        finish({
+          ok: false,
+          actualUrl: "",
+          title: "",
+          docRevision,
+          errorCode: "TAB_UNAVAILABLE",
+          errorMessage: "Tab closed or renderer stopped during navigation.",
+        });
+      };
+
+      const timer = setTimeout(() => {
+        finish({
+          ok: false,
+          actualUrl: page.isDestroyed() ? "" : page.getURL(),
+          title: page.isDestroyed() ? "" : page.getTitle(),
+          docRevision,
+          errorCode: "NAVIGATION_TIMEOUT",
+          errorMessage: "Navigation timed out before completing.",
+        });
+      }, timeoutMs);
+
+      onRestrictedNavigation = handleRestricted;
+      page.on("did-fail-load", onFail);
+      page.on("did-navigate", onNavigate);
+      page.on("did-finish-load", onFinish);
+      page.on("did-navigate-in-page", onInPage);
+      page.once("render-process-gone", onGone);
+      page.once("destroyed", onGone);
+
+      Promise.resolve()
+        .then(() => trigger())
+        .then(() => {
+          if (
+            settleOnTriggerResolve &&
+            !settled &&
+            !page.isDestroyed() &&
+            !page.isLoadingMainFrame()
+          ) {
+            settleSuccess();
+          }
+        })
+        .catch(() => {
+          if (blockedUrl) handleRestricted(blockedUrl);
+          else if (!settled) {
+            finish({
+              ok: false,
+              actualUrl: page.isDestroyed() ? "" : page.getURL(),
+              title: page.isDestroyed() ? "" : page.getTitle(),
+              docRevision,
+              errorCode: "NAVIGATION_FAILED",
+              errorMessage: "Navigation failed before completing.",
+            });
+          }
+        });
+    });
+  }
+
   return {
     state,
     resize,
@@ -186,14 +417,27 @@ export function createGuest(
     },
     readMetadata(expectedSession: Session) {
       assertAuthorized(expectedSession);
+      const history = page.navigationHistory;
+      const idx = history.getActiveIndex();
+      const back = history.canGoBack()
+        ? safeEntrySummary(history.getEntryAtIndex(idx - 1))
+        : { url: "", title: "" };
+      const forward = history.canGoForward()
+        ? safeEntrySummary(history.getEntryAtIndex(idx + 1))
+        : { url: "", title: "" };
       return {
         session: page.session,
         title: page.getTitle(),
         url: page.getURL(),
         loading: page.isLoadingMainFrame(),
-        canGoBack: page.navigationHistory.canGoBack(),
-        canGoForward: page.navigationHistory.canGoForward(),
+        canGoBack: Boolean(history.canGoBack() && back.url),
+        canGoForward: Boolean(history.canGoForward() && forward.url),
         hasError: Boolean(state.error),
+        docRevision,
+        backUrl: back.url,
+        backTitle: back.title,
+        forwardUrl: forward.url,
+        forwardTitle: forward.title,
       };
     },
     async readPageSnapshot(expectedSession: Session) {
@@ -205,6 +449,7 @@ export function createGuest(
           session: page.session,
           title,
           url,
+          docRevision,
           text: "",
           headings: [] as { level: number; text: string }[],
           links: [] as { text: string; href: string }[],
@@ -223,10 +468,96 @@ export function createGuest(
         session: page.session,
         title,
         url,
+        docRevision,
         text: typeof raw?.text === "string" ? raw.text : "",
         headings: Array.isArray(raw?.headings) ? raw.headings : [],
         links: Array.isArray(raw?.links) ? raw.links : [],
       };
+    },
+    async navigateVerified(expectedSession: Session, value: unknown) {
+      assertAuthorized(expectedSession);
+      const target = webURL(value, false);
+      return runVerifiedNavigation(
+        expectedSession,
+        () => page.loadURL(target),
+        15000,
+        true,
+      );
+    },
+    async reloadVerified(expectedSession: Session) {
+      assertAuthorized(expectedSession);
+      const curUrl = page.getURL();
+      if (!curUrl || curUrl === "about:blank") {
+        return {
+          ok: true,
+          actualUrl: "",
+          title: page.getTitle(),
+          docRevision,
+        };
+      }
+      return runVerifiedNavigation(expectedSession, () => page.reload());
+    },
+    async goHistoryVerified(
+      expectedSession: Session,
+      direction: "back" | "forward",
+    ) {
+      assertAuthorized(expectedSession);
+      const history = page.navigationHistory;
+      const idx = history.getActiveIndex();
+      if (direction === "back") {
+        if (!history.canGoBack()) {
+          return {
+            ok: false,
+            actualUrl: page.getURL(),
+            title: page.getTitle(),
+            docRevision,
+            errorCode: "NAVIGATION_UNAVAILABLE",
+            errorMessage: "No previous history entry is available.",
+          };
+        }
+        const entry = safeEntrySummary(history.getEntryAtIndex(idx - 1));
+        if (!entry.url) {
+          return {
+            ok: false,
+            actualUrl: page.getURL(),
+            title: page.getTitle(),
+            docRevision,
+            errorCode: "NAVIGATION_UNAVAILABLE",
+            errorMessage: "Previous history destination is unsafe or unknown.",
+          };
+        }
+        return runVerifiedNavigation(
+          expectedSession,
+          () => history.goBack(),
+          15000,
+        );
+      }
+      if (!history.canGoForward()) {
+        return {
+          ok: false,
+          actualUrl: page.getURL(),
+          title: page.getTitle(),
+          docRevision,
+          errorCode: "NAVIGATION_UNAVAILABLE",
+          errorMessage: "No forward history entry is available.",
+        };
+      }
+      const entry = safeEntrySummary(history.getEntryAtIndex(idx + 1));
+      if (!entry.url) {
+        return {
+          ok: false,
+          actualUrl: page.getURL(),
+          title: page.getTitle(),
+          docRevision,
+          errorCode: "NAVIGATION_UNAVAILABLE",
+          errorMessage: "Forward history destination is unsafe or unknown.",
+        };
+      }
+      return runVerifiedNavigation(
+        expectedSession,
+        () => history.goForward(),
+        15000,
+      );
     },
     show(visible: boolean) {
       if (visible) resize();
@@ -259,6 +590,7 @@ export function createGuest(
     },
     dispose() {
       disposed = true;
+      onRestrictedNavigation = undefined;
       if (!win.isDestroyed()) win.contentView.removeChildView(view);
       if (!page.isDestroyed()) page.close({ waitForBeforeUnload: false });
     },

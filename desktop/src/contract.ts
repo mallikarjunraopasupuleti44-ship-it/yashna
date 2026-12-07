@@ -13,6 +13,7 @@ export type AssistantTaskState =
   | "ROUTING"
   | "PLANNING"
   | "VALIDATING"
+  | "AWAITING_APPROVAL"
   | "EXECUTING"
   | "COMPLETED"
   | "FAILED"
@@ -35,13 +36,57 @@ export interface AssistantPlanStepResult {
   capability: string;
   depends_on: string[];
   expected_output: string;
+  requires_approval?: boolean;
   state: AssistantTaskState;
   duration_ms?: number | null;
   output?: Record<string, unknown> | null;
   error?: AssistantCommandError | null;
 }
+export interface ActionProposalSnapshot {
+  proposal_id: string;
+  command_id: string;
+  step_id: string;
+  capability: string;
+  action_label: string;
+  target_tab_id: string;
+  target_tab_title: string;
+  target_scope: "normal";
+  destination: string;
+  destination_tab_id?: string | null;
+  expected_effect: string;
+  parameters: Record<string, unknown>;
+  document_revision: number;
+  page_url: string;
+  session_id: string;
+  binding_digest: string;
+  created_at: string;
+  expires_at: string;
+  single_use: true;
+  status: "pending" | "approved" | "rejected" | "expired" | "consumed";
+}
+export interface TabSummaryContext {
+  tab_id: string;
+  title: string;
+  sanitized_url: string;
+  is_active: boolean;
+  is_blank: boolean;
+  loading: boolean;
+  can_go_back: boolean;
+  can_go_forward: boolean;
+  doc_revision: number;
+}
+export interface BrowserContextSnapshot {
+  active_tab_id: string;
+  doc_revision: number;
+  back_url: string;
+  back_title: string;
+  forward_url: string;
+  forward_title: string;
+  open_tabs: TabSummaryContext[];
+}
 export interface AssistantCommandResult {
   command_id: string;
+  conversation_id?: string | null;
   state: AssistantTaskState;
   capability: string | null;
   intent_source?: "deterministic" | "local_model" | "explicit" | null;
@@ -51,6 +96,7 @@ export interface AssistantCommandResult {
   authorized_tab_id: string;
   execution_scope: string;
   steps?: AssistantPlanStepResult[];
+  proposal?: ActionProposalSnapshot | null;
   output?: AssistantTitleOutput | Record<string, unknown> | null;
   error?: AssistantCommandError | null;
   clarification?: string | null;
@@ -85,7 +131,16 @@ export interface Bridge {
     instruction: string,
     tabId?: string,
   ): Promise<AssistantCommandResult>;
+  approveAssistant?(
+    commandId: string,
+    proposalId: string,
+  ): Promise<AssistantCommandResult>;
+  rejectAssistant?(
+    commandId: string,
+    proposalId: string,
+  ): Promise<AssistantCommandResult>;
   cancelAssistant?(commandId: string): Promise<AssistantCommandResult>;
+  resetAssistant?(): Promise<void>;
   state(): Promise<Snapshot>;
   listen(handler: (state: Snapshot) => void): () => void;
 }

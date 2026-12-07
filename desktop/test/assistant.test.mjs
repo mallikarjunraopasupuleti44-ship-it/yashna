@@ -675,3 +675,727 @@ async function waitFor(check) {
     await new Promise((r) => setTimeout(r, 10));
   }
 }
+
+test("ActionBroker single-use approvals enforce replay, expiration, parameter/revision binding, and failure checks", async () => {
+  const normal = { isPersistent: () => true };
+  const policy = new PrivacyPolicy(normal);
+  let docRevision = 3;
+  let currentUrl = "https://example.org/start";
+  let currentLinks = [{ text: "Docs", href: "https://example.org/docs" }];
+  let failRedirect = false;
+
+  const tabs = new TabManager(
+    (id) => ({
+      state: {
+        id,
+        title: "Tab " + id.slice(0, 4),
+        url: currentUrl,
+        loading: false,
+        back: true,
+        forward: false,
+        error: "",
+      },
+      show() {},
+      dispose() {},
+      readTitle: () => ({ session: normal, title: "Example Start" }),
+      readMetadata: () => ({
+        session: normal,
+        title: "Example Start",
+        url: currentUrl,
+        loading: false,
+        canGoBack: true,
+        canGoForward: false,
+        hasError: false,
+        docRevision,
+        backUrl: "https://example.org/prev",
+        backTitle: "Prev Page",
+        forwardUrl: "",
+        forwardTitle: "",
+      }),
+      readPageSnapshot: async () => ({
+        session: normal,
+        title: "Example Start",
+        url: currentUrl,
+        docRevision,
+        text: "Visible page",
+        headings: [],
+        links: currentLinks,
+      }),
+      async navigateVerified(_s, url) {
+        if (failRedirect) {
+          return {
+            ok: false,
+            actualUrl: currentUrl,
+            title: "Blocked",
+            docRevision,
+            errorCode: "BLOCKED_REDIRECT",
+            errorMessage: "Blocked redirect to file://",
+          };
+        }
+        docRevision += 1;
+        currentUrl = String(url);
+        return {
+          ok: true,
+          actualUrl: currentUrl,
+          title: "Loaded Destination",
+          docRevision,
+        };
+      },
+      async reloadVerified() {
+        docRevision += 1;
+        return {
+          ok: true,
+          actualUrl: currentUrl,
+          title: "Reloaded",
+          docRevision,
+        };
+      },
+      async goHistoryVerified(_s, dir) {
+        docRevision += 1;
+        currentUrl =
+          dir === "back"
+            ? "https://example.org/prev"
+            : "https://example.org/next";
+        return {
+          ok: true,
+          actualUrl: currentUrl,
+          title: "History Target",
+          docRevision,
+        };
+      },
+    }),
+    () => {},
+  );
+  const firstTab = tabs.create();
+  const secondTab = tabs.create();
+  tabs.select(firstTab);
+
+  const broker = new ActionBroker({
+    privacy: policy,
+    normalSession: normal,
+    tabs,
+    sessionId: "session-1234",
+    isClosing: () => false,
+  });
+
+  // 1. Execution without registered grant fails closed
+  const noGrant = await broker.execute(
+    makeAction({
+      capability: "tab.navigate",
+      tab_id: firstTab,
+      authorized_tab_id: firstTab,
+      arguments: { url: "https://example.org/target" },
+    }),
+  );
+  assert.equal(noGrant.ok, false);
+  assert.equal(noGrant.error_code, "APPROVAL_REQUIRED");
+
+  // 2. Single-use approval succeeds once, then replay fails
+  const cmdId = randomUUID();
+  const propId = randomUUID();
+  broker.authorizeApproval({
+    proposal_id: propId,
+    command_id: cmdId,
+    step_id: "s1",
+    capability: "tab.navigate",
+    action_label: "Navigate tab",
+    target_tab_id: firstTab,
+    target_tab_title: "Start",
+    target_scope: "normal",
+    destination: "https://example.org/target",
+    expected_effect: "Navigate tab",
+    parameters: { url: "https://example.org/target" },
+    document_revision: 3,
+    page_url: "https://example.org/start",
+    session_id: "session-1234",
+    binding_digest: "d".repeat(64),
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 10000).toISOString(),
+    single_use: true,
+    status: "approved",
+  });
+  const okNav = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      capability: "tab.navigate",
+      tab_id: firstTab,
+      authorized_tab_id: firstTab,
+      arguments: { url: "https://example.org/target" },
+      approval_token: {
+        proposal_id: propId,
+        binding_digest: "d".repeat(64),
+      },
+    }),
+  );
+  assert.equal(okNav.ok, true);
+  assert.equal(okNav.data.sanitized_final_url, "https://example.org/target");
+
+  const replay = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      capability: "tab.navigate",
+      tab_id: firstTab,
+      authorized_tab_id: firstTab,
+      arguments: { url: "https://example.org/target" },
+      approval_token: {
+        proposal_id: propId,
+        binding_digest: "d".repeat(64),
+      },
+    }),
+  );
+  assert.equal(replay.ok, false);
+  assert.equal(replay.error_code, "APPROVAL_REPLAYED");
+
+  // 3. Modified parameter rejected with APPROVAL_INVALIDATED
+  const p2 = randomUUID();
+  broker.authorizeApproval({
+    proposal_id: p2,
+    command_id: cmdId,
+    step_id: "s1",
+    capability: "tab.navigate",
+    action_label: "Navigate tab",
+    target_tab_id: firstTab,
+    target_tab_title: "Target",
+    target_scope: "normal",
+    destination: "https://example.org/expected",
+    expected_effect: "Navigate",
+    parameters: { url: "https://example.org/expected" },
+    document_revision: docRevision,
+    page_url: currentUrl,
+    session_id: "session-1234",
+    binding_digest: "e".repeat(64),
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 10000).toISOString(),
+    single_use: true,
+    status: "approved",
+  });
+  const tampered = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      capability: "tab.navigate",
+      tab_id: firstTab,
+      authorized_tab_id: firstTab,
+      arguments: { url: "https://evil.example/phish" },
+      approval_token: {
+        proposal_id: p2,
+        binding_digest: "e".repeat(64),
+      },
+    }),
+  );
+  assert.equal(tampered.ok, false);
+  assert.equal(tampered.error_code, "APPROVAL_INVALIDATED");
+
+  // 4. Changed document revision invalidates execution
+  const p3 = randomUUID();
+  broker.authorizeApproval({
+    proposal_id: p3,
+    command_id: cmdId,
+    step_id: "s1",
+    capability: "tab.reload",
+    action_label: "Reload tab",
+    target_tab_id: firstTab,
+    target_tab_title: "Target",
+    target_scope: "normal",
+    destination: currentUrl,
+    expected_effect: "Reload",
+    parameters: {},
+    document_revision: docRevision,
+    page_url: currentUrl,
+    session_id: "session-1234",
+    binding_digest: "f".repeat(64),
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 10000).toISOString(),
+    single_use: true,
+    status: "approved",
+  });
+  docRevision += 1;
+  const staleRev = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      capability: "tab.reload",
+      tab_id: firstTab,
+      authorized_tab_id: firstTab,
+      arguments: {},
+      approval_token: {
+        proposal_id: p3,
+        binding_digest: "f".repeat(64),
+      },
+    }),
+  );
+  assert.equal(staleRev.ok, false);
+  assert.equal(staleRev.error_code, "APPROVAL_INVALIDATED");
+
+  // 5. Tab switch & invisible link checks
+  const pSwitch = randomUUID();
+  broker.authorizeApproval({
+    proposal_id: pSwitch,
+    command_id: cmdId,
+    step_id: "s1",
+    capability: "tab.switch",
+    action_label: "Switch tab",
+    target_tab_id: firstTab,
+    target_tab_title: "Tab 1",
+    target_scope: "normal",
+    destination: "Tab 2",
+    destination_tab_id: secondTab,
+    expected_effect: "Switch to Tab 2",
+    parameters: { target_tab_id: secondTab },
+    document_revision: docRevision,
+    page_url: currentUrl,
+    session_id: "session-1234",
+    binding_digest: "a".repeat(64),
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 10000).toISOString(),
+    single_use: true,
+    status: "approved",
+  });
+  const switched = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      capability: "tab.switch",
+      tab_id: firstTab,
+      authorized_tab_id: firstTab,
+      arguments: { target_tab_id: secondTab },
+      approval_token: { proposal_id: pSwitch, binding_digest: "a".repeat(64) },
+    }),
+  );
+  assert.equal(switched.ok, true);
+  assert.equal(tabs.active, secondTab);
+
+  // Blocked redirect fails explicitly
+  failRedirect = true;
+  const pFail = randomUUID();
+  broker.authorizeApproval({
+    proposal_id: pFail,
+    command_id: cmdId,
+    step_id: "s1",
+    capability: "tab.navigate",
+    action_label: "Navigate tab",
+    target_tab_id: secondTab,
+    target_tab_title: "Tab 2",
+    target_scope: "normal",
+    destination: "https://example.org/bounce",
+    expected_effect: "Navigate",
+    parameters: { url: "https://example.org/bounce" },
+    document_revision: docRevision,
+    page_url: currentUrl,
+    session_id: "session-1234",
+    binding_digest: "b".repeat(64),
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 10000).toISOString(),
+    single_use: true,
+    status: "approved",
+  });
+  const blocked = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      capability: "tab.navigate",
+      tab_id: secondTab,
+      authorized_tab_id: secondTab,
+      arguments: { url: "https://example.org/bounce" },
+      approval_token: { proposal_id: pFail, binding_digest: "b".repeat(64) },
+    }),
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error_code, "BLOCKED_REDIRECT");
+  failRedirect = false;
+
+  // Link vanished after proposal is rejected
+  currentLinks = [];
+  const pLink = randomUUID();
+  broker.authorizeApproval({
+    proposal_id: pLink,
+    command_id: cmdId,
+    step_id: "s1",
+    capability: "tab.activate_link",
+    action_label: "Open visible link",
+    target_tab_id: secondTab,
+    target_tab_title: "Tab 2",
+    target_scope: "normal",
+    destination: "https://example.org/docs",
+    expected_effect: "Open link",
+    parameters: {
+      link_url: "https://example.org/docs",
+      link_text: "Docs",
+      document_revision: docRevision,
+      source_url: currentUrl,
+    },
+    document_revision: docRevision,
+    page_url: currentUrl,
+    session_id: "session-1234",
+    binding_digest: "c".repeat(64),
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 10000).toISOString(),
+    single_use: true,
+    status: "approved",
+  });
+  const vanished = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      capability: "tab.activate_link",
+      tab_id: secondTab,
+      authorized_tab_id: secondTab,
+      arguments: {
+        link_url: "https://example.org/docs",
+        link_text: "Docs",
+        document_revision: docRevision,
+        source_url: currentUrl,
+      },
+      approval_token: { proposal_id: pLink, binding_digest: "c".repeat(64) },
+    }),
+  );
+  assert.equal(vanished.ok, false);
+  assert.equal(vanished.error_code, "APPROVAL_INVALIDATED");
+});
+
+test("AssistantClient E2E multi-turn college portal clarification, approval, rejection and reset", async () => {
+  const interpreter = fileURLToPath(
+    new URL(
+      process.platform === "win32"
+        ? "../../.venv/Scripts/python.exe"
+        : "../../.venv/bin/python",
+      import.meta.url,
+    ),
+  );
+  const readyChannel = Promise.withResolvers();
+  const stop = startBackend(
+    interpreter,
+    () => {},
+    (ch) => {
+      if (ch) readyChannel.resolve(ch);
+    },
+  );
+  const timeout = setTimeout(
+    () => readyChannel.reject(Error("Channel startup timeout")),
+    12000,
+  );
+
+  try {
+    const channel = await readyChannel.promise;
+    const normal = { isPersistent: () => true };
+    const policy = new PrivacyPolicy(normal);
+    let url = "https://example.org/home";
+    let docRevision = 1;
+    const tabs = new TabManager(
+      (id) => ({
+        state: {
+          id,
+          title: "Home",
+          url,
+          loading: false,
+          back: false,
+          forward: false,
+          error: "",
+        },
+        show() {},
+        dispose() {},
+        readTitle: () => ({ session: normal, title: "Home" }),
+        readMetadata: () => ({
+          session: normal,
+          title: "Home",
+          url,
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+          hasError: false,
+          docRevision,
+          backUrl: "",
+          backTitle: "",
+          forwardUrl: "",
+          forwardTitle: "",
+        }),
+        async navigateVerified(_s, nextUrl) {
+          docRevision += 1;
+          url = String(nextUrl);
+          return {
+            ok: true,
+            actualUrl: url,
+            title: "Student Attendance Portal",
+            docRevision,
+          };
+        },
+      }),
+      () => {},
+    );
+    const tabId = tabs.create();
+    const broker = new ActionBroker({
+      privacy: policy,
+      normalSession: normal,
+      tabs,
+      sessionId: channel.sessionId,
+      isClosing: () => false,
+    });
+    const client = new AssistantClient();
+    client.setChannel(channel, broker);
+
+    // Multi-turn clarification workflow
+    const t1 = await client.run(
+      "Open my college portal.",
+      tabId,
+      "normal",
+      () => {},
+    );
+    assert.equal(t1.state, "REJECTED");
+    assert.match(t1.clarification, /college portal/i);
+
+    const t2 = await client.run(
+      "My student attendance portal.",
+      tabId,
+      "normal",
+      () => {},
+    );
+    assert.equal(t2.state, "REJECTED");
+    assert.match(t2.clarification, /http/i);
+
+    const actedProposals = new Set();
+    const t3 = await client.run(
+      "https://attendance.college.edu/portal",
+      tabId,
+      "normal",
+      (snap) => {
+        if (
+          snap.state === "AWAITING_APPROVAL" &&
+          snap.proposal?.status === "pending" &&
+          !actedProposals.has(snap.proposal.proposal_id)
+        ) {
+          actedProposals.add(snap.proposal.proposal_id);
+          void client.approve(snap.command_id, snap.proposal.proposal_id);
+        }
+      },
+    );
+    assert.equal(t3.state, "COMPLETED");
+    assert.equal(
+      t3.output.sanitized_final_url,
+      "https://attendance.college.edu/portal",
+    );
+
+    // Reject path
+    const tRej = await client.run(
+      "Open https://example.org/never-load",
+      tabId,
+      "normal",
+      (snap) => {
+        if (
+          snap.state === "AWAITING_APPROVAL" &&
+          snap.proposal?.status === "pending" &&
+          !actedProposals.has(snap.proposal.proposal_id)
+        ) {
+          actedProposals.add(snap.proposal.proposal_id);
+          void client.reject(snap.command_id, snap.proposal.proposal_id);
+        }
+      },
+    );
+    assert.equal(tRej.state, "REJECTED");
+    assert.equal(tRej.error.code, "ACTION_REJECTED_BY_USER");
+    assert.equal(url, "https://attendance.college.edu/portal");
+
+    // Conversation reset clears conversation ID cleanly
+    const prevConvId = client.currentConversationId;
+    await client.resetConversation();
+    assert.notEqual(client.currentConversationId, prevConvId);
+  } finally {
+    clearTimeout(timeout);
+    await stop();
+  }
+});
+
+test("Assistant sidebar UI renders ActionProposal Approve/Reject and Reset controls", async () => {
+  const dom = new JSDOM(await readFile("dist/index.html", "utf8"), {
+    runScripts: "outside-only",
+  });
+  const { window } = dom;
+  const doc = window.document;
+  let changed;
+  const decisions = [];
+  let resetCalls = 0;
+  const state = {
+    id: "tab-normal",
+    title: "Home",
+    loading: false,
+    url: "https://example.org/",
+    back: false,
+    forward: false,
+    error: "",
+  };
+  window.yashna = {
+    state: async () => ({
+      tabs: [state],
+      active: state.id,
+      backend: "Online",
+      assistantReady: true,
+      assistant: null,
+    }),
+    listen: (cb) => {
+      changed = cb;
+      return () => {};
+    },
+    action: async () => {},
+    navigate: async () => {},
+    runAssistant: async () => ({}),
+    approveAssistant: async (cid, pid) => {
+      decisions.push(["approve", cid, pid]);
+      return {
+        command_id: cid,
+        state: "COMPLETED",
+        capability: "tab.navigate",
+        authorized_tab_id: state.id,
+        execution_scope: "normal",
+        output: {
+          tab_id: state.id,
+          action: "navigate",
+          requested_url: "https://example.org/docs",
+          sanitized_final_url: "https://example.org/docs",
+          title: "Docs Page",
+          redirected: false,
+          verified: true,
+          document_revision: 2,
+          untrusted: true,
+          source: "normal_browser_tab",
+        },
+        started_at: "2026-12-07T00:00:00Z",
+      };
+    },
+    rejectAssistant: async (cid, pid) => {
+      decisions.push(["reject", cid, pid]);
+      return {
+        command_id: cid,
+        state: "REJECTED",
+        capability: "tab.navigate",
+        authorized_tab_id: state.id,
+        execution_scope: "normal",
+        error: {
+          code: "ACTION_REJECTED_BY_USER",
+          message: "Rejected by user.",
+        },
+        started_at: "2026-12-07T00:00:00Z",
+      };
+    },
+    resetAssistant: async () => {
+      resetCalls += 1;
+    },
+  };
+
+  try {
+    window.eval(await readFile("dist/ui.js", "utf8"));
+    await waitFor(() => doc.querySelector("[aria-label='Assistant command']"));
+
+    changed({
+      tabs: [state],
+      active: state.id,
+      backend: "Online",
+      assistantReady: true,
+      assistant: {
+        command_id: "cmd-prop-1",
+        state: "AWAITING_APPROVAL",
+        capability: "tab.navigate",
+        intent_source: "deterministic",
+        authorized_tab_id: state.id,
+        execution_scope: "normal",
+        proposal: {
+          proposal_id: "prop-1",
+          command_id: "cmd-prop-1",
+          step_id: "s1",
+          capability: "tab.navigate",
+          action_label: "Navigate tab",
+          target_tab_id: state.id,
+          target_tab_title: "Home",
+          target_scope: "normal",
+          destination: "https://example.org/docs",
+          expected_effect: "Navigate tab 'Home' to https://example.org/docs",
+          parameters: { url: "https://example.org/docs" },
+          document_revision: 1,
+          page_url: "https://example.org/",
+          session_id: "session-1",
+          binding_digest: "d".repeat(64),
+          created_at: "2026-12-07T00:00:00Z",
+          expires_at: "2026-12-07T00:01:00Z",
+          single_use: true,
+          status: "pending",
+        },
+        started_at: "2026-12-07T00:00:00Z",
+      },
+    });
+    await waitFor(() => doc.querySelector(".assistant-proposal"));
+    assert.match(
+      doc.querySelector(".assistant-proposal").textContent,
+      /Navigate tab/,
+    );
+    assert.match(
+      doc.querySelector(".assistant-proposal").textContent,
+      /https:\/\/example\.org\/docs/,
+    );
+    [...doc.querySelectorAll("button")]
+      .find((b) => b.textContent === "Approve")
+      .click();
+    await waitFor(() => decisions.length === 1);
+    assert.deepEqual(decisions[0], ["approve", "cmd-prop-1", "prop-1"]);
+
+    // Verify Reject & Reset buttons
+    changed({
+      tabs: [state],
+      active: state.id,
+      backend: "Online",
+      assistantReady: true,
+      assistant: {
+        command_id: "cmd-prop-2",
+        state: "AWAITING_APPROVAL",
+        capability: "tab.reload",
+        authorized_tab_id: state.id,
+        execution_scope: "normal",
+        proposal: {
+          proposal_id: "prop-2",
+          command_id: "cmd-prop-2",
+          step_id: "s1",
+          capability: "tab.reload",
+          action_label: "Reload tab",
+          target_tab_id: state.id,
+          target_tab_title: "Home",
+          target_scope: "normal",
+          destination: "https://example.org/",
+          expected_effect: "Reload page",
+          parameters: {},
+          document_revision: 2,
+          page_url: "https://example.org/",
+          session_id: "session-1",
+          binding_digest: "e".repeat(64),
+          created_at: "2026-12-07T00:00:00Z",
+          expires_at: "2026-12-07T00:01:00Z",
+          single_use: true,
+          status: "pending",
+        },
+        started_at: "2026-12-07T00:00:00Z",
+      },
+    });
+    await waitFor(
+      () =>
+        doc
+          .querySelector(".assistant-proposal")
+          ?.textContent?.includes("Reload tab") &&
+        !doc.querySelector(".assistant-proposal button[disabled]"),
+    );
+    [...doc.querySelectorAll("button")]
+      .find((b) => b.textContent === "Reject")
+      .click();
+    await waitFor(() => decisions.length === 2);
+    assert.deepEqual(decisions[1], ["reject", "cmd-prop-2", "prop-2"]);
+
+    changed({
+      tabs: [state],
+      active: state.id,
+      backend: "Online",
+      assistantReady: true,
+      assistant: null,
+    });
+    await waitFor(() =>
+      [...doc.querySelectorAll("button")].find(
+        (b) => b.textContent === "Reset",
+      ),
+    );
+    [...doc.querySelectorAll("button")]
+      .find((b) => b.textContent === "Reset")
+      .click();
+    await waitFor(() => resetCalls === 1);
+  } finally {
+    window.close();
+  }
+});

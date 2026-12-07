@@ -1,4 +1,4 @@
-"""Typed command envelopes, multi-step plans, states, and structured results."""
+"""Typed command envelopes, multi-step plans, proposals, states, and structured results."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ def sanitize_http_url(raw: Any, *, allow_blank: bool = False) -> str:
     """Keep only HTTP(S) origin and path without credentials, queries, or fragments."""
     if not isinstance(raw, str):
         raise TypeError("URL must be a string")
-    trimmed = raw.strip()
+    trimmed = _UNTRUSTED_SINGLELINE_RE.sub("", raw).strip()
     if not trimmed or trimmed == "about:blank":
         if allow_blank:
             return ""
@@ -65,8 +65,29 @@ def sanitize_http_url(raw: Any, *, allow_blank: bool = False) -> str:
     return f"{parsed.scheme}://{netloc}{path}"[:512]
 
 
+def validate_navigation_http_url(raw: Any) -> str:
+    """Validate an explicit HTTP(S) navigation URL without credentials or control chars."""
+    if not isinstance(raw, str):
+        raise TypeError("Navigation URL must be a string")
+    trimmed = _UNTRUSTED_SINGLELINE_RE.sub("", raw).strip()
+    if not trimmed or trimmed == "about:blank" or len(trimmed) > 2048:
+        raise ValueError("Navigation URL must be a valid non-blank HTTP(S) address")
+    if any(ch.isspace() for ch in trimmed):
+        raise ValueError("Navigation URL must not contain whitespace")
+    parsed = urlparse(trimmed)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("Only HTTP(S) navigation URLs without credentials are allowed")
+    return trimmed
+
+
 class EffectClass(StrEnum):
     READ_ONLY = "read_only"
+    USER_ACTION = "user_action"
     WRITE = "write"
 
 
@@ -75,6 +96,7 @@ class TaskState(StrEnum):
     ROUTING = "ROUTING"
     PLANNING = "PLANNING"
     VALIDATING = "VALIDATING"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
     EXECUTING = "EXECUTING"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
@@ -94,24 +116,88 @@ TERMINAL_TASK_STATES = frozenset(
 )
 
 
+class TabSummaryContext(BaseModel):
+    """Sanitized open normal-tab metadata supplied by Electron main."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tab_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(default="", max_length=256)
+    sanitized_url: str = Field(default="", max_length=512)
+    is_active: bool = False
+    is_blank: bool = True
+    loading: bool = False
+    can_go_back: bool = False
+    can_go_forward: bool = False
+    doc_revision: int = Field(default=0, ge=0)
+
+    @field_validator("tab_id")
+    @classmethod
+    def _validate_tab_id(cls, value: str) -> str:
+        if not _ID_RE.fullmatch(value):
+            raise ValueError("Invalid tab_id")
+        return value
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _clean_title(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 256)
+
+    @field_validator("sanitized_url", mode="before")
+    @classmethod
+    def _clean_url(cls, value: Any) -> str:
+        return sanitize_http_url(
+            value if isinstance(value, str) else "", allow_blank=True
+        )
+
+
+class BrowserContextSnapshot(BaseModel):
+    """Trusted browser-shell snapshot of authorized normal tabs and active navigation state."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    active_tab_id: str = Field(default="", max_length=128)
+    doc_revision: int = Field(default=0, ge=0)
+    back_url: str = Field(default="", max_length=512)
+    back_title: str = Field(default="", max_length=256)
+    forward_url: str = Field(default="", max_length=512)
+    forward_title: str = Field(default="", max_length=256)
+    open_tabs: list[TabSummaryContext] = Field(default_factory=list, max_length=64)
+
+    @field_validator("back_url", "forward_url", mode="before")
+    @classmethod
+    def _clean_history_url(cls, value: Any) -> str:
+        return sanitize_http_url(
+            value if isinstance(value, str) else "", allow_blank=True
+        )
+
+    @field_validator("back_title", "forward_title", mode="before")
+    @classmethod
+    def _clean_history_title(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 256)
+
+
 class CommandSubmission(BaseModel):
     """Caller request submitted from Electron main to the Python coordinator."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     command_id: str | None = Field(default=None, min_length=1, max_length=128)
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
     instruction: str = Field(min_length=1, max_length=2000)
     authorized_tab_id: str = Field(min_length=1, max_length=128)
     execution_scope: str = Field(min_length=1, max_length=32)
-    deadline_ms: int = Field(default=20000, ge=100, le=60000)
+    deadline_ms: int = Field(default=45000, ge=100, le=120000)
+    approval_ttl_ms: int = Field(default=30000, ge=100, le=120000)
     requested_capability: str | None = Field(default=None, min_length=3, max_length=128)
     arguments: dict[str, Any] = Field(default_factory=dict)
+    browser_context: BrowserContextSnapshot | None = None
 
-    @field_validator("command_id")
+    @field_validator("command_id", "conversation_id")
     @classmethod
-    def _validate_command_id(cls, value: str | None) -> str | None:
+    def _validate_ids(cls, value: str | None) -> str | None:
         if value is not None and not _ID_RE.fullmatch(value):
-            raise ValueError("Invalid command_id")
+            raise ValueError("Invalid identifier")
         return value
 
     @field_validator("instruction")
@@ -148,7 +234,7 @@ class CommandEnvelope(BaseModel):
     instruction: str = Field(min_length=1, max_length=2000)
     authorized_tab_id: str = Field(min_length=1, max_length=128)
     execution_scope: Literal["normal"] = "normal"
-    deadline_ms: int = Field(ge=100, le=60000)
+    deadline_ms: int = Field(ge=100, le=120000)
     deadline_at: str
     requested_capability: str = Field(min_length=3, max_length=128)
     session_id: str = Field(min_length=8, max_length=128)
@@ -156,7 +242,7 @@ class CommandEnvelope(BaseModel):
 
 
 class PlanStep(BaseModel):
-    """Single validated read-only step inside an execution plan."""
+    """Single validated step inside an execution plan."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -166,6 +252,7 @@ class PlanStep(BaseModel):
     authorized_tab_id: str = Field(min_length=1, max_length=128)
     execution_scope: Literal["normal"] = "normal"
     expected_output: str = Field(min_length=1, max_length=64)
+    requires_approval: bool = False
     arguments: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("step_id")
@@ -188,7 +275,46 @@ class ExecutionPlan(BaseModel):
     interpretation: str = Field(min_length=1, max_length=256)
     source: Literal["deterministic", "local_model"]
     model_name: str | None = Field(default=None, max_length=128)
+    requires_approval: bool = False
     steps: list[PlanStep] = Field(min_length=1, max_length=6)
+
+
+class ActionProposal(BaseModel):
+    """Explicit single-use confirmation payload bound to exact target, revision, and deadline."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    proposal_id: str = Field(default_factory=lambda: str(uuid4()))
+    command_id: str = Field(min_length=1, max_length=128)
+    step_id: str = Field(min_length=1, max_length=32)
+    capability: str = Field(min_length=3, max_length=128)
+    action_label: str = Field(min_length=1, max_length=128)
+    target_tab_id: str = Field(min_length=1, max_length=128)
+    target_tab_title: str = Field(default="", max_length=256)
+    target_scope: Literal["normal"] = "normal"
+    destination: str = Field(min_length=1, max_length=2048)
+    destination_tab_id: str | None = Field(default=None, max_length=128)
+    expected_effect: str = Field(min_length=1, max_length=256)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    document_revision: int = Field(ge=0)
+    page_url: str = Field(default="", max_length=512)
+    session_id: str = Field(min_length=8, max_length=128)
+    binding_digest: str = Field(min_length=32, max_length=128)
+    created_at: str
+    expires_at: str
+    single_use: Literal[True] = True
+    status: Literal["pending", "approved", "rejected", "expired", "consumed"] = (
+        "pending"
+    )
+
+
+class ApprovalDecisionSubmission(BaseModel):
+    """User approval/rejection submission from trusted Electron main UI."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    proposal_id: str = Field(min_length=1, max_length=128)
+    binding_digest: str | None = Field(default=None, min_length=32, max_length=128)
 
 
 class BrokerActionRequest(BaseModel):
@@ -204,8 +330,9 @@ class BrokerActionRequest(BaseModel):
     authorized_tab_id: str
     execution_scope: Literal["normal"] = "normal"
     session_id: str
-    deadline_ms: int = Field(ge=100, le=60000)
+    deadline_ms: int = Field(ge=100, le=120000)
     arguments: dict[str, Any] = Field(default_factory=dict)
+    approval_token: dict[str, Any] | None = None
 
 
 class BrokerActionResult(BaseModel):
@@ -351,19 +478,26 @@ class TabMetadataOutput(BaseModel):
     can_go_back: bool
     can_go_forward: bool
     has_error: bool
+    doc_revision: int = Field(default=0, ge=0)
+    back_url: str = Field(default="", max_length=512)
+    back_title: str = Field(default="", max_length=256)
+    forward_url: str = Field(default="", max_length=512)
+    forward_title: str = Field(default="", max_length=256)
     execution_scope: Literal["normal"] = "normal"
     untrusted: Literal[True] = True
     source: Literal["normal_browser_tab"] = "normal_browser_tab"
 
-    @field_validator("title", mode="before")
+    @field_validator("title", "back_title", "forward_title", mode="before")
     @classmethod
-    def _sanitize_title(cls, value: Any) -> str:
-        return sanitize_untrusted_title(value, 256)
+    def _sanitize_titles(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 256)
 
-    @field_validator("sanitized_url", mode="before")
+    @field_validator("sanitized_url", "back_url", "forward_url", mode="before")
     @classmethod
-    def _sanitize_url(cls, value: Any) -> str:
-        return sanitize_http_url(value, allow_blank=True)
+    def _sanitize_urls(cls, value: Any) -> str:
+        return sanitize_http_url(
+            value if isinstance(value, str) else "", allow_blank=True
+        )
 
 
 class TabSummaryOutput(BaseModel):
@@ -408,6 +542,83 @@ class TabSummaryOutput(BaseModel):
         ]
 
 
+class TabNavigationOutput(BaseModel):
+    """Validated output schema for verified normal-tab navigation or reload."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tab_id: str = Field(min_length=1, max_length=128)
+    created_tab_id: str | None = Field(default=None, max_length=128)
+    action: Literal[
+        "navigate", "open_new", "reload", "go_back", "go_forward", "activate_link"
+    ]
+    requested_url: str = Field(default="", max_length=2048)
+    sanitized_final_url: str = Field(max_length=512)
+    title: str = Field(max_length=256)
+    redirected: bool = False
+    verified: Literal[True] = True
+    document_revision: int = Field(default=0, ge=0)
+    untrusted: Literal[True] = True
+    source: Literal["normal_browser_tab"] = "normal_browser_tab"
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _sanitize_title(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 256)
+
+    @field_validator("sanitized_final_url", mode="before")
+    @classmethod
+    def _sanitize_final(cls, value: Any) -> str:
+        return sanitize_http_url(
+            value if isinstance(value, str) else "", allow_blank=True
+        )
+
+    @field_validator("requested_url", mode="before")
+    @classmethod
+    def _clean_requested(cls, value: Any) -> str:
+        if not isinstance(value, str) or not value.strip():
+            return ""
+        return validate_navigation_http_url(value)
+
+
+class TabSwitchOutput(BaseModel):
+    """Validated output schema for switching between authorized normal tabs."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    previous_tab_id: str = Field(min_length=1, max_length=128)
+    target_tab_id: str = Field(min_length=1, max_length=128)
+    target_title: str = Field(default="", max_length=256)
+    sanitized_url: str = Field(default="", max_length=512)
+    verified: Literal[True] = True
+    untrusted: Literal[True] = True
+    source: Literal["normal_browser_tab"] = "normal_browser_tab"
+
+    @field_validator("target_title", mode="before")
+    @classmethod
+    def _sanitize_title(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 256)
+
+    @field_validator("sanitized_url", mode="before")
+    @classmethod
+    def _sanitize_url(cls, value: Any) -> str:
+        return sanitize_http_url(
+            value if isinstance(value, str) else "", allow_blank=True
+        )
+
+
+class ConversationActionOutput(BaseModel):
+    """Validated output schema for local conversation-control actions such as reset."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    action: Literal["reset"] = "reset"
+    conversation_id: str
+    message: str
+    untrusted: Literal[False] = False
+    source: Literal["assistant_session"] = "assistant_session"
+
+
 class TaskTransition(BaseModel):
     """Recorded state transition in a command lifecycle."""
 
@@ -436,6 +647,7 @@ class PlanStepResult(BaseModel):
     capability: str
     depends_on: list[str] = Field(default_factory=list)
     expected_output: str
+    requires_approval: bool = False
     state: TaskState = TaskState.PENDING
     duration_ms: int | None = None
     output: dict[str, Any] | None = None
@@ -448,6 +660,7 @@ class CommandResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     command_id: str
+    conversation_id: str | None = None
     state: TaskState
     capability: str | None = None
     intent_source: Literal["deterministic", "local_model", "explicit"] | None = None
@@ -458,6 +671,7 @@ class CommandResult(BaseModel):
     execution_scope: str
     plan: ExecutionPlan | None = None
     steps: list[PlanStepResult] = Field(default_factory=list)
+    proposal: ActionProposal | None = None
     output: dict[str, Any] | None = None
     error: CommandError | None = None
     clarification: str | None = None

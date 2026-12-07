@@ -65,6 +65,7 @@ test("REAL OLLAMA E2E: Desktop AssistantClient -> FastAPI -> real local Ollama m
     const normal = { isPersistent: () => true };
     const policy = new PrivacyPolicy(normal);
     const tabId = randomUUID();
+    let docRevision = 1;
     const tabs = {
       states: () => [
         {
@@ -93,11 +94,17 @@ test("REAL OLLAMA E2E: Desktop AssistantClient -> FastAPI -> real local Ollama m
             canGoBack: false,
             canGoForward: false,
             hasError: false,
+            docRevision,
+            backUrl: "",
+            backTitle: "",
+            forwardUrl: "",
+            forwardTitle: "",
           }),
           readPageSnapshot: async () => ({
             session: normal,
             title: "YASHNA Real Ollama Fixture",
             url: "https://example.org/architecture?token=hidden",
+            docRevision,
             text: "YASHNA runs locally on Windows with isolated Chromium sessions.",
             headings: [{ level: 1, text: "Local Browser Architecture" }],
             links: [
@@ -107,6 +114,15 @@ test("REAL OLLAMA E2E: Desktop AssistantClient -> FastAPI -> real local Ollama m
               },
             ],
           }),
+          reloadVerified: async () => {
+            docRevision += 1;
+            return {
+              ok: true,
+              actualUrl: "https://example.org/architecture?token=hidden",
+              title: "YASHNA Real Ollama Fixture",
+              docRevision,
+            };
+          },
         };
       },
     };
@@ -120,12 +136,13 @@ test("REAL OLLAMA E2E: Desktop AssistantClient -> FastAPI -> real local Ollama m
     const client = new AssistantClient();
     client.setChannel(channel, broker);
 
+    // 1. Multi-step read-only planning via real Ollama
     const res = await client.run(
       "Tell me the address and headline structure of this page",
       tabId,
       "normal",
       () => {},
-      30000,
+      35000,
     );
     assert.equal(res.state, "COMPLETED");
     assert.equal(res.intent_source, "local_model");
@@ -137,6 +154,29 @@ test("REAL OLLAMA E2E: Desktop AssistantClient -> FastAPI -> real local Ollama m
         ["tab.read_headings_links", "COMPLETED"],
       ],
     );
+
+    // 2. Unfamiliar natural-language action command via real Ollama -> ActionProposal -> Approve -> verified reload
+    const acted = new Set();
+    const reloadRes = await client.run(
+      "Refresh what is currently loaded here",
+      tabId,
+      "normal",
+      (snap) => {
+        if (
+          snap.state === "AWAITING_APPROVAL" &&
+          snap.proposal?.status === "pending" &&
+          !acted.has(snap.proposal.proposal_id)
+        ) {
+          acted.add(snap.proposal.proposal_id);
+          void client.approve(snap.command_id, snap.proposal.proposal_id);
+        }
+      },
+      35000,
+    );
+    assert.equal(reloadRes.state, "COMPLETED");
+    assert.equal(reloadRes.intent_source, "local_model");
+    assert.equal(reloadRes.capability, "tab.reload");
+    assert.equal(reloadRes.output.verified, true);
   } finally {
     clearTimeout(timeout);
     await stop();

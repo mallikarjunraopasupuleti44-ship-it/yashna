@@ -10,10 +10,17 @@ import {
 import type { IpcMainInvokeEvent, Event, Input, Session } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { ActionBroker } from "./action-broker";
+import {
+  ActionBroker,
+  sanitizeHttpUrl,
+  sanitizeUntrustedTitle,
+} from "./action-broker";
 import { AssistantClient } from "./assistant-client";
 import { startBackend } from "./backend";
-import type { AssistantCommandResult } from "./contract";
+import type {
+  AssistantCommandResult,
+  BrowserContextSnapshot,
+} from "./contract";
 import { installDownloads } from "./download-window";
 import { Workspace } from "./workspace";
 import { lazyTab } from "./lazy-tab";
@@ -201,6 +208,53 @@ else
       trusted(e);
       openPrivate();
     });
+    function buildBrowserContext(targetId: string): BrowserContextSnapshot {
+      let activeMeta:
+        ReturnType<ReturnType<typeof tabs.get>["readMetadata"]> | undefined;
+      try {
+        activeMeta = tabs.get(targetId).readMetadata(profile);
+      } catch {
+        activeMeta = undefined;
+      }
+      const openTabs = tabs.states().map((t) => {
+        let rev = 0;
+        try {
+          rev = tabs.get(t.id).readMetadata(profile).docRevision ?? 0;
+        } catch {
+          rev = 0;
+        }
+        let cleanUrl = "";
+        try {
+          cleanUrl = sanitizeHttpUrl(t.url || "", true).sanitizedUrl;
+        } catch {
+          cleanUrl = "";
+        }
+        return {
+          tab_id: t.id,
+          title: sanitizeUntrustedTitle(t.title || ""),
+          sanitized_url: cleanUrl,
+          is_active: t.id === targetId,
+          is_blank: !cleanUrl,
+          loading: Boolean(t.loading),
+          can_go_back: Boolean(t.back),
+          can_go_forward: Boolean(t.forward),
+          doc_revision: rev,
+        };
+      });
+      return {
+        active_tab_id: targetId,
+        doc_revision: activeMeta?.docRevision ?? 0,
+        back_url: activeMeta?.backUrl
+          ? sanitizeHttpUrl(activeMeta.backUrl, true).sanitizedUrl
+          : "",
+        back_title: sanitizeUntrustedTitle(activeMeta?.backTitle || ""),
+        forward_url: activeMeta?.forwardUrl
+          ? sanitizeHttpUrl(activeMeta.forwardUrl, true).sanitizedUrl
+          : "",
+        forward_title: sanitizeUntrustedTitle(activeMeta?.forwardTitle || ""),
+        open_tabs: openTabs,
+      };
+    }
     win.webContents.ipc.handle(
       "assistant-run",
       async (e, instruction: unknown, tabId?: unknown) => {
@@ -212,10 +266,55 @@ else
         const targetId =
           typeof tabId === "string" && tabId ? tabId : tabs.active;
         tabs.get(targetId);
-        return assistant.run(instruction, targetId, "normal", (res) => {
-          assistantState = res;
-          publish();
-        });
+        return assistant.run(
+          instruction,
+          targetId,
+          "normal",
+          (res) => {
+            assistantState = res;
+            publish();
+          },
+          45000,
+          buildBrowserContext(targetId),
+        );
+      },
+    );
+    win.webContents.ipc.handle(
+      "assistant-approve",
+      async (e, commandId: unknown, proposalId: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        if (
+          typeof commandId !== "string" ||
+          !commandId ||
+          typeof proposalId !== "string" ||
+          !proposalId
+        )
+          throw Error("Invalid approval request.");
+        const res = await assistant.approve(commandId, proposalId);
+        assistantState = res;
+        publish();
+        return res;
+      },
+    );
+    win.webContents.ipc.handle(
+      "assistant-reject",
+      async (e, commandId: unknown, proposalId: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        if (
+          typeof commandId !== "string" ||
+          !commandId ||
+          typeof proposalId !== "string" ||
+          !proposalId
+        )
+          throw Error("Invalid rejection request.");
+        const res = await assistant.reject(commandId, proposalId);
+        assistantState = res;
+        publish();
+        return res;
       },
     );
     win.webContents.ipc.handle(
@@ -232,6 +331,14 @@ else
         return res;
       },
     );
+    win.webContents.ipc.handle("assistant-reset", async (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("AI access is disabled for this session.");
+      await assistant.resetConversation();
+      assistantState = null;
+      publish();
+    });
     win.webContents.on("before-input-event", shortcut);
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-navigate", (e) => e.preventDefault());

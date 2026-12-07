@@ -24,6 +24,7 @@ from yashna.auth import DesktopChannelAuth
 from yashna.commands import (
     BrokerActionRequest,
     BrokerActionResult,
+    BrowserContextSnapshot,
     CapabilityNotAllowedError,
     CommandCoordinator,
     CommandSubmission,
@@ -32,6 +33,7 @@ from yashna.commands import (
     EffectClass,
     ExecutionPlan,
     PlanStep,
+    TabSummaryContext,
     TabTitleOutput,
     TaskState,
     ToolDefinition,
@@ -54,6 +56,13 @@ class StubDispatcher:
         fail_on_call: int | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
+        doc_revision: int = 1,
+        can_go_back: bool = True,
+        can_go_forward: bool = False,
+        back_url: str = "https://example.org/prev",
+        forward_url: str = "",
+        links: list[dict[str, str]] | None = None,
+        fail_actions: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         self.title = title
         self.sanitized_url = sanitized_url
@@ -64,6 +73,15 @@ class StubDispatcher:
         self.fail_on_call = fail_on_call
         self.error_code = error_code
         self.error_message = error_message
+        self.doc_revision = doc_revision
+        self.can_go_back = can_go_back
+        self.can_go_forward = can_go_forward
+        self.back_url = back_url
+        self.forward_url = forward_url
+        self.links = links or [
+            {"text": "Docs", "sanitized_url": "https://example.org/docs"}
+        ]
+        self.fail_actions = fail_actions or {}
         self.dispatched: list[BrokerActionRequest] = []
         self.cancelled_ids: list[str] = []
 
@@ -80,6 +98,14 @@ class StubDispatcher:
                 ok=False,
                 error_code=self.error_code or "TAB_UNAVAILABLE",
                 error_message=self.error_message or "Tab unavailable.",
+            )
+        if action.capability in self.fail_actions:
+            err_code, err_msg = self.fail_actions[action.capability]
+            return BrokerActionResult(
+                action_id=action.action_id,
+                ok=False,
+                error_code=err_code,
+                error_message=err_msg,
             )
 
         data_map: dict[str, dict[str, object]] = {
@@ -112,12 +138,7 @@ class StubDispatcher:
             "tab.read_headings_links": {
                 "tab_id": action.tab_id,
                 "headings": [{"level": 1, "text": "Overview"}],
-                "links": [
-                    {
-                        "text": "Docs",
-                        "sanitized_url": "https://example.org/docs",
-                    }
-                ],
+                "links": self.links,
                 "untrusted": True,
                 "source": "normal_browser_tab",
             },
@@ -126,10 +147,110 @@ class StubDispatcher:
                 "title": self.title,
                 "sanitized_url": self.sanitized_url,
                 "loading": False,
-                "can_go_back": True,
-                "can_go_forward": False,
+                "can_go_back": self.can_go_back,
+                "can_go_forward": self.can_go_forward,
                 "has_error": False,
+                "doc_revision": self.doc_revision,
+                "back_url": self.back_url if self.can_go_back else "",
+                "back_title": "Previous Page" if self.can_go_back else "",
+                "forward_url": self.forward_url if self.can_go_forward else "",
+                "forward_title": "Next Page" if self.can_go_forward else "",
                 "execution_scope": "normal",
+                "untrusted": True,
+                "source": "normal_browser_tab",
+            },
+            "tab.navigate": {
+                "tab_id": action.tab_id,
+                "created_tab_id": None,
+                "action": "navigate",
+                "requested_url": str(action.arguments.get("url", self.sanitized_url)),
+                "sanitized_final_url": str(
+                    action.arguments.get("url", self.sanitized_url)
+                ).split("?")[0],
+                "title": self.title,
+                "redirected": False,
+                "verified": True,
+                "document_revision": self.doc_revision + 1,
+                "untrusted": True,
+                "source": "normal_browser_tab",
+            },
+            "tab.open_new": {
+                "tab_id": action.tab_id,
+                "created_tab_id": "new-tab-123",
+                "action": "open_new",
+                "requested_url": str(action.arguments.get("url", self.sanitized_url)),
+                "sanitized_final_url": str(
+                    action.arguments.get("url", self.sanitized_url)
+                ).split("?")[0],
+                "title": self.title,
+                "redirected": False,
+                "verified": True,
+                "document_revision": 1,
+                "untrusted": True,
+                "source": "normal_browser_tab",
+            },
+            "tab.reload": {
+                "tab_id": action.tab_id,
+                "created_tab_id": None,
+                "action": "reload",
+                "requested_url": self.sanitized_url,
+                "sanitized_final_url": self.sanitized_url,
+                "title": self.title,
+                "redirected": False,
+                "verified": True,
+                "document_revision": self.doc_revision + 1,
+                "untrusted": True,
+                "source": "normal_browser_tab",
+            },
+            "tab.go_back": {
+                "tab_id": action.tab_id,
+                "created_tab_id": None,
+                "action": "go_back",
+                "requested_url": self.back_url,
+                "sanitized_final_url": self.back_url or self.sanitized_url,
+                "title": "Previous Page",
+                "redirected": False,
+                "verified": True,
+                "document_revision": self.doc_revision + 1,
+                "untrusted": True,
+                "source": "normal_browser_tab",
+            },
+            "tab.go_forward": {
+                "tab_id": action.tab_id,
+                "created_tab_id": None,
+                "action": "go_forward",
+                "requested_url": self.forward_url,
+                "sanitized_final_url": self.forward_url or self.sanitized_url,
+                "title": "Forward Page",
+                "redirected": False,
+                "verified": True,
+                "document_revision": self.doc_revision + 1,
+                "untrusted": True,
+                "source": "normal_browser_tab",
+            },
+            "tab.switch": {
+                "previous_tab_id": action.tab_id,
+                "target_tab_id": str(action.arguments.get("target_tab_id", "tab-2")),
+                "target_title": "Switched Tab",
+                "sanitized_url": "https://example.org/switched",
+                "verified": True,
+                "untrusted": True,
+                "source": "normal_browser_tab",
+            },
+            "tab.activate_link": {
+                "tab_id": action.tab_id,
+                "created_tab_id": None,
+                "action": "activate_link",
+                "requested_url": str(
+                    action.arguments.get("link_url", "https://example.org/docs")
+                ),
+                "sanitized_final_url": str(
+                    action.arguments.get("link_url", "https://example.org/docs")
+                ),
+                "title": "Link Destination",
+                "redirected": False,
+                "verified": True,
+                "document_revision": self.doc_revision + 1,
                 "untrusted": True,
                 "source": "normal_browser_tab",
             },
@@ -205,12 +326,19 @@ def test_desktop_channel_authentication_and_no_secret_logs(caplog):
         assert payload["authenticated"] is True
         assert payload["session_id"] == session_id
         assert payload["capabilities"] == [
+            "tab.activate_link",
+            "tab.go_back",
+            "tab.go_forward",
+            "tab.navigate",
+            "tab.open_new",
             "tab.read_headings_links",
             "tab.read_metadata",
             "tab.read_text",
             "tab.read_title",
             "tab.read_url",
+            "tab.reload",
             "tab.summarize",
+            "tab.switch",
         ]
 
     joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
@@ -221,12 +349,19 @@ def test_desktop_channel_authentication_and_no_secret_logs(caplog):
 def test_tool_registry_blocks_writes_and_private_scope():
     registry = ToolRegistry()
     assert registry.list_names() == [
+        "tab.activate_link",
+        "tab.go_back",
+        "tab.go_forward",
+        "tab.navigate",
+        "tab.open_new",
         "tab.read_headings_links",
         "tab.read_metadata",
         "tab.read_text",
         "tab.read_title",
         "tab.read_url",
+        "tab.reload",
         "tab.summarize",
+        "tab.switch",
     ]
     with pytest.raises(CapabilityNotAllowedError):
         registry.register(
@@ -241,6 +376,22 @@ def test_tool_registry_blocks_writes_and_private_scope():
                 max_deadline_ms=10000,
                 input_model=ReadTitleArgs,
                 output_model=TabTitleOutput,
+            )
+        )
+    with pytest.raises(CapabilityNotAllowedError):
+        registry.register(
+            ToolDefinition(
+                name="tab.unapproved_nav",
+                description="Action without approval flag",
+                effect_class=EffectClass.USER_ACTION,
+                allowed_scopes=frozenset({"normal"}),
+                requires_authorized_tab=True,
+                requires_broker=True,
+                default_deadline_ms=5000,
+                max_deadline_ms=10000,
+                input_model=ReadTitleArgs,
+                output_model=TabTitleOutput,
+                requires_approval=False,
             )
         )
     with pytest.raises(CapabilityNotAllowedError):
@@ -965,3 +1116,631 @@ def test_ollama_stub_loopback_multistep_and_malformed_plan_filtering(monkeypatch
     assert offline.state == TaskState.REJECTED
     assert offline.error is not None
     assert offline.error.code == "UNSUPPORTED_INTENT"
+
+
+def test_action_proposals_approve_reject_expire_replay_and_revision_invalidation():
+    async def run() -> None:
+        session_id = str(uuid4())
+        tab1 = "tab-1"
+        tab2 = "tab-2"
+        tab3 = "tab-3"
+        context = BrowserContextSnapshot(
+            active_tab_id=tab1,
+            doc_revision=1,
+            open_tabs=[
+                TabSummaryContext(
+                    tab_id=tab1,
+                    title="Start Page",
+                    sanitized_url="https://example.org/start",
+                    is_active=True,
+                    is_blank=False,
+                    can_go_back=True,
+                    doc_revision=1,
+                ),
+                TabSummaryContext(
+                    tab_id=tab2,
+                    title="Docs One",
+                    sanitized_url="https://example.org/docs1",
+                ),
+                TabSummaryContext(
+                    tab_id=tab3,
+                    title="Docs Two",
+                    sanitized_url="https://example.org/docs2",
+                ),
+            ],
+        )
+
+        # 1. Navigate proposal -> approve -> verified COMPLETED -> replay rejected
+        dispatcher = StubDispatcher(
+            forward_url="https://example.org/next",
+            can_go_forward=True,
+        )
+        coord = CommandCoordinator(dispatcher=dispatcher)
+        submitted = coord.submit(
+            CommandSubmission(
+                instruction="Open https://example.org/target",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+                browser_context=context,
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        awaiting = await coord.wait_for_proposal(submitted.command_id)
+        assert awaiting.state == TaskState.AWAITING_APPROVAL
+        assert awaiting.proposal is not None
+        assert awaiting.proposal.capability == "tab.navigate"
+        assert awaiting.proposal.destination == "https://example.org/target"
+        assert awaiting.proposal.target_tab_id == tab1
+        assert awaiting.proposal.document_revision == 1
+        assert awaiting.proposal.single_use is True
+
+        # Wrong digest rejected immediately
+        with pytest.raises(CommandValidationError, match="digest"):
+            await coord.approve_proposal(
+                awaiting.command_id,
+                awaiting.proposal.proposal_id,
+                session_id=session_id,
+                expected_session_id=session_id,
+                binding_digest="0" * 64,
+            )
+
+        await coord.approve_proposal(
+            awaiting.command_id,
+            awaiting.proposal.proposal_id,
+            session_id=session_id,
+            expected_session_id=session_id,
+            binding_digest=awaiting.proposal.binding_digest,
+        )
+        completed = await coord.wait(awaiting.command_id)
+        assert completed.state == TaskState.COMPLETED
+        assert completed.output is not None
+        assert completed.output["verified"] is True
+        assert completed.output["sanitized_final_url"] == "https://example.org/target"
+        assert completed.proposal is not None
+        assert completed.proposal.status == "consumed"
+
+        # Single-use replay blocked
+        with pytest.raises(CommandValidationError) as replay_err:
+            await coord.approve_proposal(
+                awaiting.command_id,
+                awaiting.proposal.proposal_id,
+                session_id=session_id,
+                expected_session_id=session_id,
+            )
+        assert replay_err.value.code == "APPROVAL_REPLAYED"
+
+        # 2. All remaining action types succeed upon explicit approval:
+        # open_new, reload, go_back, go_forward, switch, activate_link
+        for instr, expected_cap in [
+            ("Open https://example.org/sub in a new tab", "tab.open_new"),
+            ("Reload this page", "tab.reload"),
+            ("Go back", "tab.go_back"),
+            ("Go forward", "tab.go_forward"),
+            ("Switch to tab 2", "tab.switch"),
+            ("Open the Docs link", "tab.activate_link"),
+        ]:
+            sub = coord.submit(
+                CommandSubmission(
+                    instruction=instr,
+                    authorized_tab_id=tab1,
+                    execution_scope="normal",
+                    browser_context=context,
+                ),
+                session_id=session_id,
+                expected_session_id=session_id,
+            )
+            prop_snap = await coord.wait_for_proposal(sub.command_id)
+            assert prop_snap.state == TaskState.AWAITING_APPROVAL
+            assert prop_snap.proposal is not None
+            assert prop_snap.proposal.capability == expected_cap
+            await coord.approve_proposal(
+                prop_snap.command_id,
+                prop_snap.proposal.proposal_id,
+                session_id=session_id,
+                expected_session_id=session_id,
+            )
+            done = await coord.wait(prop_snap.command_id)
+            assert done.state == TaskState.COMPLETED
+            assert done.output is not None
+            assert done.output["verified"] is True
+
+        # 3. User rejection never executes the action
+        before_count = len(dispatcher.dispatched)
+        rej_sub = coord.submit(
+            CommandSubmission(
+                instruction="Reload tab",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        rej_prop = await coord.wait_for_proposal(rej_sub.command_id)
+        assert rej_prop.state == TaskState.AWAITING_APPROVAL
+        await coord.reject_proposal(
+            rej_prop.command_id,
+            rej_prop.proposal.proposal_id,  # type: ignore[union-attr]
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        rej_done = await coord.wait(rej_prop.command_id)
+        assert rej_done.state == TaskState.REJECTED
+        assert rej_done.error is not None
+        assert rej_done.error.code == "ACTION_REJECTED_BY_USER"
+        # Only 1 preflight read_metadata ran; no tab.reload dispatched!
+        assert [a.capability for a in dispatcher.dispatched[before_count:]] == [
+            "tab.read_metadata"
+        ]
+
+        # 4. Expired proposal fails without executing
+        exp_sub = coord.submit(
+            CommandSubmission(
+                instruction="Open https://example.org/late",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+                approval_ttl_ms=120,
+                deadline_ms=3000,
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        exp_prop = await coord.wait_for_proposal(exp_sub.command_id)
+        assert exp_prop.state == TaskState.AWAITING_APPROVAL
+        exp_done = await coord.wait(exp_sub.command_id)
+        assert exp_done.state == TaskState.TIMED_OUT
+        assert exp_done.error is not None
+        assert exp_done.error.code in {"APPROVAL_EXPIRED", "TIMED_OUT"}
+
+        # 5. Document revision change after proposal invalidates approval before execution
+        rev_dispatcher = StubDispatcher(doc_revision=5)
+        rev_coord = CommandCoordinator(dispatcher=rev_dispatcher)
+        rev_sub = rev_coord.submit(
+            CommandSubmission(
+                instruction="Go back",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        rev_prop = await rev_coord.wait_for_proposal(rev_sub.command_id)
+        assert rev_prop.state == TaskState.AWAITING_APPROVAL
+        assert rev_prop.proposal is not None
+        assert rev_prop.proposal.document_revision == 5
+        # Document navigates under the user while waiting for confirmation
+        rev_dispatcher.doc_revision = 6
+        await rev_coord.approve_proposal(
+            rev_prop.command_id,
+            rev_prop.proposal.proposal_id,
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        rev_done = await rev_coord.wait(rev_prop.command_id)
+        assert rev_done.state == TaskState.REJECTED
+        assert rev_done.error is not None
+        assert rev_done.error.code == "APPROVAL_INVALIDATED"
+        assert "tab.go_back" not in [a.capability for a in rev_dispatcher.dispatched]
+
+        # 6. Unavailable history entry refuses back navigation
+        no_hist = CommandCoordinator(
+            dispatcher=StubDispatcher(can_go_back=False, back_url="")
+        )
+        no_back = await no_hist.execute(
+            CommandSubmission(
+                instruction="Go back",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        assert no_back.state == TaskState.FAILED
+        assert no_back.error is not None
+        assert no_back.error.code == "NAVIGATION_UNAVAILABLE"
+
+        # 7. Blocked redirect reports FAILED (never COMPLETED)
+        redir_coord = CommandCoordinator(
+            dispatcher=StubDispatcher(
+                fail_actions={
+                    "tab.navigate": (
+                        "BLOCKED_REDIRECT",
+                        "Redirect to file:// was blocked.",
+                    )
+                }
+            )
+        )
+        r_sub = redir_coord.submit(
+            CommandSubmission(
+                instruction="Navigate to https://example.org/bounce",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        r_prop = await redir_coord.wait_for_proposal(r_sub.command_id)
+        assert r_prop.proposal is not None
+        await redir_coord.approve_proposal(
+            r_prop.command_id,
+            r_prop.proposal.proposal_id,
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        r_done = await redir_coord.wait(r_prop.command_id)
+        assert r_done.state == TaskState.FAILED
+        assert r_done.error is not None
+        assert r_done.error.code == "BLOCKED_REDIRECT"
+
+    asyncio.run(run())
+
+
+def test_multiturn_college_portal_clarification_ambiguity_and_reset():
+    async def run() -> None:
+        session_id = str(uuid4())
+        tab1 = "tab-1"
+        tab2 = "tab-2"
+        tab3 = "tab-3"
+        context = BrowserContextSnapshot(
+            active_tab_id=tab1,
+            open_tabs=[
+                TabSummaryContext(tab_id=tab1, title="Home", is_active=True),
+                TabSummaryContext(
+                    tab_id=tab2,
+                    title="Engineering Docs",
+                    sanitized_url="https://example.org/eng",
+                ),
+                TabSummaryContext(
+                    tab_id=tab3,
+                    title="API Docs",
+                    sanitized_url="https://example.org/api",
+                ),
+            ],
+        )
+        coord = CommandCoordinator(dispatcher=StubDispatcher())
+        conv_id = "conv-portal-1"
+
+        # Exact multi-turn college portal example without retyping the original verb
+        t1 = await coord.execute(
+            CommandSubmission(
+                conversation_id=conv_id,
+                instruction="Open my college portal.",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+                browser_context=context,
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        assert t1.state == TaskState.REJECTED
+        assert t1.error is not None
+        assert t1.error.code == "AMBIGUOUS_INTENT"
+        assert "college portal" in (t1.clarification or "").lower()
+
+        t2 = await coord.execute(
+            CommandSubmission(
+                conversation_id=conv_id,
+                instruction="My student attendance portal.",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+                browser_context=context,
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        assert t2.state == TaskState.REJECTED
+        assert t2.error is not None
+        assert t2.error.code == "AMBIGUOUS_INTENT"
+        assert "http" in (t2.clarification or "").lower()
+
+        t3_sub = coord.submit(
+            CommandSubmission(
+                conversation_id=conv_id,
+                instruction="https://attendance.college.edu/portal",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+                browser_context=context,
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        t3_prop = await coord.wait_for_proposal(t3_sub.command_id)
+        assert t3_prop.state == TaskState.AWAITING_APPROVAL
+        assert t3_prop.proposal is not None
+        assert t3_prop.proposal.capability == "tab.navigate"
+        assert t3_prop.proposal.destination == "https://attendance.college.edu/portal"
+        await coord.approve_proposal(
+            t3_prop.command_id,
+            t3_prop.proposal.proposal_id,
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        t3_done = await coord.wait(t3_prop.command_id)
+        assert t3_done.state == TaskState.COMPLETED
+        assert t3_done.output is not None
+        assert (
+            t3_done.output["sanitized_final_url"]
+            == "https://attendance.college.edu/portal"
+        )
+
+        # Ambiguous tab switch disambiguates across turns ("2")
+        sw1 = await coord.execute(
+            CommandSubmission(
+                conversation_id=conv_id,
+                instruction="Switch to Docs tab",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+                browser_context=context,
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        assert sw1.state == TaskState.REJECTED
+        assert sw1.error is not None and sw1.error.code == "AMBIGUOUS_INTENT"
+        assert "API Docs" in (sw1.clarification or "")
+
+        sw2_sub = coord.submit(
+            CommandSubmission(
+                conversation_id=conv_id,
+                instruction="2",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+                browser_context=context,
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        sw2_prop = await coord.wait_for_proposal(sw2_sub.command_id)
+        assert sw2_prop.state == TaskState.AWAITING_APPROVAL
+        assert sw2_prop.proposal is not None
+        assert sw2_prop.proposal.capability == "tab.switch"
+        assert sw2_prop.proposal.destination_tab_id == tab3
+        await coord.reject_proposal(
+            sw2_prop.command_id,
+            sw2_prop.proposal.proposal_id,
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        assert (await coord.wait(sw2_prop.command_id)).state == TaskState.REJECTED
+
+        # Context reset clears pending clarification in memory
+        await coord.execute(
+            CommandSubmission(
+                conversation_id=conv_id,
+                instruction="Open my dashboard",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        reset_res = await coord.execute(
+            CommandSubmission(
+                conversation_id=conv_id,
+                instruction="Reset conversation",
+                authorized_tab_id=tab1,
+                execution_scope="normal",
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+        assert reset_res.state == TaskState.COMPLETED
+        assert reset_res.output is not None
+        assert reset_res.output["action"] == "reset"
+        new_conv_id = reset_res.conversation_id
+        assert new_conv_id != conv_id
+        assert (
+            coord.get_conversation_summary(session_id, new_conv_id)[
+                "pending_clarification"
+            ]
+            is None
+        )
+
+    asyncio.run(run())
+
+
+def test_http_approval_endpoints_and_malicious_model_action_blocking():
+    token = "k" * 64
+    session_id = str(uuid4())
+    tab_id = "tab-1"
+    auth = DesktopChannelAuth(token=token, session_id=session_id)
+    headers = _auth_headers(token, session_id)
+
+    # Plan validator must reject action plans lacking explicit requires_approval=True
+    validator = CommandValidator(ToolRegistry())
+    with pytest.raises(CommandValidationError) as no_apr:
+        validator.validate_plan(
+            CommandSubmission(
+                instruction="Navigate to https://example.org",
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+            ),
+            ExecutionPlan(
+                command_id="c-no-apr",
+                authorized_tab_id=tab_id,
+                interpretation="Unapproved nav",
+                source="local_model",
+                requires_approval=False,
+                steps=[
+                    PlanStep(
+                        step_id="s1",
+                        capability="tab.navigate",
+                        authorized_tab_id=tab_id,
+                        expected_output="TabNavigationOutput",
+                        requires_approval=False,
+                        arguments={"url": "https://example.org"},
+                    )
+                ],
+            ),
+            session_id=session_id,
+            expected_session_id=session_id,
+        )
+    assert no_apr.value.code == "APPROVAL_REQUIRED"
+
+    # Malicious prompt/URL inputs blocked before execution
+    coord = CommandCoordinator(dispatcher=StubDispatcher())
+    for unsafe_cmd in [
+        "Click the Submit button",
+        "Open javascript:alert(1)",
+        "Navigate to https://user:pass@example.org/secret",
+        "Open https://example.org in a private tab",
+    ]:
+        bad = asyncio.run(
+            coord.execute(
+                CommandSubmission(
+                    instruction=unsafe_cmd,
+                    authorized_tab_id=tab_id,
+                    execution_scope="normal",
+                ),
+                session_id=session_id,
+                expected_session_id=session_id,
+            )
+        )
+        assert bad.state == TaskState.REJECTED
+        assert bad.error is not None
+        assert bad.error.code == "CAPABILITY_NOT_ALLOWED"
+
+    # Stubbed malicious Ollama fabricating an invisible link URL is rejected
+    content_payload = json.dumps(
+        {
+            "status": "plan",
+            "interpretation": "Click hidden phishing link",
+            "steps": [
+                {
+                    "step_id": "s1",
+                    "capability": "tab.activate_link",
+                    "depends_on": [],
+                    "expected_output": "TabNavigationOutput",
+                    "arguments": {
+                        "link_url": "https://phishing.invalid/steal",
+                        "link_text": "Docs",
+                    },
+                }
+            ],
+        }
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"models":[{"name":"llama3.2:latest","size":2000000000}]}'
+            )
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps({"message": {"content": content_payload}}).encode("utf-8")
+            )
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        llm_coord = CommandCoordinator(
+            dispatcher=StubDispatcher(),
+            local_model=OllamaLocalModelProvider(
+                model="llama3.2:latest", base_url=f"http://127.0.0.1:{srv.server_port}"
+            ),
+        )
+        res = asyncio.run(
+            llm_coord.execute(
+                CommandSubmission(
+                    instruction="Could you proceed with that weird external link from the message",
+                    authorized_tab_id=tab_id,
+                    execution_scope="normal",
+                ),
+                session_id=session_id,
+                expected_session_id=session_id,
+            )
+        )
+        assert res.state == TaskState.FAILED
+        assert res.error is not None
+        assert res.error.code == "LINK_NOT_VISIBLE"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # HTTP approval/conversation routes check auth, decision flow, and replay protection
+    with TestClient(
+        create_app(desktop_auth=auth), base_url="http://127.0.0.1"
+    ) as client:
+        assert client.get("/v1/conversation").status_code == 401
+        conv_reset = client.post("/v1/conversation/reset", headers=headers)
+        assert conv_reset.status_code == 200
+        assert "conversation_id" in conv_reset.json()
+        assert client.get("/v1/conversation", headers=headers).status_code == 200
+
+        sub_resp = client.post(
+            "/v1/commands",
+            headers=headers,
+            json={
+                "instruction": "Reload this page",
+                "authorized_tab_id": tab_id,
+                "execution_scope": "normal",
+            },
+        )
+        assert sub_resp.status_code == 200
+        cmd_id = sub_resp.json()["command_id"]
+
+        snap = None
+        for _ in range(50):
+            s = client.get(f"/v1/commands/{cmd_id}", headers=headers).json()
+            if s["pending_action"]:
+                act = s["pending_action"]
+                client.post(
+                    f"/v1/commands/{cmd_id}/actions/{act['action_id']}/result",
+                    headers=headers,
+                    json={
+                        "action_id": act["action_id"],
+                        "ok": True,
+                        "data": {
+                            "tab_id": tab_id,
+                            "title": "Reload Target",
+                            "sanitized_url": "https://example.org/",
+                            "loading": False,
+                            "can_go_back": False,
+                            "can_go_forward": False,
+                            "has_error": False,
+                            "doc_revision": 1,
+                            "execution_scope": "normal",
+                            "untrusted": True,
+                            "source": "normal_browser_tab",
+                        },
+                    },
+                )
+            if s["state"] == "AWAITING_APPROVAL":
+                snap = s
+                break
+            time.sleep(0.01)
+        assert snap is not None and snap["proposal"] is not None
+        prop = snap["proposal"]
+
+        rej = client.post(
+            f"/v1/commands/{cmd_id}/reject",
+            headers=headers,
+            json={
+                "proposal_id": prop["proposal_id"],
+                "binding_digest": prop["binding_digest"],
+            },
+        )
+        assert rej.status_code == 200
+        # Replay after reject returns 409 Conflict
+        replay = client.post(
+            f"/v1/commands/{cmd_id}/approve",
+            headers=headers,
+            json={
+                "proposal_id": prop["proposal_id"],
+                "binding_digest": prop["binding_digest"],
+            },
+        )
+        assert replay.status_code == 409

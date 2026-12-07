@@ -671,3 +671,219 @@ test("assistant executes read-only capabilities and multi-step summary while exc
     await rm(profile, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test("assistant executes user-approved navigation, history, link activation, tab switch, new tab, clarification and failure detection", async () => {
+  test.setTimeout(90000);
+  const profile = await mkdtemp(path.join(tmpdir(), "yashna-m3-"));
+  const server = createServer((req, res) => {
+    const reqUrl = (req.url || "/").split("?")[0];
+    if (reqUrl === "/redirect-bad") {
+      res.writeHead(302, { Location: "file:///C:/Windows/win.ini" });
+      res.end();
+      return;
+    }
+    if (reqUrl === "/fail-500") {
+      res.writeHead(500, { "Content-Type": "text/html" });
+      res.end("<title>Error 500</title><h1>Server Failure</h1>");
+      return;
+    }
+    res.setHeader("Content-Type", "text/html");
+    if (reqUrl === "/attendance") {
+      res.end(
+        "<!doctype html><head><title>Student Attendance Portal</title></head><body><h1>Attendance</h1><p>Welcome to your attendance portal.</p></body>",
+      );
+      return;
+    }
+    if (reqUrl === "/next") {
+      res.end(
+        "<!doctype html><head><title>Next Destination</title></head><body><h1>Next Page</h1></body>",
+      );
+      return;
+    }
+    res.end(`<!doctype html>
+      <head><title>Portal Home</title></head>
+      <body>
+        <h1>Home Portal</h1>
+        <a href="/attendance">Student Attendance Portal</a>
+        <div style="display:none"><a href="/next">Hidden Secret Link</a></div>
+      </body>`);
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    app = await electron.launch({
+      args: [".", "--user-data-dir=" + profile],
+      chromiumSandbox: true,
+    });
+    const shell = await app.firstWindow();
+    await expect(shell.getByRole("status")).toContainText("Online");
+    await expect(shell.getByText(/Authenticated channel ready/)).toBeVisible();
+
+    const address = shell.getByRole("textbox", { name: "Address" });
+    await address.fill(origin + "/portal-home");
+    await address.press("Enter");
+    await expect
+      .poll(() =>
+        app!.evaluate(({ webContents }) =>
+          webContents.getAllWebContents().map((w) => w.getTitle()),
+        ),
+      )
+      .toContain("Portal Home");
+
+    const cmdInput = shell.getByLabel("Assistant command");
+    const runBtn = shell.getByRole("button", { name: "Run", exact: true });
+    const approveBtn = () => shell.getByRole("button", { name: "Approve" });
+    const rejectBtn = () => shell.getByRole("button", { name: "Reject" });
+
+    // 1. Multi-turn college portal clarification -> URL -> Approve -> verified navigation
+    await cmdInput.fill("Open my college portal.");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-meta")).toContainText("REJECTED");
+    await expect(shell.locator(".assistant-clarification")).toContainText(
+      /college portal/i,
+    );
+
+    await cmdInput.fill("My student attendance portal.");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-meta")).toContainText("REJECTED");
+    await expect(shell.locator(".assistant-clarification")).toContainText(
+      /http/i,
+    );
+
+    await cmdInput.fill(origin + "/attendance");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toContainText(
+      origin + "/attendance",
+    );
+    await approveBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("COMPLETED");
+    await expect(shell.locator(".assistant-output")).toContainText(
+      origin + "/attendance",
+    );
+    await expect(address).toHaveValue(origin + "/attendance");
+
+    // 2. History back -> History forward -> Reload -> Activate visible link
+    await cmdInput.fill("Go back");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toContainText(
+      origin + "/portal-home",
+    );
+    await approveBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("COMPLETED");
+    await expect(address).toHaveValue(origin + "/portal-home");
+
+    await cmdInput.fill("Go forward");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toContainText(
+      origin + "/attendance",
+    );
+    await approveBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("COMPLETED");
+    await expect(address).toHaveValue(origin + "/attendance");
+
+    await cmdInput.fill("Reload this page");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toContainText(
+      "tab.reload",
+    );
+    await approveBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("COMPLETED");
+    await expect(shell.locator(".assistant-output")).toContainText(
+      "Verified (reload)",
+    );
+
+    // Go back manually via address to test visible link click
+    await address.fill(origin + "/portal-home");
+    await address.press("Enter");
+    await expect
+      .poll(() =>
+        app!.evaluate(({ webContents }) =>
+          webContents.getAllWebContents().map((w) => w.getTitle()),
+        ),
+      )
+      .toContain("Portal Home");
+
+    await cmdInput.fill("Open the Student Attendance Portal link");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toContainText(
+      origin + "/attendance",
+    );
+    await approveBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("COMPLETED");
+    await expect(address).toHaveValue(origin + "/attendance");
+
+    // 3. Open in new tab & Switch back to tab 1
+    await cmdInput.fill("Open " + origin + "/next in a new tab");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toContainText(
+      "tab.open_new",
+    );
+    await approveBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("COMPLETED");
+    await expect(shell.locator(".strip button")).toHaveCount(2);
+    await expect(address).toHaveValue(origin + "/next");
+
+    await cmdInput.fill("Switch to tab 1");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toContainText(
+      "tab.switch",
+    );
+    await approveBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("COMPLETED");
+    await expect(address).toHaveValue(origin + "/attendance");
+
+    // 4. Reject leaves destination untouched
+    await cmdInput.fill("Open " + origin + "/next");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toBeVisible();
+    await rejectBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("REJECTED");
+    await expect(address).toHaveValue(origin + "/attendance");
+
+    // 5. Navigating tab before approving invalidates proposal (stale revision)
+    await cmdInput.fill("Open " + origin + "/next");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toBeVisible();
+    await address.fill(origin + "/portal-home");
+    await address.press("Enter");
+    await expect
+      .poll(() =>
+        app!.evaluate(({ webContents }) =>
+          webContents.getAllWebContents().map((w) => w.getTitle()),
+        ),
+      )
+      .toContain("Portal Home");
+    await approveBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("REJECTED");
+    await expect(shell.locator("[data-assistant-error='true']")).toContainText(
+      /invalidated|changed/i,
+    );
+    await expect(address).toHaveValue(origin + "/portal-home");
+
+    // 6. Blocked unsafe redirect & HTTP 500 failure report FAILED cleanly
+    await cmdInput.fill("Open " + origin + "/redirect-bad");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toBeVisible();
+    await approveBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("FAILED");
+
+    await cmdInput.fill("Open " + origin + "/fail-500");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-proposal")).toBeVisible();
+    await approveBtn().click();
+    await expect(shell.locator(".assistant-meta")).toContainText("FAILED");
+
+    // 7. Arbitrary DOM clicks still rejected and Reset clears conversation
+    await cmdInput.fill("Click the Submit button");
+    await runBtn.click();
+    await expect(shell.locator(".assistant-meta")).toContainText("REJECTED");
+
+    await shell.getByRole("button", { name: "Reset", exact: true }).click();
+    await expect(shell.locator(".assistant-result")).toHaveCount(0);
+  } finally {
+    await app?.close();
+    server.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

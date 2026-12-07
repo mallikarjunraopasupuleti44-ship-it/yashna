@@ -1,6 +1,8 @@
 import type { PrivacyPolicy } from "./privacy.ts";
-import type { TabState } from "./contract";
+import type { ActionProposalSnapshot, TabState } from "./contract";
+import type { VerifiedNavigationResult } from "./guest";
 import type { TabMetadataSnapshot, TabPageSnapshot } from "./lazy-tab";
+import { webURL } from "./policy.ts";
 
 export interface SessionIdentity {
   isPersistent(): boolean;
@@ -13,11 +15,23 @@ export interface BrokerReadableTab<TSession extends SessionIdentity> {
   readPageSnapshot?(
     expectedSession: TSession,
   ): Promise<TabPageSnapshot<TSession>>;
+  navigateVerified?(
+    expectedSession: TSession,
+    url: unknown,
+  ): Promise<VerifiedNavigationResult>;
+  reloadVerified?(expectedSession: TSession): Promise<VerifiedNavigationResult>;
+  goHistoryVerified?(
+    expectedSession: TSession,
+    direction: "back" | "forward",
+  ): Promise<VerifiedNavigationResult>;
 }
 
 export interface BrokerTabRegistry<TSession extends SessionIdentity> {
+  active?: string;
   get(id: unknown): BrokerReadableTab<TSession>;
   states(): TabState[];
+  create?(): string | void;
+  select?(id: unknown): void;
 }
 
 export interface BrokerActionRequest {
@@ -31,6 +45,14 @@ export interface BrokerActionRequest {
   session_id: string;
   deadline_ms: number;
   arguments: Record<string, unknown>;
+  approval_token?: {
+    proposal_id?: string;
+    binding_digest?: string;
+    document_revision?: number;
+    page_url?: string;
+    expires_at?: string;
+    session_id?: string;
+  } | null;
 }
 
 export interface BrokerActionResult {
@@ -41,12 +63,43 @@ export interface BrokerActionResult {
   error_message?: string;
 }
 
-const ALLOWED_BROKER_CAPABILITIES = new Set([
+interface SingleUseApprovalGrant {
+  proposalId: string;
+  commandId: string;
+  bindingDigest: string;
+  capability: string;
+  tabId: string;
+  destinationTabId: string | null;
+  destination: string;
+  parametersJson: string;
+  documentRevision: number;
+  pageUrl: string;
+  sessionId: string;
+  expiresAtMs: number;
+  used: boolean;
+}
+
+const READ_ONLY_CAPABILITIES = new Set([
   "tab.read_title",
   "tab.read_url",
   "tab.read_text",
   "tab.read_headings_links",
   "tab.read_metadata",
+]);
+
+const USER_ACTION_CAPABILITIES = new Set([
+  "tab.navigate",
+  "tab.open_new",
+  "tab.reload",
+  "tab.go_back",
+  "tab.go_forward",
+  "tab.switch",
+  "tab.activate_link",
+]);
+
+const ALLOWED_BROKER_CAPABILITIES = new Set([
+  ...READ_ONLY_CAPABILITIES,
+  ...USER_ACTION_CAPABILITIES,
 ]);
 
 export function sanitizeUntrustedTitle(raw: string, maxLen = 256): string {
@@ -76,7 +129,8 @@ export function sanitizeHttpUrl(
   pathname: string;
   isBlank: boolean;
 } {
-  const trimmed = raw.trim();
+  const cleaned = sanitizeUntrustedTitle(raw, 2048);
+  const trimmed = cleaned.trim();
   if (!trimmed || trimmed === "about:blank") {
     if (allowBlank)
       return { sanitizedUrl: "", origin: "", pathname: "", isBlank: true };
@@ -100,12 +154,24 @@ export function sanitizeHttpUrl(
   };
 }
 
+function canonicalParameters(
+  args: Record<string, unknown> | undefined,
+): string {
+  const source = args && typeof args === "object" ? args : {};
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(source).sort()) {
+    sorted[key] = source[key];
+  }
+  return JSON.stringify(sorted);
+}
+
 export class ActionBroker<TSession extends SessionIdentity> {
   private readonly privacy: PrivacyPolicy<TSession>;
   private readonly normalSession: TSession;
   private readonly tabs: BrokerTabRegistry<TSession>;
   private readonly sessionId: string;
   private readonly isClosing: () => boolean;
+  private readonly grants = new Map<string, SingleUseApprovalGrant>();
 
   constructor(options: {
     privacy: PrivacyPolicy<TSession>;
@@ -123,6 +189,56 @@ export class ActionBroker<TSession extends SessionIdentity> {
     this.tabs = options.tabs;
     this.sessionId = options.sessionId;
     this.isClosing = options.isClosing;
+  }
+
+  /** Register a single-use approval grant from trusted main-process UI confirmation only. */
+  authorizeApproval(proposal: ActionProposalSnapshot) {
+    if (
+      !proposal ||
+      typeof proposal !== "object" ||
+      !proposal.proposal_id ||
+      proposal.session_id !== this.sessionId ||
+      proposal.target_scope !== "normal" ||
+      !USER_ACTION_CAPABILITIES.has(proposal.capability)
+    )
+      throw Error("Invalid action proposal for authorization.");
+    const expiresAtMs = Date.parse(proposal.expires_at);
+    if (!Number.isFinite(expiresAtMs) || Date.now() > expiresAtMs)
+      throw Error("Action proposal is already expired.");
+
+    const existing = this.grants.get(proposal.proposal_id);
+    if (existing)
+      throw Error("Approval grant for this proposal was already registered.");
+
+    this.grants.set(proposal.proposal_id, {
+      proposalId: proposal.proposal_id,
+      commandId: proposal.command_id,
+      bindingDigest: proposal.binding_digest,
+      capability: proposal.capability,
+      tabId: proposal.target_tab_id,
+      destinationTabId: proposal.destination_tab_id ?? null,
+      destination: proposal.destination,
+      parametersJson: canonicalParameters(proposal.parameters),
+      documentRevision: proposal.document_revision,
+      pageUrl: proposal.page_url,
+      sessionId: proposal.session_id,
+      expiresAtMs,
+      used: false,
+    });
+
+    while (this.grants.size > 100) {
+      const oldest = this.grants.keys().next().value;
+      if (oldest && oldest !== proposal.proposal_id) {
+        this.grants.delete(oldest);
+      } else {
+        break;
+      }
+    }
+  }
+
+  revokeApproval(proposalId: string) {
+    const existing = this.grants.get(proposalId);
+    if (existing) existing.used = true;
   }
 
   async execute(
@@ -180,6 +296,53 @@ export class ActionBroker<TSession extends SessionIdentity> {
         "Privacy policy denied AI access to this session.",
       );
 
+    let grant: SingleUseApprovalGrant | undefined;
+    if (USER_ACTION_CAPABILITIES.has(action.capability)) {
+      const token = action.approval_token;
+      const proposalId =
+        token && typeof token.proposal_id === "string" ? token.proposal_id : "";
+      if (!proposalId || typeof token?.binding_digest !== "string") {
+        return fail(
+          "APPROVAL_REQUIRED",
+          "Explicit single-use user approval is required before executing browser actions.",
+        );
+      }
+      grant = this.grants.get(proposalId);
+      if (!grant) {
+        return fail(
+          "APPROVAL_REQUIRED",
+          "No active user approval exists in the main process for this action.",
+        );
+      }
+      if (grant.used) {
+        return fail(
+          "APPROVAL_REPLAYED",
+          "Action approval is single-use and has already been consumed.",
+        );
+      }
+      // Consume immediately before revalidation/execution to prevent replay.
+      grant.used = true;
+      if (Date.now() > grant.expiresAtMs) {
+        return fail(
+          "APPROVAL_EXPIRED",
+          "User approval expired before execution.",
+        );
+      }
+      if (
+        grant.bindingDigest !== token.binding_digest ||
+        grant.commandId !== action.command_id ||
+        grant.capability !== action.capability ||
+        grant.tabId !== action.tab_id ||
+        grant.sessionId !== action.session_id ||
+        grant.parametersJson !== canonicalParameters(action.arguments)
+      ) {
+        return fail(
+          "APPROVAL_INVALIDATED",
+          "Action parameters, capability, or target do not match user approval.",
+        );
+      }
+    }
+
     let tab: BrokerReadableTab<TSession>;
     try {
       tab = this.tabs.get(action.tab_id);
@@ -202,6 +365,23 @@ export class ActionBroker<TSession extends SessionIdentity> {
       }
       return null;
     };
+
+    const readLiveMeta = () =>
+      tab.readMetadata
+        ? tab.readMetadata(this.normalSession)
+        : {
+            ...tab.readTitle(this.normalSession),
+            url: tab.state.url,
+            loading: tab.state.loading,
+            canGoBack: tab.state.back,
+            canGoForward: tab.state.forward,
+            hasError: Boolean(tab.state.error),
+            docRevision: 0,
+            backUrl: "",
+            backTitle: "",
+            forwardUrl: "",
+            forwardTitle: "",
+          };
 
     try {
       if (action.capability === "tab.read_title") {
@@ -228,16 +408,7 @@ export class ActionBroker<TSession extends SessionIdentity> {
         action.capability === "tab.read_url" ||
         action.capability === "tab.read_metadata"
       ) {
-        const meta = tab.readMetadata
-          ? tab.readMetadata(this.normalSession)
-          : {
-              ...tab.readTitle(this.normalSession),
-              url: tab.state.url,
-              loading: tab.state.loading,
-              canGoBack: tab.state.back,
-              canGoForward: tab.state.forward,
-              hasError: Boolean(tab.state.error),
-            };
+        const meta = readLiveMeta();
         const denied = verifySession(meta.session);
         if (denied) return denied;
         if (signal?.aborted)
@@ -258,6 +429,12 @@ export class ActionBroker<TSession extends SessionIdentity> {
             },
           };
         }
+        const safeBackUrl = meta.backUrl
+          ? sanitizeHttpUrl(meta.backUrl, true).sanitizedUrl
+          : "";
+        const safeForwardUrl = meta.forwardUrl
+          ? sanitizeHttpUrl(meta.forwardUrl, true).sanitizedUrl
+          : "";
         return {
           action_id: actionId,
           ok: true,
@@ -269,7 +446,357 @@ export class ActionBroker<TSession extends SessionIdentity> {
             can_go_back: Boolean(meta.canGoBack),
             can_go_forward: Boolean(meta.canGoForward),
             has_error: Boolean(meta.hasError),
+            doc_revision: meta.docRevision ?? 0,
+            back_url: safeBackUrl,
+            back_title: sanitizeUntrustedTitle(meta.backTitle || ""),
+            forward_url: safeForwardUrl,
+            forward_title: sanitizeUntrustedTitle(meta.forwardTitle || ""),
             execution_scope: "normal",
+            untrusted: true,
+            source: "normal_browser_tab",
+          },
+        };
+      }
+
+      if (USER_ACTION_CAPABILITIES.has(action.capability)) {
+        assertDefined(grant);
+        const liveMeta = readLiveMeta();
+        const denied = verifySession(liveMeta.session);
+        if (denied) return denied;
+        if (signal?.aborted)
+          return fail("CANCELLED", "Command execution was cancelled.");
+        const livePageUrl = sanitizeHttpUrl(liveMeta.url, true).sanitizedUrl;
+        if (
+          (liveMeta.docRevision ?? 0) !== grant.documentRevision ||
+          livePageUrl !== grant.pageUrl
+        ) {
+          return fail(
+            "APPROVAL_INVALIDATED",
+            "Tab document changed after approval was granted; action aborted.",
+          );
+        }
+
+        if (action.capability === "tab.switch") {
+          const targetId =
+            typeof action.arguments?.target_tab_id === "string"
+              ? action.arguments.target_tab_id
+              : "";
+          if (!targetId || typeof this.tabs.select !== "function") {
+            return fail(
+              "TAB_UNAVAILABLE",
+              "Target tab could not be resolved in normal browser window.",
+            );
+          }
+          let targetTab: BrokerReadableTab<TSession>;
+          try {
+            targetTab = this.tabs.get(targetId);
+          } catch {
+            return fail(
+              "TAB_UNAVAILABLE",
+              "Target tab closed or does not belong to the normal window.",
+            );
+          }
+          this.tabs.select(targetId);
+          const targetTitle = sanitizeUntrustedTitle(targetTab.state.title);
+          const targetUrl = sanitizeHttpUrl(
+            targetTab.state.url,
+            true,
+          ).sanitizedUrl;
+          return {
+            action_id: actionId,
+            ok: true,
+            data: {
+              previous_tab_id: action.tab_id,
+              target_tab_id: targetId,
+              target_title: targetTitle,
+              sanitized_url: targetUrl,
+              verified: true,
+              untrusted: true,
+              source: "normal_browser_tab",
+            },
+          };
+        }
+
+        if (action.capability === "tab.navigate") {
+          const destUrl = webURL(action.arguments?.url, false);
+          if (typeof tab.navigateVerified !== "function") {
+            return fail(
+              "TAB_UNAVAILABLE",
+              "Verified navigation is unavailable for this tab.",
+            );
+          }
+          const navRes = await tab.navigateVerified(
+            this.normalSession,
+            destUrl,
+          );
+          if (!navRes.ok) {
+            return fail(
+              navRes.errorCode || "NAVIGATION_FAILED",
+              navRes.errorMessage || "Navigation failed.",
+            );
+          }
+          const finalSanitized = sanitizeHttpUrl(
+            navRes.actualUrl,
+            false,
+          ).sanitizedUrl;
+          const reqSanitized = sanitizeHttpUrl(destUrl, false).sanitizedUrl;
+          return {
+            action_id: actionId,
+            ok: true,
+            data: {
+              tab_id: action.tab_id,
+              created_tab_id: null,
+              action: "navigate",
+              requested_url: destUrl,
+              sanitized_final_url: finalSanitized,
+              title: sanitizeUntrustedTitle(navRes.title),
+              redirected: finalSanitized !== reqSanitized,
+              verified: true,
+              document_revision: navRes.docRevision,
+              untrusted: true,
+              source: "normal_browser_tab",
+            },
+          };
+        }
+
+        if (action.capability === "tab.open_new") {
+          const destUrl = webURL(action.arguments?.url, false);
+          if (typeof this.tabs.create !== "function") {
+            return fail(
+              "TAB_UNAVAILABLE",
+              "Normal window tab creation is unavailable.",
+            );
+          }
+          const created = this.tabs.create();
+          const newTabId =
+            typeof created === "string" && created
+              ? created
+              : this.tabs.active || "";
+          if (!newTabId) {
+            return fail(
+              "TAB_UNAVAILABLE",
+              "Created tab identity was unavailable.",
+            );
+          }
+          const newTab = this.tabs.get(newTabId);
+          if (typeof newTab.navigateVerified !== "function") {
+            return fail(
+              "TAB_UNAVAILABLE",
+              "Verified navigation is unavailable for the new tab.",
+            );
+          }
+          const navRes = await newTab.navigateVerified(
+            this.normalSession,
+            destUrl,
+          );
+          if (!navRes.ok) {
+            return fail(
+              navRes.errorCode || "NAVIGATION_FAILED",
+              navRes.errorMessage || "New tab navigation failed.",
+            );
+          }
+          const finalSanitized = sanitizeHttpUrl(
+            navRes.actualUrl,
+            false,
+          ).sanitizedUrl;
+          const reqSanitized = sanitizeHttpUrl(destUrl, false).sanitizedUrl;
+          return {
+            action_id: actionId,
+            ok: true,
+            data: {
+              tab_id: action.tab_id,
+              created_tab_id: newTabId,
+              action: "open_new",
+              requested_url: destUrl,
+              sanitized_final_url: finalSanitized,
+              title: sanitizeUntrustedTitle(navRes.title),
+              redirected: finalSanitized !== reqSanitized,
+              verified: true,
+              document_revision: navRes.docRevision,
+              untrusted: true,
+              source: "normal_browser_tab",
+            },
+          };
+        }
+
+        if (action.capability === "tab.reload") {
+          if (typeof tab.reloadVerified !== "function") {
+            return fail(
+              "TAB_UNAVAILABLE",
+              "Verified reload is unavailable for this tab.",
+            );
+          }
+          const navRes = await tab.reloadVerified(this.normalSession);
+          if (!navRes.ok) {
+            return fail(
+              navRes.errorCode || "NAVIGATION_FAILED",
+              navRes.errorMessage || "Tab reload failed.",
+            );
+          }
+          const finalSanitized = sanitizeHttpUrl(
+            navRes.actualUrl,
+            true,
+          ).sanitizedUrl;
+          return {
+            action_id: actionId,
+            ok: true,
+            data: {
+              tab_id: action.tab_id,
+              created_tab_id: null,
+              action: "reload",
+              requested_url: grant.pageUrl || "",
+              sanitized_final_url: finalSanitized,
+              title: sanitizeUntrustedTitle(navRes.title),
+              redirected: Boolean(
+                grant.pageUrl &&
+                finalSanitized &&
+                finalSanitized !== grant.pageUrl,
+              ),
+              verified: true,
+              document_revision: navRes.docRevision,
+              untrusted: true,
+              source: "normal_browser_tab",
+            },
+          };
+        }
+
+        if (
+          action.capability === "tab.go_back" ||
+          action.capability === "tab.go_forward"
+        ) {
+          const direction =
+            action.capability === "tab.go_back" ? "back" : "forward";
+          const expectedUrl =
+            direction === "back" ? liveMeta.backUrl : liveMeta.forwardUrl;
+          const allowedDir =
+            direction === "back" ? liveMeta.canGoBack : liveMeta.canGoForward;
+          if (
+            !allowedDir ||
+            !expectedUrl ||
+            sanitizeHttpUrl(expectedUrl, true).sanitizedUrl !==
+              String(action.arguments?.expected_url || "")
+          ) {
+            return fail(
+              "APPROVAL_INVALIDATED",
+              "History navigation target is no longer valid or changed before execution.",
+            );
+          }
+          if (typeof tab.goHistoryVerified !== "function") {
+            return fail(
+              "TAB_UNAVAILABLE",
+              "Verified history navigation is unavailable for this tab.",
+            );
+          }
+          const navRes = await tab.goHistoryVerified(
+            this.normalSession,
+            direction,
+          );
+          if (!navRes.ok) {
+            return fail(
+              navRes.errorCode || "NAVIGATION_FAILED",
+              navRes.errorMessage || "History navigation failed.",
+            );
+          }
+          const finalSanitized = sanitizeHttpUrl(
+            navRes.actualUrl,
+            false,
+          ).sanitizedUrl;
+          const expectedSanitized = String(
+            action.arguments?.expected_url || "",
+          );
+          return {
+            action_id: actionId,
+            ok: true,
+            data: {
+              tab_id: action.tab_id,
+              created_tab_id: null,
+              action: direction === "back" ? "go_back" : "go_forward",
+              requested_url: expectedSanitized,
+              sanitized_final_url: finalSanitized,
+              title: sanitizeUntrustedTitle(navRes.title),
+              redirected: Boolean(
+                expectedSanitized && finalSanitized !== expectedSanitized,
+              ),
+              verified: true,
+              document_revision: navRes.docRevision,
+              untrusted: true,
+              source: "normal_browser_tab",
+            },
+          };
+        }
+
+        // tab.activate_link: re-verify that approved visible link is still visible in the same DOM revision.
+        const targetLinkUrl = webURL(action.arguments?.link_url, false);
+        const sanitizedLinkTarget = sanitizeHttpUrl(
+          targetLinkUrl,
+          false,
+        ).sanitizedUrl;
+        if (
+          typeof tab.readPageSnapshot !== "function" ||
+          typeof tab.navigateVerified !== "function"
+        ) {
+          return fail(
+            "TAB_UNAVAILABLE",
+            "Visible link verification is unavailable for this tab.",
+          );
+        }
+        const liveSnap = await tab.readPageSnapshot(this.normalSession);
+        const snapDenied = verifySession(liveSnap.session);
+        if (snapDenied) return snapDenied;
+        if (
+          typeof liveSnap.docRevision === "number" &&
+          liveSnap.docRevision !== grant.documentRevision
+        ) {
+          return fail(
+            "APPROVAL_INVALIDATED",
+            "Page DOM changed before link navigation; approval invalidated.",
+          );
+        }
+        const matchedLink = (liveSnap.links || []).find((lk) => {
+          if (!lk || typeof lk.href !== "string") return false;
+          try {
+            return (
+              sanitizeHttpUrl(lk.href, false).sanitizedUrl ===
+              sanitizedLinkTarget
+            );
+          } catch {
+            return false;
+          }
+        });
+        if (!matchedLink) {
+          return fail(
+            "APPROVAL_INVALIDATED",
+            "Approved link is no longer visible on the page.",
+          );
+        }
+        const verifiedHref = webURL(matchedLink.href, false);
+        const navRes = await tab.navigateVerified(
+          this.normalSession,
+          verifiedHref,
+        );
+        if (!navRes.ok) {
+          return fail(
+            navRes.errorCode || "NAVIGATION_FAILED",
+            navRes.errorMessage || "Link navigation failed.",
+          );
+        }
+        const finalSanitized = sanitizeHttpUrl(
+          navRes.actualUrl,
+          false,
+        ).sanitizedUrl;
+        return {
+          action_id: actionId,
+          ok: true,
+          data: {
+            tab_id: action.tab_id,
+            created_tab_id: null,
+            action: "activate_link",
+            requested_url: sanitizedLinkTarget,
+            sanitized_final_url: finalSanitized,
+            title: sanitizeUntrustedTitle(navRes.title),
+            redirected: finalSanitized !== sanitizedLinkTarget,
+            verified: true,
+            document_revision: navRes.docRevision,
             untrusted: true,
             source: "normal_browser_tab",
           },
@@ -353,8 +880,12 @@ export class ActionBroker<TSession extends SessionIdentity> {
       const msg =
         err instanceof Error && err.message.includes("not loaded")
           ? "Selected tab has not loaded yet."
-          : "Authorized tab could not be inspected.";
+          : "Authorized tab could not be accessed.";
       return fail("TAB_UNAVAILABLE", msg);
     }
   }
+}
+
+function assertDefined<T>(value: T | undefined): asserts value is T {
+  if (value === undefined) throw Error("Approval grant missing");
 }
