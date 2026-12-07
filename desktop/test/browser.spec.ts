@@ -120,3 +120,55 @@ test("navigate, use history, retain a persistent login cookie after restart", as
     await rm(profile, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test("manage a bookmark through the isolated storage window and reopen after restart", async () => {
+  test.setTimeout(60000);
+  const profile = await mkdtemp(path.join(tmpdir(), "yashna-library-"));
+  const launch = () =>
+    electron.launch({
+      args: [".", "--user-data-dir=" + profile],
+      chromiumSandbox: true,
+    });
+  let app: Awaited<ReturnType<typeof launch>> | undefined;
+  async function show() {
+    const shell = await app!.firstWindow();
+    const opened = app!.waitForEvent("window");
+    await shell.getByRole("button", { name: "History & bookmarks" }).click();
+    const library = await opened;
+    await library
+      .getByRole("button", { name: "Bookmarks", exact: true })
+      .click();
+    return library;
+  }
+  try {
+    app = await launch();
+    let panel = await show();
+    await panel.getByRole("button", { name: "Add bookmark" }).click();
+    await panel
+      .getByLabel("url", { exact: true })
+      .fill("https://example.org/docs");
+    await panel.getByLabel("title", { exact: true }).fill("Local reference");
+    await panel.getByLabel("folder", { exact: true }).fill("Study");
+    await panel.getByRole("button", { name: "Save bookmark" }).click();
+    await expect(
+      panel.getByRole("button", { name: "Local reference" }),
+    ).toBeVisible();
+    await panel.close();
+    await app.close();
+    app = await launch();
+    panel = await show();
+    await panel
+      .getByRole("combobox", { name: "Bookmark folder" })
+      .selectOption("Study");
+    await expect(
+      panel.getByRole("button", { name: "Local reference" }),
+    ).toBeVisible();
+    await panel.getByRole("button", { name: "Delete", exact: true }).click();
+    await expect(
+      panel.getByRole("button", { name: "Local reference" }),
+    ).toHaveCount(0);
+  } finally {
+    await app?.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

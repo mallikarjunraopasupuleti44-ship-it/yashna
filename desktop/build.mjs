@@ -1,7 +1,7 @@
 import { build } from "esbuild";
 import { mkdir, copyFile } from "node:fs/promises";
 await mkdir("dist", { recursive: true });
-for (const name of ["main", "preload"]) {
+for (const name of ["main", "preload", "library-preload"]) {
   await build({
     entryPoints: [`src/${name}.ts`],
     outfile: `dist/${name}.cjs`,
@@ -11,11 +11,11 @@ for (const name of ["main", "preload"]) {
   });
 }
 await build({
-  entryPoints: ["src/ui.tsx"],
-  outfile: "dist/ui.js",
+  entryPoints: ["src/ui.tsx", "src/library.tsx"],
+  outdir: "dist",
   bundle: true,
   platform: "browser",
   define: { "process.env.NODE_ENV": '"production"' },
 });
-for (const file of ["index.html", "style.css"])
+for (const file of ["index.html", "library.html", "style.css"])
   await copyFile("src/" + file, "dist/" + file);

@@ -6,6 +6,12 @@ export function createGuest(
   id: string,
   win: BrowserWindow,
   session: Session,
+  recordVisit: (
+    session: Session,
+    status: number,
+    url: string,
+    title: string,
+  ) => void,
   changed: () => void,
   shortcut: (event: Event, input: Input) => void,
 ) {
@@ -60,7 +66,17 @@ export function createGuest(
   });
   page.on("did-start-loading", refresh);
   page.on("did-stop-loading", refresh);
-  page.on("did-navigate", refresh);
+  let committed: { url: string; status: number } | undefined;
+  page.on("did-navigate", (_event, url, status) => {
+    committed = { url, status };
+    refresh();
+  });
+  page.on("did-finish-load", () => {
+    const visit = committed;
+    committed = undefined;
+    if (!disposed && visit && visit.url === page.getURL())
+      recordVisit(page.session, visit.status, visit.url, page.getTitle());
+  });
   page.on("did-navigate-in-page", refresh);
   page.on("page-title-updated", (_event, title) => {
     state.title = title.slice(0, 256);

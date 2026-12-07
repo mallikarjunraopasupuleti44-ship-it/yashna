@@ -23,3 +23,11 @@ Started from a409653. Implemented the main-process tab manager, independent Chro
 The existing graphical test was attempted before editing. Electron exited before creating a window because the Linux host denied its process-singleton socket. The expanded Playwright scenario includes background navigation, selection, reorder, native shortcuts, stale-ID rejection, renderer crash/reload and cookie persistence after restart. Windows and native graphical acceptance remain pending. No sandbox settings were relaxed.
 
 Nine Python and six desktop tests pass, including tab lifecycle, ordering, identity, cleanup and shell synchronization. Production TypeScript build, desktop formatting, Ruff and Python dependency checks pass. Next implement saved history and bookmarks and verify persistence across restart.
+
+## Phase 2, milestone 3
+
+Implemented versioned encrypted SQLite storage in the desktop main process, opt-in normal-session history, retention, public-page and site-level privacy rules, and a separate trusted history/bookmark management window. Added search, sorting, date/folder filtering, reopening, deletion and bookmark editing. The standalone backend and its HTTP surface are unchanged.
+
+Validated locally with nine Python and twelve desktop tests. Tests cover reopening a real database, migrating an existing schema, rejecting a newer schema, bookmark conflicts, expiry, private and failed visit exclusion, URL minimization, encrypted payloads, UI commands and IPC sender/frame checks. Four independent writer processes produced one row with the expected 200 visits. TypeScript, production bundles, formatting, Ruff and pip dependency checks passed. The installed Electron binary also loaded node:sqlite in Node mode.
+
+Both native Playwright scenarios failed before window creation on this Linux host because Chromium's process-singleton socket was denied. Windows key wrapping, actual desktop interaction and full graphical restart acceptance remain pending. Unit tests use an injected test key protector. History restores recognized public or explicitly bookmarked pages precisely and other sites at their origin. Next milestone is user-controlled downloads.

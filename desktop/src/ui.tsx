@@ -34,6 +34,16 @@ function Shell() {
     <>
       <header>
         <strong>YASHNA</strong>
+        <button
+          onClick={() =>
+            window.yashna
+              .showLibrary()
+              .catch(() => report("Library unavailable."))
+          }
+        >
+          History &amp; bookmarks
+        </button>
+        {state.storageProblem && <span>Browser storage unavailable</span>}
         <span role="status">Backend · {state.backend}</span>
       </header>
       <nav aria-label="Browser tabs">

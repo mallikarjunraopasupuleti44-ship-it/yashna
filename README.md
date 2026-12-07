@@ -22,6 +22,16 @@ Normal browsing uses a named profile in Electron's per-user application data dir
 
 Run `npm test`, `npm run format` and, in a graphical desktop session, `npm run test:browser` from desktop/. The browser test uses a temporary profile and a local HTTP fixture. No real account is needed.
 
+## History and bookmarks
+
+Open **History & bookmarks** in the desktop header. Turn on **Save history** to collect successful top-level document loads from normal tabs. Choose a retention period of 1, 7, 30 (default), 90 or 365 days. Disabling collection stops new visits and keeps existing entries until they expire or you delete them. Search by title or address, filter by date, sort by last visit, title or visit count, and click a result to reopen it in the active tab. Clear history requires confirmation.
+
+History deliberately groups unfamiliar pages by site. Public MDN documentation paths, English Wikipedia article paths and explicitly bookmarked addresses can reopen at page level. Other history entries reopen the site homepage. Query strings and fragments are dropped. Page titles from unclassified sites are replaced by the hostname or the user's bookmark label. Same-document changes and failed loads do not create visits.
+
+Under **Bookmarks**, choose **Add bookmark** to review the current address, name it and optionally type a folder name. Edit a bookmark to rename it, change its address or move it to another folder. Folders are one level deep and appear while they contain bookmarks. Clearing history preserves bookmarks.
+
+The desktop keeps browser.sqlite under Electron's per-user app data directory. Its protected fields use a key wrapped by the OS key store. If protected storage is unavailable, the panel reports it and ordinary browsing can continue. The backend does not need network access or a storage password to run.
+
 ## Run the standalone backend on Windows
 
 Install 64-bit CPython 3.12. From the repository root in PowerShell run the following. The initial dependency installation needs internet access. Running the service requires only the local machine.

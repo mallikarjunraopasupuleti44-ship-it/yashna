@@ -83,3 +83,43 @@ nav {
   background: #384858;
   border-color: #91adbd;
 }
+.library {
+  max-width: 960px;
+  margin: 24px auto;
+  padding: 0 20px;
+}
+.library .tools,
+.library article,
+.library form {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 12px 0;
+}
+.library form {
+  height: auto;
+  padding: 12px 0;
+}
+.library label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.library article {
+  border-top: 1px solid #39414c;
+  padding: 10px 0;
+}
+.library small {
+  overflow-wrap: anywhere;
+  color: #bdc7d2;
+}
+.library select {
+  font: inherit;
+  background: #242a32;
+  color: inherit;
+  padding: 6px;
+}
+.library [aria-pressed="true"] {
+  border-color: #91adbd;
+}

@@ -1,10 +1,22 @@
-import { app, BrowserWindow, ipcMain, session, Menu } from "electron";
+import {
+  app,
+  BrowserWindow,
+  ipcMain,
+  session,
+  safeStorage,
+  Menu,
+} from "electron";
 import type { IpcMainInvokeEvent, Event, Input } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { startBackend } from "./backend";
 import { TabManager } from "./tabs";
 import { createGuest } from "./guest";
+
+import { Repository } from "./repository";
+import { libraryCommand } from "./library-service";
+import { authorize } from "./ipc-auth";
+import type { LibraryCommand } from "./library-types";
 
 app.enableSandbox();
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -39,15 +51,72 @@ else
     let backend = "Starting",
       closing = false,
       shellReady = false;
+    let repository: Repository | undefined;
+    let storageProblem = false;
+    try {
+      if (
+        safeStorage.isEncryptionAvailable() &&
+        (process.platform !== "linux" ||
+          ["gnome_libsecret", "kwallet", "kwallet5", "kwallet6"].includes(
+            safeStorage.getSelectedStorageBackend(),
+          ))
+      ) {
+        repository = new Repository(
+          path.join(app.getPath("userData"), "browser.sqlite"),
+          {
+            wrap: (s) => safeStorage.encryptString(s),
+            unwrap: (b) => safeStorage.decryptString(b),
+          },
+        );
+      }
+    } catch {
+      storageProblem = true;
+    }
+    storageProblem ||= !repository;
+    function recordVisit(
+      source: Electron.Session,
+      status: number,
+      url: string,
+      title: string,
+    ) {
+      if (
+        source !== profile ||
+        !source.isPersistent() ||
+        closing ||
+        !repository
+      )
+        return;
+      try {
+        repository.record(true, status, url, title);
+      } catch {
+        storageProblem = true;
+        publish();
+      }
+    }
+    const retention = setInterval(() => {
+      try {
+        repository?.prune();
+      } catch {
+        storageProblem = true;
+        publish();
+      }
+    }, 3600000);
+    let library: BrowserWindow | undefined;
+    const libraryFile = path.join(__dirname, "library.html");
     const tabs = new TabManager(
       (id) =>
-        createGuest(id, win, profile, publish, (e, input) => {
+        createGuest(id, win, profile, recordVisit, publish, (e, input) => {
           if (tabs.active === id) shortcut(e, input);
         }),
       publish,
     );
     function snapshot() {
-      return { active: tabs.active, tabs: tabs.states(), backend };
+      return {
+        active: tabs.active,
+        tabs: tabs.states(),
+        backend,
+        storageProblem,
+      };
     }
     function publish() {
       if (shellReady && !closing && !win.isDestroyed())
@@ -85,15 +154,51 @@ else
       if (tabs.active) tabs.get(tabs.active).resize();
     });
     function trusted(e: IpcMainInvokeEvent) {
-      if (
-        closing ||
-        win.isDestroyed() ||
-        e.sender !== win.webContents ||
-        e.senderFrame !== win.webContents.mainFrame ||
-        e.senderFrame.url !== pathToFileURL(shellFile).href
-      )
-        throw Error("Unauthorized");
+      authorize(e, win.webContents, pathToFileURL(shellFile).href, closing);
     }
+    ipcMain.handle("show-library", async (e) => {
+      trusted(e);
+      if (library) {
+        library.focus();
+        return;
+      }
+      const panel = new BrowserWindow({
+        parent: win,
+        width: 850,
+        height: 680,
+        title: "History & bookmarks",
+        webPreferences: {
+          ...prefs,
+          preload: path.join(__dirname, "library-preload.cjs"),
+        },
+      });
+      library = panel;
+      panel.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      panel.webContents.on("will-navigate", (e) => e.preventDefault());
+      panel.webContents.on("will-redirect", (e) => e.preventDefault());
+      panel.once("closed", () => {
+        library = undefined;
+      });
+      await panel.loadFile(libraryFile);
+    });
+    ipcMain.handle("library-command", async (e, c: LibraryCommand) => {
+      authorize(
+        e,
+        library?.webContents,
+        pathToFileURL(libraryFile).href,
+        closing,
+      );
+      if (!repository) throw Error("Encrypted storage unavailable");
+      return libraryCommand(
+        repository,
+        c,
+        () => tabs.get(tabs.active).state,
+        async (url) => {
+          await tabs.get(tabs.active).navigate(url);
+          win.focus();
+        },
+      );
+    });
     ipcMain.handle("state", (e) => {
       trusted(e);
       return snapshot();
@@ -149,7 +254,10 @@ else
       }
       e.preventDefault();
       closing = true;
+      clearInterval(retention);
+      library?.destroy();
       tabs.dispose();
+      repository?.close();
       void Promise.allSettled([stop(), profile.cookies.flushStore()]).then(
         () => {
           win.destroy();

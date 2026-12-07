@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { Bridge, Snapshot } from "./contract";
 const api: Bridge = {
+  showLibrary: () => ipcRenderer.invoke("show-library"),
   tab: (command, id) => ipcRenderer.invoke("tab", command, id),
   navigate: (id, url) => ipcRenderer.invoke("navigate", id, url),
   action: (id, name) => ipcRenderer.invoke("action", id, name),

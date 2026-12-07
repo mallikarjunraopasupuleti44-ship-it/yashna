@@ -12,9 +12,11 @@ export interface Snapshot {
   tabs: TabState[];
   active: string;
   backend: string;
+  storageProblem?: boolean;
 }
 export type TabCommand = "create" | "close" | "select" | "left" | "right";
 export interface Bridge {
+  showLibrary(): Promise<void>;
   tab(command: TabCommand, id?: string): Promise<void>;
   navigate(id: string, url: string): Promise<void>;
   action(id: string, name: Action): Promise<void>;
