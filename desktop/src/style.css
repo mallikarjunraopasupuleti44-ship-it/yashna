@@ -131,3 +131,16 @@ nav {
 .transfer progress {
   width: 100%;
 }
+.private {
+  background: #22182c;
+}
+.private header,
+.private nav {
+  background: #35213f;
+}
+.private header strong {
+  color: #f0bfff;
+}
+.private aside {
+  border-left: 2px solid #ba80cd;
+}

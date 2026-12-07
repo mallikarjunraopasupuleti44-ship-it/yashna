@@ -6,18 +6,17 @@ export function createGuest(
   id: string,
   win: BrowserWindow,
   session: Session,
-  recordVisit: (
-    session: Session,
-    status: number,
-    url: string,
-    title: string,
-  ) => void,
+  recordVisit:
+    | null
+    | ((session: Session, status: number, url: string, title: string) => void),
   changed: () => void,
   shortcut: (event: Event, input: Input) => void,
+  track?: (page: Electron.WebContents) => void,
 ) {
   const view = new WebContentsView({
     webPreferences: {
       session,
+      spellcheck: session.isPersistent(),
       sandbox: true,
       nodeIntegration: false,
       contextIsolation: true,
@@ -25,6 +24,7 @@ export function createGuest(
     },
   });
   const page = view.webContents;
+  track?.(page);
   const state: TabState = {
     id,
     title: "",
@@ -66,17 +66,19 @@ export function createGuest(
   });
   page.on("did-start-loading", refresh);
   page.on("did-stop-loading", refresh);
-  let committed: { url: string; status: number } | undefined;
-  page.on("did-navigate", (_event, url, status) => {
-    committed = { url, status };
-    refresh();
-  });
-  page.on("did-finish-load", () => {
-    const visit = committed;
-    committed = undefined;
-    if (!disposed && visit && visit.url === page.getURL())
-      recordVisit(page.session, visit.status, visit.url, page.getTitle());
-  });
+  if (recordVisit) {
+    let committed: { url: string; status: number } | undefined;
+    page.on("did-navigate", (_event, url, status) => {
+      committed = { url, status };
+      refresh();
+    });
+    page.on("did-finish-load", () => {
+      const visit = committed;
+      committed = undefined;
+      if (!disposed && visit && visit.url === page.getURL())
+        recordVisit(page.session, visit.status, visit.url, page.getTitle());
+    });
+  } else page.on("did-navigate", refresh);
   page.on("did-navigate-in-page", refresh);
   page.on("page-title-updated", (_event, title) => {
     state.title = title.slice(0, 256);
@@ -139,7 +141,7 @@ export function createGuest(
     },
     dispose() {
       disposed = true;
-      win.contentView.removeChildView(view);
+      if (!win.isDestroyed()) win.contentView.removeChildView(view);
       if (!page.isDestroyed()) page.close({ waitForBeforeUnload: false });
     },
   };

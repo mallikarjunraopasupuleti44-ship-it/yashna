@@ -13,7 +13,7 @@ The supported launcher binds to 127.0.0.1, checks the HTTP Host header, disables
 - Use Windows-backed key protection for sensitive persisted data. Limit retention, implement inspection and deletion, and protect derived indexes and exports. Keep action logs limited to redacted event type, outcome and timing.
 - Keep secrets, local databases, browser sessions, private communications, audio, model artifacts and logs outside Git. Review staged content for every commit. Report security issues privately to the owner using sanitized reproduction details.
 
-The desktop shell applies a local-only content security policy and validates IPC callers. Website renderers have sandboxing and context isolation enabled. The main process restricts navigations and redirects to HTTP(S), rejects embedded credentials in address input, denies new windows and site permissions, and gates website downloads on explicit per-file authorization. The guest has no preload bridge. Avoid recording navigation payloads or sign-in data in application logs. Persisted website sessions remain within the user's Chromium profile. Private browsing is pending.
+The desktop shell applies a local-only content security policy and validates IPC callers. Website renderers have sandboxing and context isolation enabled. The main process restricts navigations and redirects to HTTP(S), rejects embedded credentials in address input, denies new windows and site permissions, and gates website downloads on explicit per-file authorization. The guest has no preload bridge. Avoid recording navigation payloads or sign-in data in application logs. Persisted website sessions remain within the user's Chromium profile.
 
 Browser history is opt-in. Data minimization runs before persistence. The collector never reads form fields, request bodies or page text. It discards embedded credentials, strips query strings and fragments, and reduces unclassified addresses and titles to site-level entries. Explicit bookmark creation previews the normalized address and accepts a user-authored label. Common password-reset, invite, session and token link paths are rejected. Users should review bookmark addresses and labels before saving.
 
@@ -23,7 +23,7 @@ Record contents and folder labels are encrypted at rest. SQLite exposes schema, 
 
 ## Download security
 
-The native normal-session handler checks the registered guest web contents, live tab ID, session and Chromium-reported initiating origin. Only HTTP(S) resources and same-origin blob downloads from HTTP(S) initiators are eligible. The default shell session denies downloads. Future private partitions must use their own explicit policy and isolated transfer registry.
+The native download handler checks the registered guest web contents, live tab ID, session and Chromium-reported initiating origin. Only HTTP(S) resources and same-origin blob downloads from HTTP(S) initiators are eligible. The default shell session denies downloads. Each private window has a separate in-memory transfer registry, and its broker rejects AI download capabilities.
 
 Both approval and folder selection happen in the trusted main process. Web content, task consumers and the Downloads renderer have no path-selection or approval IPC. The panel accepts ID-based controls after verifying the exact sender, frame, document and window lifecycle. Warnings use the filename and reported MIME type. Metadata remains in memory. Runtime filesystem errors returned to the UI are generic.
 
@@ -34,3 +34,9 @@ The engine strips path components, reserved Windows names, alternate-stream sepa
 Saving the normal workspace is a separate opt-in preference. Only the explicitly registered normal profile participates. Saved entries require a normal-scope marker, unique UUIDs, valid selection and restorable HTTP(S) addresses. The restore policy removes queries and fragments, rejects embedded credentials and recognized capability links, and stores most pages at origin granularity. Chromium manages cookies in its own profile. Workspace records contain no cookies, headers, titles, form values, POST payloads, download state, AI plans or behavioral observations.
 
 Only the local library window's validated top frame may configure or clear workspace settings. Startup navigates using a new URL load; it does not restore serialized Chromium history or replay inputs. Clearing the workspace rotates its identifier, disables collection and removes the configured site list. The existing encrypted-store failure policy also applies to workspaces. Corrupt workspace data never triggers a reset of the bookmarks database.
+
+## Private browsing boundary
+
+Privacy follows the main process's registered session identity. The renderer cannot select a partition, request a mode change for an existing tab, or use a tab ID from another window. Private website views have no privileged preload. Private chrome cannot invoke the normal library and restore handlers. Deny private and unknown sessions before granting any future AI read, write, observation or memory capability, including background subscriptions.
+
+Private download approval explains that the selected file remains on disk. Closing the window discards transfer metadata and cancels pending transfers. An abrupt process exit can leave download partials in the chosen folder. This feature limits YASHNA's local records. Websites and network services can retain their own logs, and operating-system swap, crash dumps, endpoint tools and explicitly saved files are outside the browser's cleanup boundary.

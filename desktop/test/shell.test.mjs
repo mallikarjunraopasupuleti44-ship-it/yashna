@@ -87,3 +87,28 @@ async function waitFor(check) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
+
+test("private shell labels the session and explains download and network limits", async () => {
+  const dom = new JSDOM(await readFile("dist/private.html", "utf8"), {
+    runScripts: "outside-only",
+  });
+  const { window } = dom;
+  window.yashna = {
+    listen: () => () => {},
+    state: async () => ({
+      active: "private-tab",
+      tabs: [{ id: "private-tab", url: "", title: "" }],
+    }),
+  };
+  try {
+    window.eval(await readFile("dist/ui.js", "utf8"));
+    const doc = window.document;
+    await waitFor(() => doc.querySelector("aside"));
+    assert.match(doc.querySelector("header").textContent, /YASHNA · Private/);
+    assert.match(doc.querySelector("aside").textContent, /Saved files remain/);
+    assert.match(doc.querySelector("aside").textContent, /network operators/);
+    assert.doesNotMatch(doc.body.textContent, /History & bookmarks|Assistant/);
+  } finally {
+    window.close();
+  }
+});

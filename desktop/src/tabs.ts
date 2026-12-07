@@ -12,10 +12,13 @@ export class TabManager<T extends Tab> {
   private stopped = false;
   private readonly factory: (id: string, initial?: string) => T;
   private readonly changed: () => void;
+  private readonly empty: () => void;
   constructor(
     factory: (id: string, initial?: string) => T,
     changed: () => void,
+    empty: () => void = () => this.create(),
   ) {
+    this.empty = empty;
     this.factory = factory;
     this.changed = changed;
   }
@@ -67,7 +70,7 @@ export class TabManager<T extends Tab> {
     const wasActive = this.active === id;
     if (wasActive) this.active = "";
     tab.dispose();
-    if (!this.ordered.length) this.create();
+    if (!this.ordered.length) this.empty();
     else if (wasActive)
       this.select(
         this.ordered[Math.min(index, this.ordered.length - 1)].state.id,

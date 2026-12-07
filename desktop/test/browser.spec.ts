@@ -286,3 +286,132 @@ test("restart restores tab IDs and selection, loading the inactive site only on 
     await rm(profile, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test("private tabs share only their window's cookies and site storage and cannot reach normal IPC", async () => {
+  test.setTimeout(90000);
+  const profile = await mkdtemp(path.join(tmpdir(), "yashna-private-"));
+  const server = createServer((_req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    res.end("<title>Private fixture</title>");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const site = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  const launch = () =>
+    electron.launch({
+      args: [".", "--user-data-dir=" + profile],
+      chromiumSandbox: true,
+    });
+  let app: Awaited<ReturnType<typeof launch>> | undefined;
+  async function visit(
+    shell: import("@playwright/test").Page,
+    route: string,
+    write?: string,
+  ) {
+    const url = site + "/" + route;
+    await shell.evaluate(async (url) => {
+      const bridge = window.yashna;
+      await bridge.navigate((await bridge.state()).active, url);
+    }, url);
+    return app!.evaluate(
+      async ({ webContents }, { url, write }) => {
+        const guest = webContents
+          .getAllWebContents()
+          .find((w) => w.getURL() === url)!;
+        // The only input to this fixture is a literal marker from this test.
+        if (write)
+          await guest.executeJavaScript(
+            "document.cookie=" +
+              JSON.stringify("marker=" + write + "; Path=/; Max-Age=3600") +
+              ";localStorage.setItem('marker'," +
+              JSON.stringify(write) +
+              ")",
+          );
+        return guest.executeJavaScript(
+          "[document.cookie, localStorage.getItem('marker')]",
+        );
+      },
+      { url, write },
+    );
+  }
+  async function openPrivate(shell: import("@playwright/test").Page) {
+    const created = app!.waitForEvent("window");
+    await shell
+      .getByRole("textbox", { name: "Address" })
+      .press("Control+Shift+n");
+    const window = await created;
+    await expect(
+      window.getByRole("heading", { name: "Private browsing" }),
+    ).toBeVisible();
+    return window;
+  }
+  try {
+    app = await launch();
+    let normal = await app.firstWindow();
+    await expect(
+      normal.getByRole("textbox", { name: "Address" }),
+    ).toBeVisible();
+    const opened = app.waitForEvent("window");
+    await normal.getByRole("button", { name: "History & bookmarks" }).click();
+    const library = await opened;
+    await library.evaluate(async () => {
+      await window.libraryCommand({ op: "configure", enabled: true, days: 30 });
+      await window.libraryCommand({
+        op: "workspace-configure",
+        prefs: { enabled: true, mode: "continue", sites: [] },
+      });
+    });
+    const history = () =>
+      library.evaluate(() =>
+        window.libraryCommand({ op: "list", kind: "history" }),
+      );
+    const normalId = (await normal.evaluate(() => window.yashna.state()))
+      .active;
+    expect(await visit(normal, "normal", "normal")).toEqual([
+      "marker=normal",
+      "normal",
+    ]);
+    await expect.poll(history).toMatchObject([{ count: 1 }]);
+    const beforePrivate = await history();
+    const one = await openPrivate(normal),
+      two = await openPrivate(one);
+    expect(await visit(one, "one")).toEqual(["", null]);
+    await visit(one, "secret", "private");
+    await one.getByRole("button", { name: "New tab", exact: true }).click();
+    expect(await visit(one, "sibling")).toEqual(["marker=private", "private"]);
+    expect(await visit(two, "two")).toEqual(["", null]);
+    expect(await history()).toEqual(beforePrivate);
+    expect(await visit(normal, "normal-again")).toEqual([
+      "marker=normal",
+      "normal",
+    ]);
+    await expect(
+      one.evaluate(() => window.yashna.showLibrary()),
+    ).rejects.toThrow();
+    const privateId = (await one.evaluate(() => window.yashna.state())).active;
+    await expect(
+      normal.evaluate((id) => window.yashna.action(id, "reload"), privateId),
+    ).rejects.toThrow();
+    await one.close();
+    const fresh = await openPrivate(normal);
+    expect(await visit(fresh, "fresh")).toEqual(["", null]);
+    await app.close();
+    app = await launch();
+    normal = await app.firstWindow();
+    await expect(
+      normal.getByRole("textbox", { name: "Address" }),
+    ).toBeVisible();
+    expect(app.windows()).toHaveLength(1);
+    expect(
+      (await normal.evaluate(() => window.yashna.state())).tabs.map(
+        (t) => t.id,
+      ),
+    ).toEqual([normalId]);
+    expect(await visit(normal, "restart")).toEqual(["marker=normal", "normal"]);
+    const after = await openPrivate(normal);
+    expect(await visit(after, "restarted-private")).toEqual(["", null]);
+  } finally {
+    await app?.close();
+    server.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

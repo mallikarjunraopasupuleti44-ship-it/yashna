@@ -275,3 +275,42 @@ test("built panel renders transfer events and dispatches explicit ID-only comman
     window.close();
   }
 });
+
+test("approved private downloads belong only to their window and leave only the saved file", async (t) => {
+  const dir = folder(t),
+    privateSource = { ...source, normal: false };
+  const privateManager = new DownloadManager("private"),
+    normalManager = new DownloadManager();
+  const item = new Item();
+  assert.equal(
+    privateManager.accept(item, source, () => dir),
+    false,
+  );
+  assert.equal(
+    normalManager.accept(item, privateSource, () => dir),
+    false,
+  );
+  assert.equal(
+    privateManager.accept(item, privateSource, () => undefined),
+    false,
+  );
+  assert.equal(
+    privateManager.accept(item, privateSource, () => dir),
+    true,
+  );
+  const id = privateManager.list()[0].id;
+  assert.deepEqual(normalManager.list(), []);
+  assert.throws(() => normalManager.control(id, "cancel"));
+  assert.throws(() =>
+    privateManager.capability(id, source.tabId, source.origin),
+  );
+  item.complete("retained");
+  const saved = privateManager.completed(id).path;
+  assert.throws(() => normalManager.completed(id));
+  privateManager.accept(new Item("unfinished.txt"), privateSource, () => dir);
+  await privateManager.shutdown();
+  assert.deepEqual(privateManager.list(), []);
+  assert.throws(() => privateManager.completed(id));
+  assert.deepEqual(readdirSync(dir), ["report.pdf"]);
+  assert.equal(readFileSync(saved, "utf8"), "retained");
+});

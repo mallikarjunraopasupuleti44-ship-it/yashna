@@ -24,6 +24,8 @@ await build({
 });
 for (const file of [
   "index.html",
+  "private.html",
+  "private-downloads.html",
   "library.html",
   "downloads.html",
   "style.css",

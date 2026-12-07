@@ -22,6 +22,10 @@ import { libraryCommand } from "./library-service";
 import { authorize } from "./ipc-auth";
 import type { LibraryCommand } from "./library-types";
 
+import { PrivacyPolicy } from "./privacy";
+import { newPrivateWindow } from "./private-window";
+import { tabShortcut, tabCommand } from "./tab-controls";
+
 app.enableSandbox();
 if (!app.requestSingleInstanceLock()) app.quit();
 else
@@ -47,6 +51,15 @@ else
       },
     });
     const profile = session.fromPartition("persist:yashna-browser");
+    const privacy = new PrivacyPolicy(profile);
+    const privateWindows = new Set<ReturnType<typeof newPrivateWindow>>();
+    function openPrivate() {
+      if (closing) return;
+      const handle = newPrivateWindow(privacy, openPrivate, () =>
+        privateWindows.delete(handle),
+      );
+      privateWindows.add(handle);
+    }
     profile.setPermissionRequestHandler((_contents, _perm, callback) =>
       callback(false),
     );
@@ -85,12 +98,7 @@ else
       url: string,
       title: string,
     ) {
-      if (
-        source !== profile ||
-        !source.isPersistent() ||
-        closing ||
-        !repository
-      )
+      if (!privacy.permits(source, "history", true) || closing || !repository)
         return;
       try {
         repository.record(true, status, url, title);
@@ -120,7 +128,7 @@ else
     }
     const tabs = new TabManager(
       (id, initial = "") =>
-        lazyTab(id, initial, profile.isPersistent(), () =>
+        lazyTab(id, initial, privacy.permits(profile, "workspace", true), () =>
           createGuest(id, win, profile, recordVisit, publish, (e, input) => {
             if (tabs.active === id) shortcut(e, input);
           }),
@@ -178,24 +186,13 @@ else
         win.webContents.send("changed", snapshot());
     }
     function shortcut(e: Event, input: Input) {
-      if (
-        closing ||
-        input.type !== "keyDown" ||
-        !input.control ||
-        input.shift ||
-        input.alt ||
-        input.meta
-      )
-        return;
-      const key = input.key.toLowerCase();
-      if (!["t", "w", "tab"].includes(key)) return;
-      e.preventDefault();
-      if (input.isAutoRepeat) return;
-      if (key === "t") tabs.create();
-      else if (key === "w") tabs.close(tabs.active);
-      else tabs.cycle();
-      win.webContents.focus();
+      if (!closing)
+        tabShortcut(e, input, tabs, openPrivate, () => win.webContents.focus());
     }
+    win.webContents.ipc.handle("new-private", (e) => {
+      trusted(e);
+      openPrivate();
+    });
     win.webContents.on("before-input-event", shortcut);
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-navigate", (e) => e.preventDefault());
@@ -303,26 +300,7 @@ else
     });
     ipcMain.handle("tab", (e, command, id) => {
       trusted(e);
-      switch (command) {
-        case "create":
-          if (id !== undefined) throw Error("Unexpected tab ID");
-          tabs.create();
-          break;
-        case "close":
-          tabs.close(id);
-          break;
-        case "select":
-          tabs.select(id);
-          break;
-        case "left":
-          tabs.move(id, -1);
-          break;
-        case "right":
-          tabs.move(id, 1);
-          break;
-        default:
-          throw Error("Unknown tab command");
-      }
+      tabCommand(tabs, command, id);
     });
     const root = path.resolve(__dirname, "../..");
     const python = path.join(
@@ -352,6 +330,7 @@ else
       tabs.dispose();
 
       void Promise.allSettled([
+        ...Array.from(privateWindows, (w) => w.close()),
         draining,
         stop(),
         profile.cookies.flushStore(),

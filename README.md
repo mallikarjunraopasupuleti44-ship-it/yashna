@@ -16,11 +16,17 @@ npm start
 
 The initial installation downloads packages and Electron. Enter an HTTPS address or hostname and press Enter. Back, Forward and Reload operate on the selected tab. The sidebar reserves space for the assistant. The backend indicator shows whether the managed local service answers health checks. If unavailable, browsing remains usable. Check the root virtual environment and relaunch the desktop to restart the service.
 
-Use **Ctrl+T** or **+** to open a tab, **Ctrl+Tab** to cycle in strip order and **Ctrl+W** or **×** to close the selected tab. Click a tab title to select it. The left and right chevrons move it along the strip. Closing the last tab opens a blank one. Switching tabs preserves their live pages and independent navigation history. If a page crashes, select that tab and use Reload.
+Use **Ctrl+T** or **+** to open a tab, **Ctrl+Tab** to cycle in strip order and **Ctrl+W** or **×** to close the selected tab. Click a tab title to select it. The left and right chevrons move it along the strip. Closing the last normal tab opens a blank one. Switching tabs preserves their live pages and independent navigation history. If a page crashes, select that tab and use Reload.
 
 Normal browsing uses a named profile in Electron's per-user application data directory. Persistent cookies and site storage survive restart subject to the site's expiration rules. Popups and site permission prompts are blocked in this milestone, which limits some login flows.
 
 Run `npm test`, `npm run format` and, in a graphical desktop session, `npm run test:browser` from desktop/. The browser test uses a temporary profile and a local HTTP fixture. No real account is needed.
+
+## Browse privately
+
+Choose **New private window** or press **Ctrl+Shift+N**. The purple header identifies the private window. Use **Ctrl+T** inside it to open another tab with the same temporary login. Open a second private window for a separate login, even on the same website. Closing the last tab ends that window's session. Closing the main window ends all sessions.
+
+Private tabs stay out of History, workspace recovery and AI access. **Downloads** in a private window lists only transfers from that window. Each save requires approval and a destination folder. Closing the window cancels unfinished transfers and discards the list. Files you saved remain on disk. Websites, signed-in accounts and network operators can still identify or record visits.
 
 ## Restore your workspace
 

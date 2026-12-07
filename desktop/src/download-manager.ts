@@ -18,6 +18,10 @@ export class DownloadManager {
   private records = new Map<string, RecordEntry>();
   private events = new EventEmitter();
   private stopped = false;
+  private readonly scope: "normal" | "private";
+  constructor(scope: "normal" | "private" = "normal") {
+    this.scope = scope;
+  }
   subscribe(cb: (row: DownloadRow) => void) {
     this.events.on("change", cb);
     return () => this.events.off("change", cb);
@@ -35,7 +39,13 @@ export class DownloadManager {
     source: DownloadSource | undefined,
     approve: (row: Readonly<DownloadRow>) => string | undefined,
   ) {
-    if (this.stopped || source?.normal !== true || !source.tabId) return false;
+    if (
+      this.stopped ||
+      !source ||
+      source.normal !== (this.scope === "normal") ||
+      !source.tabId
+    )
+      return false;
     let origin: URL;
     try {
       origin = new URL(source.origin);
@@ -175,7 +185,12 @@ export class DownloadManager {
   // They cannot choose a path, authorize a new transfer or open a file.
   capability(id: string, tabId: string, origin: string) {
     const r = this.records.get(id);
-    if (!r?.item || r.row.tabId !== tabId || r.row.site !== origin)
+    if (
+      this.scope === "private" ||
+      !r?.item ||
+      r.row.tabId !== tabId ||
+      r.row.site !== origin
+    )
       throw Error("Transfer unavailable");
     return Object.freeze({
       control: (action: TransferAction) => this.control(id, action),
@@ -208,5 +223,9 @@ export class DownloadManager {
           }),
       ),
     );
+    if (this.scope === "private") {
+      this.records.clear();
+      this.events.removeAllListeners();
+    }
   }
 }

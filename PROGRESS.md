@@ -47,3 +47,13 @@ Started from bcbd1f1. Implemented atomic encrypted workspace saving, stable work
 Nine backend tests and 24 desktop tests passed on Linux. Separate Node processes wrote checkpoints and exited both gracefully and abruptly. Tests reopened the real database, checked selection and order, crash approval and loop suppression, future/corrupt snapshot rejection, private scope exclusions, expiry of restoration grants and deferred view creation. TypeScript, production bundles, formatting, Ruff, npm dependency resolution and pip checks passed.
 
 All four sandboxed native Playwright scenarios were attempted. Chromium's process-singleton socket was denied before window creation. Actual Windows startup, native crash prompts, lazy Chromium view behavior, OS key wrapping and login continuity still require graphical verification. Next milestone is isolated private browsing.
+
+## Phase 2, milestone 6
+
+Started from b3cb19b. Each private window has its own memory-only Chromium guest session, trusted shell session, tab manager and Downloads panel. Users can open one from the toolbar or with Ctrl+Shift+N. Private guests have no history collector or workspace membership. The shared main-process privacy policy denies private and unknown sessions access to AI, memory and observation. The normal browser profile and encrypted storage schema are unchanged.
+
+Nine backend tests and 30 desktop tests passed, including private scope authorization, isolated transfer controls, disposal, file retention, keyboard handling, UI indicators and IPC denial. The production bundles, TypeScript checks, Prettier, Ruff and dependency consistency checks passed. Policy and lifecycle tests use session doubles. Download tests use real temporary files.
+
+All five native Playwright scenarios were attempted with Chromium sandboxing enabled. The Linux host denied the process-singleton socket before a window opened. The new scenario uses a local HTTP site to check same-window cookie and localStorage sharing, cross-window isolation, normal history counts, denied library access and workspace exclusion across restart. These native assertions still need a graphical run. On Windows run the README tests, then confirm real private download approval, cancellation on close and retention of a deliberately saved file using Explorer. OS key-store and native session cleanup also await Windows verification.
+
+Next implement Phase 3's typed command envelope and deterministic read-only routing for an authorized normal tab. The privacy boundary is available for this work. Phase 2 native acceptance remains open.

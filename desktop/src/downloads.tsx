@@ -55,7 +55,11 @@ function Downloads() {
   }
   return (
     <main className="library">
-      <h1>Downloads</h1>
+      <h1>
+        {document.body.classList.contains("private")
+          ? "Private downloads"
+          : "Downloads"}
+      </h1>
       {issue && <p role="alert">{issue}</p>}
       {!rows.length && <p>No downloads this session.</p>}
       {rows.map((r) => (

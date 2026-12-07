@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import type { Snapshot, Action, TabCommand, TabState } from "./contract";
+const isPrivate = document.body.classList.contains("private");
 function Shell() {
   const [state, set] = useState<Snapshot>({
     tabs: [],
@@ -33,7 +34,16 @@ function Shell() {
   return (
     <>
       <header>
-        <strong>YASHNA</strong>
+        <strong>{isPrivate ? "YASHNA · Private" : "YASHNA"}</strong>
+        <button
+          onClick={() =>
+            window.yashna
+              .openPrivate()
+              .catch(() => report("Private window unavailable."))
+          }
+        >
+          New private window
+        </button>
         <button
           onClick={() =>
             window.yashna
@@ -43,20 +53,22 @@ function Shell() {
         >
           Downloads
         </button>
-        <button
-          onClick={() =>
-            window.yashna
-              .showLibrary()
-              .catch(() => report("Library unavailable."))
-          }
-        >
-          History &amp; bookmarks
-        </button>
+        {!isPrivate && (
+          <button
+            onClick={() =>
+              window.yashna
+                .showLibrary()
+                .catch(() => report("Library unavailable."))
+            }
+          >
+            History &amp; bookmarks
+          </button>
+        )}
         {state.workspaceIssue && (
           <span>Saved workspace unavailable · see Startup settings</span>
         )}
         {state.storageProblem && <span>Browser storage unavailable</span>}
-        <span role="status">Backend · {state.backend}</span>
+        {!isPrivate && <span role="status">Backend · {state.backend}</span>}
       </header>
       <nav aria-label="Browser tabs">
         <div className="strip">
@@ -165,8 +177,21 @@ function Toolbar({
         <button>Go</button>
       </form>
       <aside>
-        <h2>Assistant</h2>
-        <p>Reserved for a future release</p>
+        {isPrivate ? (
+          <>
+            <h2>Private browsing</h2>
+            <p>
+              Tabs share logins only inside this window. Closing it clears this
+              session. Saved files remain on your device. Websites and network
+              operators can still see your activity.
+            </p>
+          </>
+        ) : (
+          <>
+            <h2>Assistant</h2>
+            <p>Reserved for a future release</p>
+          </>
+        )}
         <p role="alert">{state.error || issue || shellError}</p>
       </aside>
     </>
