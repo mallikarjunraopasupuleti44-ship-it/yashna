@@ -37,6 +37,15 @@ function Shell() {
         <button
           onClick={() =>
             window.yashna
+              .showDownloads()
+              .catch(() => report("Downloads unavailable."))
+          }
+        >
+          Downloads
+        </button>
+        <button
+          onClick={() =>
+            window.yashna
               .showLibrary()
               .catch(() => report("Library unavailable."))
           }

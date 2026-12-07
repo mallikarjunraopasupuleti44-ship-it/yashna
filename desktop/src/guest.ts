@@ -107,6 +107,7 @@ export function createGuest(
   return {
     state,
     resize,
+    owns: (contents: Electron.WebContents) => !disposed && page === contents,
     show(visible: boolean) {
       if (visible) resize();
       view.setVisible(visible);

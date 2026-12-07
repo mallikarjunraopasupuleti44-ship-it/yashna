@@ -53,3 +53,11 @@ Only top-level committed HTTP(S) navigations with successful response status and
 Database schema migrations run in order under BEGIN IMMEDIATE and update user_version atomically. A newer unknown schema is rejected. WAL, a busy timeout, parameterized statements and a unique keyed URL digest per collection support multiple connections and atomic visit-count increments. Each history row holds the latest retained visit time and a cumulative count for its normalized address. Expiration removes the whole row after inactivity. Retention runs on startup, settings changes, access and an hourly timer.
 
 URLs, titles and folder labels are encrypted together per record with AES-256-GCM, a fresh nonce and the keyed lookup digest as authenticated data. One random profile key is wrapped using Electron safeStorage and persisted inside the migration transaction. Search decrypts the selected collection for the trusted library window, then filters and sorts in memory. Very large collections have not been benchmarked. A folder is an encrypted user-assigned label, with no independent empty-folder record.
+
+## Native downloads
+
+A normal profile will-download callback binds each Electron DownloadItem to the originating guest and frame origin. Electron requires setSavePath during this callback, so main obtains per-item consent and the destination through synchronous native dialogs. Each approved item retains its own progress state and UUID. Native updated/done events drive the panel, including recoverable interruptions and terminal network failures. Other tabs and downloads have independent lifetimes.
+
+The file layer uses a private per-transfer staging directory on the chosen volume. Atomic link creation selects the first available final name without overwriting; same-volume hard links retain the native downloaded file and its attributes. Unsupported filesystems can report finalization failure. Normal shutdown cancels items and waits up to 2.5 seconds for terminal callbacks before exiting. Restart resumption is outside this milestone.
+
+Trusted future task code may obtain a capability scoped to one live, already-approved ID, tab and origin. Its control and event subscription methods target that transfer. The policy layer owns the native prompts, completed-file handles and path checks. No download IPC is exposed to website renderers or the Python service.

@@ -123,3 +123,11 @@ nav {
 .library [aria-pressed="true"] {
   border-color: #91adbd;
 }
+.transfer {
+  border-top: 1px solid #39414c;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.transfer progress {
+  width: 100%;
+}

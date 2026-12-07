@@ -10,6 +10,7 @@ import type { IpcMainInvokeEvent, Event, Input } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { startBackend } from "./backend";
+import { installDownloads } from "./download-window";
 import { TabManager } from "./tabs";
 import { createGuest } from "./guest";
 
@@ -47,7 +48,9 @@ else
       callback(false),
     );
     profile.setPermissionCheckHandler(() => false);
-    profile.on("will-download", (event) => event.preventDefault());
+    session.defaultSession.on("will-download", (event) =>
+      event.preventDefault(),
+    );
     let backend = "Starting",
       closing = false,
       shellReady = false;
@@ -110,6 +113,17 @@ else
         }),
       publish,
     );
+    const downloads = installDownloads(
+      win,
+      profile,
+      (contents) =>
+        tabs.states().find((t) => tabs.get(t.id).owns(contents))?.id,
+      () => closing,
+    );
+    ipcMain.handle("show-downloads", (e) => {
+      trusted(e);
+      return downloads.show();
+    });
     function snapshot() {
       return {
         active: tabs.active,
@@ -256,13 +270,16 @@ else
       closing = true;
       clearInterval(retention);
       library?.destroy();
+      const draining = downloads.close();
       tabs.dispose();
       repository?.close();
-      void Promise.allSettled([stop(), profile.cookies.flushStore()]).then(
-        () => {
-          win.destroy();
-        },
-      );
+      void Promise.allSettled([
+        draining,
+        stop(),
+        profile.cookies.flushStore(),
+      ]).then(() => {
+        win.destroy();
+      });
     });
     await win.loadFile(shellFile);
   });

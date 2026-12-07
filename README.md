@@ -18,9 +18,17 @@ The initial installation downloads packages and Electron. Enter an HTTPS address
 
 Use **Ctrl+T** or **+** to open a tab, **Ctrl+Tab** to cycle in strip order and **Ctrl+W** or **×** to close the selected tab. Click a tab title to select it. The left and right chevrons move it along the strip. Closing the last tab opens a blank one. Switching tabs preserves their live pages and independent navigation history. If a page crashes, select that tab and use Reload.
 
-Normal browsing uses a named profile in Electron's per-user application data directory. Persistent cookies and site storage survive restart subject to the site's expiration rules. Popups, downloads and permission prompts are blocked in this milestone, which limits some login flows.
+Normal browsing uses a named profile in Electron's per-user application data directory. Persistent cookies and site storage survive restart subject to the site's expiration rules. Popups and site permission prompts are blocked in this milestone, which limits some login flows.
 
 Run `npm test`, `npm run format` and, in a graphical desktop session, `npm run test:browser` from desktop/. The browser test uses a temporary profile and a local HTTP fixture. No real account is needed.
+
+## Downloads
+
+Start a download from a website in a normal tab. Review the initiating site, filename, type warning and available size in the native prompt. Choose a local destination folder and select **Save here**. Cancelling either prompt declines the transfer. A selected destination applies to that file only.
+
+Open **Downloads** in the browser header to see this session's active and finished transfers. The panel shows received and total bytes, progress, speed and estimated time when available. Pause or cancel a running transfer. Resume is available when Chromium reports support. On a terminal failure, start the download again from the site. Completed files have **Open file** and **Show in folder** controls. Opening a flagged type requires an additional confirmation.
+
+Use a local filesystem supporting hard links, such as NTFS. Conflicts receive numbered names. A normal exit cancels unfinished transfers. After an abnormal exit, a temporary .yashna-download-* directory can remain in the chosen folder. The panel starts empty next launch.
 
 ## History and bookmarks
 

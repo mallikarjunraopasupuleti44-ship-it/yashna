@@ -16,6 +16,7 @@ export interface Snapshot {
 }
 export type TabCommand = "create" | "close" | "select" | "left" | "right";
 export interface Bridge {
+  showDownloads(): Promise<void>;
   showLibrary(): Promise<void>;
   tab(command: TabCommand, id?: string): Promise<void>;
   navigate(id: string, url: string): Promise<void>;

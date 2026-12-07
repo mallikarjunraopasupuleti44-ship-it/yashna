@@ -56,3 +56,5 @@ models/
 test-results/
 playwright-report/
 crashpad/
+.yashna-download-*/
+*.crdownload

@@ -172,3 +172,60 @@ test("manage a bookmark through the isolated storage window and reopen after res
     await rm(profile, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test("a website attachment goes through native download authorization and the Downloads panel", async () => {
+  test.setTimeout(60000);
+  const profile = await mkdtemp(path.join(tmpdir(), "yashna-transfer-"));
+  const dest = await mkdtemp(path.join(tmpdir(), "yashna-output-"));
+  const server = createServer((req, res) => {
+    if (req.url === "/attachment") {
+      res.writeHead(200, {
+        "Content-Disposition": 'attachment; filename="notes.txt"',
+        "Content-Type": "application/octet-stream",
+      });
+      res.end("downloaded bytes");
+    } else {
+      res.setHeader("Content-Type", "text/html");
+      res.end('<a href="/attachment" download>Download notes</a>');
+    }
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    app = await electron.launch({
+      args: [".", "--user-data-dir=" + profile],
+      chromiumSandbox: true,
+    });
+    const chrome = await app.firstWindow();
+    await app.evaluate(({ dialog }, folder) => {
+      dialog.showMessageBoxSync = () => 1;
+      dialog.showOpenDialogSync = () => [folder];
+    }, dest);
+    const bar = chrome.getByRole("textbox", { name: "Address" });
+    await bar.fill(origin);
+    await bar.press("Enter");
+    await expect(bar).toHaveValue(origin + "/");
+    await app.evaluate(async ({ webContents }, url) => {
+      const tab = webContents
+        .getAllWebContents()
+        .find((w) => w.getURL() === url);
+      await tab!.executeJavaScript("document.querySelector('a').click()", true);
+    }, origin + "/");
+    const opened = app.waitForEvent("window");
+    await chrome
+      .getByRole("button", { name: "Downloads", exact: true })
+      .click();
+    const panel = await opened;
+    await expect(panel.getByText(/· completed/)).toBeVisible();
+    const { readFile } = await import("node:fs/promises");
+    expect(await readFile(path.join(dest, "notes.txt"), "utf8")).toBe(
+      "downloaded bytes",
+    );
+  } finally {
+    await app?.close();
+    server.close();
+    for (const dir of [dest, profile])
+      await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
