@@ -7,6 +7,10 @@ const api: Bridge = {
   tab: (command, id) => ipcRenderer.invoke("tab", command, id),
   navigate: (id, url) => ipcRenderer.invoke("navigate", id, url),
   action: (id, name) => ipcRenderer.invoke("action", id, name),
+  runAssistant: (instruction, tabId) =>
+    ipcRenderer.invoke("assistant-run", instruction, tabId),
+  cancelAssistant: (commandId) =>
+    ipcRenderer.invoke("assistant-cancel", commandId),
   state: () => ipcRenderer.invoke("state"),
   listen: (handler) => {
     const listener = (_event: unknown, state: Snapshot) => handler(state);

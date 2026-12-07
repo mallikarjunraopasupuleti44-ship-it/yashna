@@ -1,12 +1,37 @@
+import json
 import logging
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Any, Literal
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .config import HOST
+from .ai.provider import (
+    DisabledLocalModelProvider,
+    LocalModelProvider,
+    OllamaLocalModelProvider,
+)
+from .auth import (
+    ChannelForbiddenError,
+    ChannelUnauthorizedError,
+    ChannelUnavailableError,
+    DesktopChannelAuth,
+)
+from .commands import (
+    ActionNotFoundError,
+    BrokerActionResult,
+    CommandCoordinator,
+    CommandNotFoundError,
+    CommandResult,
+    CommandSubmission,
+    CommandValidationError,
+    HttpBrokerDispatcher,
+    IntentRecognizer,
+    ToolRegistry,
+)
+from .config import HOST, LocalAISettings
 
 logger = logging.getLogger("yashna")
 
@@ -15,21 +40,208 @@ class Health(BaseModel):
     status: Literal["ok"] = "ok"
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Backend started")
+class ChannelStatus(BaseModel):
+    authenticated: Literal[True] = True
+    session_id: str
+    capabilities: list[str]
+    local_model_provider: str
+    local_model_enabled: bool
+
+
+def _build_local_model() -> LocalModelProvider:
     try:
-        yield
-    finally:
-        logger.info("Backend stopped")
+        ai_cfg = LocalAISettings.from_env()
+    except ValueError:
+        return DisabledLocalModelProvider()
+    if ai_cfg.enabled and ai_cfg.model:
+        return OllamaLocalModelProvider(
+            model=ai_cfg.model,
+            base_url=ai_cfg.base_url,
+            enabled=True,
+            default_timeout_ms=ai_cfg.timeout_ms,
+        )
+    return DisabledLocalModelProvider()
 
 
-def create_app() -> FastAPI:
+def create_app(
+    *,
+    desktop_auth: DesktopChannelAuth | None = None,
+    coordinator: CommandCoordinator | None = None,
+    local_model: LocalModelProvider | None = None,
+) -> FastAPI:
+    auth = desktop_auth or DesktopChannelAuth()
+    model_provider = local_model or _build_local_model()
+    registry = ToolRegistry()
+    active_coordinator = coordinator or CommandCoordinator(
+        registry=registry,
+        recognizer=IntentRecognizer(registry=registry, local_model=model_provider),
+        dispatcher=HttpBrokerDispatcher(),
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        logger.info("Backend started")
+        try:
+            yield
+        finally:
+            await active_coordinator.shutdown()
+            logger.info("Backend stopped")
+
     app = FastAPI(title="YASHNA", openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[HOST, "localhost"])
+    app.state.desktop_auth = auth
+    app.state.coordinator = active_coordinator
+    app.state.local_model = model_provider
+
+    def require_desktop_channel(
+        request: Request,
+        authorization: str | None = Header(default=None),
+        x_yashna_session: str | None = Header(default=None),
+    ) -> str:
+        try:
+            return auth.verify(authorization, x_yashna_session)
+        except ChannelUnavailableError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Desktop channel unavailable",
+            ) from None
+        except ChannelUnauthorizedError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized",
+            ) from None
+        except ChannelForbiddenError:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Session identity mismatch",
+            ) from None
 
     @app.get("/health", response_model=Health)
     async def health() -> Health:
         return Health()
+
+    @app.get("/v1/channel/status", response_model=ChannelStatus)
+    async def channel_status(
+        session_id: str = Depends(require_desktop_channel),
+    ) -> ChannelStatus:
+        return ChannelStatus(
+            session_id=session_id,
+            capabilities=active_coordinator.registry.list_names(),
+            local_model_provider=model_provider.provider_name,
+            local_model_enabled=model_provider.enabled,
+        )
+
+    @app.post("/v1/commands", response_model=CommandResult)
+    async def submit_command(
+        submission: CommandSubmission,
+        session_id: str = Depends(require_desktop_channel),
+    ) -> CommandResult:
+        expected_session_id = auth.session_id or ""
+        try:
+            return active_coordinator.submit(
+                submission=submission,
+                session_id=session_id,
+                expected_session_id=expected_session_id,
+            )
+        except CommandValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT
+                if exc.code == "DUPLICATE_COMMAND_ID"
+                else status.HTTP_400_BAD_REQUEST,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.get("/v1/commands/{command_id}", response_model=CommandResult)
+    async def get_command(
+        command_id: str,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> CommandResult:
+        try:
+            return active_coordinator.get(command_id)
+        except CommandNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Command not found",
+            ) from None
+
+    @app.get("/v1/commands/{command_id}/events")
+    async def stream_command_events(
+        command_id: str,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> StreamingResponse:
+        try:
+            active_coordinator.get(command_id)
+        except CommandNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Command not found",
+            ) from None
+
+        async def event_stream():
+            async for snapshot in active_coordinator.subscribe(command_id):
+                payload = json.dumps(snapshot.model_dump())
+                yield f"event: state\ndata: {payload}\n\n"
+
+        return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+    @app.post(
+        "/v1/commands/{command_id}/actions/{action_id}/result",
+        response_model=CommandResult,
+    )
+    async def submit_action_result(
+        command_id: str,
+        action_id: str,
+        result: BrokerActionResult,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> CommandResult:
+        if result.action_id != action_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Action ID mismatch",
+            )
+        try:
+            return active_coordinator.submit_action_result(command_id, result)
+        except CommandNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Command not found",
+            ) from None
+        except ActionNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Action is not pending",
+            ) from None
+
+    @app.post("/v1/commands/{command_id}/cancel", response_model=CommandResult)
+    async def cancel_command(
+        command_id: str,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> CommandResult:
+        try:
+            return await active_coordinator.cancel(command_id)
+        except CommandNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Command not found",
+            ) from None
+
+    @app.get("/v1/capabilities")
+    async def list_capabilities(
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return {
+            "capabilities": [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "effect_class": tool.effect_class.value,
+                    "allowed_scopes": sorted(tool.allowed_scopes),
+                    "default_deadline_ms": tool.default_deadline_ms,
+                    "max_deadline_ms": tool.max_deadline_ms,
+                }
+                for name in active_coordinator.registry.list_names()
+                for tool in [active_coordinator.registry.get(name)]
+            ]
+        }
 
     return app

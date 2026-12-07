@@ -40,3 +40,10 @@ Only the local library window's validated top frame may configure or clear works
 Privacy follows the main process's registered session identity. The renderer cannot select a partition, request a mode change for an existing tab, or use a tab ID from another window. Private website views have no privileged preload. Private chrome cannot invoke the normal library and restore handlers. Deny private and unknown sessions before granting any future AI read, write, observation or memory capability, including background subscriptions.
 
 Private download approval explains that the selected file remains on disk. Closing the window discards transfer metadata and cancels pending transfers. An abrupt process exit can leave download partials in the chosen folder. This feature limits YASHNA's local records. Websites and network services can retain their own logs, and operating-system swap, crash dumps, endpoint tools and explicitly saved files are outside the browser's cleanup boundary.
+
+
+## Central AI and command channel
+
+Privileged `/v1/commands*`, `/v1/channel/status`, and `/v1/capabilities` routes stay disabled (`HTTP 403`) unless the desktop parent process activates the single-use `DesktopChannelAuth` credential over its private `stdin` pipe. Every request must pass constant-time `Authorization: Bearer` token verification, exact `X-Yashna-Session` matching, and loopback `Host` checks. Tokens never appear in CLI arguments, URLs, renderers, or application logs.
+
+Security policy lives outside the language model and runs fail-closed before and after intent routing. Phase 3 Milestone 1 permits only the read-only `tab.read_title` capability against an explicitly authorized normal tab; private scopes, unknown scopes, closed or cross-window tabs, unmaterialized lazy tabs, non-normal sessions, write actions, arbitrary JavaScript execution, shell execution, cookies, and credentials are rejected. Untrusted page titles are stripped of control and directional override characters, capped at 256 characters, tagged `untrusted: true`, and rendered as plain text in React.

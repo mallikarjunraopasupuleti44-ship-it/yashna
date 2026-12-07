@@ -1,22 +1,23 @@
 import type { TabState } from "./contract";
 import { restoreAddress } from "./workspace.ts";
-interface LiveTab {
+interface LiveTab<TSession = unknown> {
   state: TabState;
   resize(): void;
   owns(contents: unknown): boolean;
+  readTitle?(expectedSession: TSession): { session: TSession; title: string };
   show(visible: boolean): void;
   navigate(url: unknown): Promise<void>;
   action(name: unknown): void;
   dispose(): void;
 }
 // Only the normal-profile factory supplies the persistence capability.
-export function lazyTab(
+export function lazyTab<TSession = unknown>(
   id: string,
   initial: string,
   normal: boolean,
-  create: () => LiveTab,
+  create: () => LiveTab<TSession>,
 ) {
-  let live: LiveTab | undefined,
+  let live: LiveTab<TSession> | undefined,
     closed = false,
     pending = normal ? restoreAddress(initial) : "";
   const placeholder: TabState = {
@@ -62,6 +63,14 @@ export function lazyTab(
     },
     owns(contents: unknown) {
       return live?.owns(contents) ?? false;
+    },
+    readTitle(expectedSession: TSession) {
+      if (closed) throw Error("Tab closed");
+      if (!normal) throw Error("Private tab is excluded from AI access");
+      if (!live) throw Error("Tab has not loaded yet");
+      if (typeof live.readTitle !== "function")
+        throw Error("Tab inspection unavailable");
+      return live.readTitle(expectedSession);
     },
     show(visible: boolean) {
       if (visible) loadInitial().show(true);

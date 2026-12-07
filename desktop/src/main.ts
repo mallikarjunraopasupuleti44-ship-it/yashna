@@ -7,10 +7,13 @@ import {
   safeStorage,
   Menu,
 } from "electron";
-import type { IpcMainInvokeEvent, Event, Input } from "electron";
+import type { IpcMainInvokeEvent, Event, Input, Session } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { ActionBroker } from "./action-broker";
+import { AssistantClient } from "./assistant-client";
 import { startBackend } from "./backend";
+import type { AssistantCommandResult } from "./contract";
 import { installDownloads } from "./download-window";
 import { Workspace } from "./workspace";
 import { lazyTab } from "./lazy-tab";
@@ -69,7 +72,9 @@ else
     );
     let backend = "Starting",
       closing = false,
-      shellReady = false;
+      shellReady = false,
+      assistantState: AssistantCommandResult | null = null;
+    const assistant = new AssistantClient();
     let repository: Repository | undefined;
     let storageProblem = false;
     try {
@@ -171,6 +176,8 @@ else
         active: tabs.active,
         tabs: tabs.states(),
         backend,
+        assistantReady: assistant.ready,
+        assistant: assistantState,
         storageProblem,
         workspaceIssue,
       };
@@ -193,6 +200,37 @@ else
       trusted(e);
       openPrivate();
     });
+    win.webContents.ipc.handle(
+      "assistant-run",
+      async (e, instruction: unknown, tabId?: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        if (typeof instruction !== "string" || !instruction.trim())
+          throw Error("Enter a command.");
+        const targetId =
+          typeof tabId === "string" && tabId ? tabId : tabs.active;
+        tabs.get(targetId);
+        return assistant.run(instruction, targetId, "normal", (res) => {
+          assistantState = res;
+          publish();
+        });
+      },
+    );
+    win.webContents.ipc.handle(
+      "assistant-cancel",
+      async (e, commandId: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        if (typeof commandId !== "string" || !commandId)
+          throw Error("Invalid command ID.");
+        const res = await assistant.cancel(commandId);
+        assistantState = res;
+        publish();
+        return res;
+      },
+    );
     win.webContents.on("before-input-event", shortcut);
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-navigate", (e) => e.preventDefault());
@@ -308,12 +346,30 @@ else
       ".venv",
       process.platform === "win32" ? "Scripts/python.exe" : "bin/python",
     );
-    const stop = startBackend(python, (status) => {
-      if (backend !== status) {
-        backend = status;
+    const stop = startBackend(
+      python,
+      (status) => {
+        if (backend !== status) {
+          backend = status;
+          publish();
+        }
+      },
+      (channel) => {
+        if (channel) {
+          const broker = new ActionBroker<Session>({
+            privacy,
+            normalSession: profile,
+            tabs,
+            sessionId: channel.sessionId,
+            isClosing: () => closing,
+          });
+          assistant.setChannel(channel, broker);
+        } else {
+          assistant.setChannel(null, null);
+        }
         publish();
-      }
-    });
+      },
+    );
 
     win.on("close", (e) => {
       if (closing) {
@@ -324,6 +380,7 @@ else
       closing = true;
       clearInterval(retention);
       clearTimeout(saveTimer);
+      assistant.dispose();
       const finalLayout = capture();
       library?.destroy();
       const draining = downloads.close();

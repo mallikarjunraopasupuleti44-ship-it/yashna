@@ -415,3 +415,94 @@ test("private tabs share only their window's cookies and site storage and cannot
     await rm(profile, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test("assistant reads the page title of an authorized normal tab and rejects private, closed and disallowed requests", async () => {
+  test.setTimeout(60000);
+  const profile = await mkdtemp(path.join(tmpdir(), "yashna-assistant-"));
+  const server = createServer((req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    if (req.url === "/private")
+      res.end("<title>Secret Private Tab</title><h1>Private</h1>");
+    else
+      res.end("<title>YASHNA Phase 3 Graphical Fixture</title><h1>Normal</h1>");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    app = await electron.launch({
+      args: [".", "--user-data-dir=" + profile],
+      chromiumSandbox: true,
+    });
+    const shell = await app.firstWindow();
+    await expect(shell.getByRole("status")).toContainText("Online");
+    await expect(shell.getByText("Authenticated channel ready")).toBeVisible();
+
+    const address = shell.getByRole("textbox", { name: "Address" });
+    await address.fill(origin + "/normal");
+    await address.press("Enter");
+    await expect(address).toHaveValue(origin + "/normal");
+    await expect
+      .poll(() =>
+        app!.evaluate(({ webContents }) =>
+          webContents.getAllWebContents().map((w) => w.getTitle()),
+        ),
+      )
+      .toContain("YASHNA Phase 3 Graphical Fixture");
+
+    const cmdInput = shell.getByLabel("Assistant command");
+    await cmdInput.fill("What is the page title?");
+    await shell.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(shell.locator(".assistant-meta")).toContainText("COMPLETED");
+    await expect(shell.locator(".assistant-meta")).toContainText(
+      "tab.read_title",
+    );
+    await expect(shell.locator(".assistant-output")).toContainText(
+      "YASHNA Phase 3 Graphical Fixture",
+    );
+
+    await cmdInput.fill("execute javascript alert(1)");
+    await shell.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(shell.locator(".assistant-meta")).toContainText("REJECTED");
+    await expect(shell.locator("[data-assistant-error='true']")).toContainText(
+      "not permitted",
+    );
+
+    await expect(
+      shell.evaluate(() =>
+        window.yashna.runAssistant!(
+          "What is the page title?",
+          "00000000-0000-4000-8000-000000000000",
+        ),
+      ),
+    ).rejects.toThrow();
+
+    const created = app.waitForEvent("window");
+    await shell.getByRole("button", { name: "New private window" }).click();
+    const priv = await created;
+    await expect(
+      priv.getByRole("heading", { name: "Private browsing" }),
+    ).toBeVisible();
+    await expect(priv.getByLabel("Assistant command")).toHaveCount(0);
+    const privTabId = (await priv.evaluate(() => window.yashna.state())).active;
+    await priv.evaluate(
+      async ({ id, url }) => window.yashna.navigate(id, url),
+      { id: privTabId, url: origin + "/private" },
+    );
+    await expect(
+      priv.evaluate(() =>
+        window.yashna.runAssistant!("What is the page title?"),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      shell.evaluate(
+        (id) => window.yashna.runAssistant!("What is the page title?", id),
+        privTabId,
+      ),
+    ).rejects.toThrow();
+  } finally {
+    await app?.close();
+    server.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

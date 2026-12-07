@@ -102,7 +102,7 @@ export function createGuest(
     view.setBounds({
       x: 0,
       y: 138,
-      width: w - 180,
+      width: Math.max(0, w - 260),
       height: Math.max(0, h - 138),
     });
   }
@@ -110,6 +110,16 @@ export function createGuest(
     state,
     resize,
     owns: (contents: Electron.WebContents) => !disposed && page === contents,
+    readTitle(expectedSession: Session) {
+      if (disposed || page.isDestroyed() || page.isCrashed())
+        throw Error("Tab is unavailable");
+      if (page.session !== expectedSession)
+        throw Error("Browser session mismatch");
+      return {
+        session: page.session,
+        title: page.getTitle(),
+      };
+    },
     show(visible: boolean) {
       if (visible) resize();
       view.setVisible(visible);

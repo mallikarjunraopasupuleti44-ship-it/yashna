@@ -1,7 +1,20 @@
 import React, { useState, useEffect } from "react";
 import { createRoot } from "react-dom/client";
-import type { Snapshot, Action, TabCommand, TabState } from "./contract";
+import type {
+  Snapshot,
+  Action,
+  TabCommand,
+  TabState,
+  AssistantCommandResult,
+} from "./contract";
 const isPrivate = document.body.classList.contains("private");
+const TERMINAL_STATES = new Set([
+  "COMPLETED",
+  "FAILED",
+  "REJECTED",
+  "TIMED_OUT",
+  "CANCELLED",
+]);
 function Shell() {
   const [state, set] = useState<Snapshot>({
     tabs: [],
@@ -110,7 +123,14 @@ function Shell() {
         </button>
       </nav>
       {active ? (
-        <Toolbar key={active.id} state={active} shellError={shellError} />
+        <Toolbar
+          key={active.id}
+          state={active}
+          backend={state.backend}
+          assistantReady={Boolean(state.assistantReady)}
+          assistant={state.assistant ?? null}
+          shellError={shellError}
+        />
       ) : (
         <p role="alert">{shellError}</p>
       )}
@@ -119,9 +139,15 @@ function Shell() {
 }
 function Toolbar({
   state,
+  backend,
+  assistantReady,
+  assistant,
   shellError,
 }: {
   state: TabState;
+  backend: string;
+  assistantReady: boolean;
+  assistant: AssistantCommandResult | null;
   shellError: string;
 }) {
   const [address, edit] = useState(""),
@@ -187,14 +213,143 @@ function Toolbar({
             </p>
           </>
         ) : (
-          <>
-            <h2>Assistant</h2>
-            <p>Reserved for a future release</p>
-          </>
+          <AssistantSidebar
+            tabId={state.id}
+            backend={backend}
+            assistantReady={assistantReady}
+            assistant={assistant}
+          />
         )}
         <p role="alert">{state.error || issue || shellError}</p>
       </aside>
     </>
+  );
+}
+function AssistantSidebar({
+  tabId,
+  backend,
+  assistantReady,
+  assistant,
+}: {
+  tabId: string;
+  backend: string;
+  assistantReady: boolean;
+  assistant: AssistantCommandResult | null;
+}) {
+  const [instruction, setInstruction] = useState("");
+  const [localResult, setLocalResult] = useState<AssistantCommandResult | null>(
+    null,
+  );
+  const [assistantError, setAssistantError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  const displayed = assistant ?? localResult;
+  const isRunning =
+    submitting || (displayed ? !TERMINAL_STATES.has(displayed.state) : false);
+
+  async function runCommand(e: React.FormEvent) {
+    e.preventDefault();
+    if (!instruction.trim() || !window.yashna.runAssistant) return;
+    setAssistantError("");
+    setSubmitting(true);
+    try {
+      const res = await window.yashna.runAssistant(instruction, tabId);
+      setLocalResult(res);
+    } catch (err) {
+      setAssistantError(
+        err instanceof Error ? err.message : "Assistant command failed.",
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function cancelActive() {
+    if (!displayed?.command_id || !window.yashna.cancelAssistant) return;
+    setAssistantError("");
+    try {
+      const res = await window.yashna.cancelAssistant(displayed.command_id);
+      setLocalResult(res);
+    } catch (err) {
+      setAssistantError(
+        err instanceof Error ? err.message : "Unable to cancel command.",
+      );
+    }
+  }
+
+  const titleOutput =
+    displayed?.output &&
+    typeof displayed.output === "object" &&
+    "title" in displayed.output
+      ? (displayed.output as { title?: unknown; is_blank?: unknown })
+      : null;
+
+  return (
+    <section aria-label="Assistant">
+      <h2>Assistant</h2>
+      <p className="assistant-status">
+        {assistantReady
+          ? "Authenticated channel ready"
+          : backend === "Online"
+            ? "Connecting channel…"
+            : `Backend ${backend.toLowerCase()}`}
+      </p>
+      <form className="assistant-form" onSubmit={runCommand}>
+        <input
+          aria-label="Assistant command"
+          placeholder="Ask e.g. What is the page title?"
+          value={instruction}
+          onChange={(e) => setInstruction(e.target.value)}
+        />
+        <div className="assistant-actions">
+          <button
+            type="submit"
+            disabled={!assistantReady || isRunning || !instruction.trim()}
+          >
+            Run
+          </button>
+          {isRunning && displayed?.command_id && (
+            <button type="button" onClick={cancelActive}>
+              Cancel
+            </button>
+          )}
+        </div>
+      </form>
+      {assistantError && (
+        <p className="assistant-error" data-assistant-error="true">
+          {assistantError}
+        </p>
+      )}
+      {displayed && (
+        <div className="assistant-result" aria-live="polite">
+          <p className="assistant-meta">
+            State: <strong>{displayed.state}</strong>
+            {displayed.capability ? ` · ${displayed.capability}` : ""}
+            {typeof displayed.duration_ms === "number"
+              ? ` · ${displayed.duration_ms} ms`
+              : ""}
+          </p>
+          {titleOutput && (
+            <p className="assistant-output">
+              Page title (untrusted):{" "}
+              <span>
+                {titleOutput.is_blank
+                  ? "(Blank page — no title)"
+                  : String(titleOutput.title ?? "")}
+              </span>
+            </p>
+          )}
+          {displayed.error && (
+            <p className="assistant-error" data-assistant-error="true">
+              {displayed.error.message}
+            </p>
+          )}
+          {displayed.clarification && (
+            <p className="assistant-clarification">{displayed.clarification}</p>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 createRoot(document.getElementById("root")!).render(<Shell />);

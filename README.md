@@ -1,6 +1,6 @@
 # YASHNA
 
-Yashna is a personal, Windows-first Chromium browser project. The desktop shell combines independent Chromium tabs with a local FastAPI health service. Voice, model inference and automation are later milestones.
+Yashna is a personal, Windows-first Chromium browser project. The desktop shell combines independent Chromium tabs with a local FastAPI command service. Voice and broader automation are later milestones.
 
 ## Launch the desktop on Windows
 
@@ -14,7 +14,7 @@ npm ci
 npm start
 ```
 
-The initial installation downloads packages and Electron. Enter an HTTPS address or hostname and press Enter. Back, Forward and Reload operate on the selected tab. The sidebar reserves space for the assistant. The backend indicator shows whether the managed local service answers health checks. If unavailable, browsing remains usable. Check the root virtual environment and relaunch the desktop to restart the service.
+The initial installation downloads packages and Electron. Enter an HTTPS address or hostname and press Enter. Back, Forward and Reload operate on the selected tab. The sidebar in normal windows connects to the authenticated local command coordinator. The backend indicator shows whether the managed local service answers health checks. If unavailable, browsing remains usable. Check the root virtual environment and relaunch the desktop to restart the service.
 
 Use **Ctrl+T** or **+** to open a tab, **Ctrl+Tab** to cycle in strip order and **Ctrl+W** or **×** to close the selected tab. Click a tab title to select it. The left and right chevrons move it along the strip. Closing the last normal tab opens a blank one. Switching tabs preserves their live pages and independent navigation history. If a page crashes, select that tab and use Reload.
 
@@ -68,12 +68,22 @@ py -3.12 -m venv .venv
 
 In a second PowerShell window run `Invoke-RestMethod http://127.0.0.1:8765/health`. The JSON response is `{"status":"ok"}`. Stop the process with Ctrl+C. On Linux substitute `python3.12` for the launcher and `.venv/bin/python` for the environment interpreter.
 
+## Assistant (Phase 3, milestone 1)
+
+In a normal browser window, the right-hand **Assistant** sidebar connects over a per-launch authenticated local channel to the Python command coordinator. Enter a read-only command such as `What is the page title?` or `Get page title` and select **Run** to read the active authorized normal tab's title (`tab.read_title`), or select **Cancel** while running to abort the request.
+
+Write commands, arbitrary script execution, shell commands, cookie inspection, and private windows are rejected. Private windows omit the Assistant controls and have no AI channel access.
+
 ## Configuration
 
 | Variable | Default | Accepted values |
 | --- | --- | --- |
 | YASHNA_PORT | 8765 | 1–65535 |
 | YASHNA_LOG_LEVEL | INFO | INFO, WARNING, ERROR, CRITICAL |
+| YASHNA_OLLAMA_ENABLED | false | true, false |
+| YASHNA_OLLAMA_URL | http://127.0.0.1:11434 | Loopback HTTP (`127.0.0.1` or `localhost`) |
+| YASHNA_OLLAMA_MODEL | (empty) | Optional local Ollama model identifier |
+| YASHNA_OLLAMA_TIMEOUT_MS | 3000 | 200-15000 |
 
 Set variables in the launching shell, for example `$env:YASHNA_PORT = "8770"`. The launcher binds IPv4 loopback. An occupied port causes startup to fail. Health reports that this process can serve an HTTP request. Future components will have independent readiness checks.
 
