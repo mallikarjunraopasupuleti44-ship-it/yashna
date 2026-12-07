@@ -12,6 +12,9 @@ test("shell renders state changes and dispatches navigation through its bridge",
   let changed;
   const calls = [];
   const state = {
+    id: "first",
+    title: "First",
+    loading: false,
     url: "https://example.org/",
     back: false,
     forward: false,
@@ -19,16 +22,20 @@ test("shell renders state changes and dispatches navigation through its bridge",
     backend: "Starting",
   };
   window.yashna = {
-    state: async () => state,
+    state: async () => ({
+      tabs: [state],
+      active: state.id,
+      backend: "Starting",
+    }),
     listen: (cb) => {
       changed = cb;
       return () => {};
     },
-    action: async (name) => {
-      calls.push(name);
+    action: async (id, name) => {
+      calls.push([id, name]);
     },
-    navigate: async (address) => {
-      calls.push(address);
+    navigate: async (id, address) => {
+      calls.push([id, address]);
     },
   };
   try {
@@ -36,9 +43,8 @@ test("shell renders state changes and dispatches navigation through its bridge",
     await waitFor(() => document.querySelector("input")?.value === state.url);
     assert.ok(document.querySelector("[aria-label=Back]").disabled);
     changed({
-      ...state,
-      back: true,
-      error: "Navigation failed",
+      tabs: [{ ...state, back: true, error: "Navigation failed" }],
+      active: state.id,
       backend: "Unavailable",
     });
     await waitFor(
@@ -56,7 +62,19 @@ test("shell renders state changes and dispatches navigation through its bridge",
       .dispatchEvent(
         new window.Event("submit", { bubbles: true, cancelable: true }),
       );
-    assert.deepEqual(calls, ["back", state.url]);
+    assert.deepEqual(calls, [
+      [state.id, "back"],
+      [state.id, state.url],
+    ]);
+    changed({
+      tabs: [state, { ...state, id: "second", url: "https://second.test/" }],
+      active: "second",
+      backend: "Online",
+    });
+    await waitFor(
+      () => document.querySelector("input")?.value === "https://second.test/",
+    );
+    assert.ok(document.querySelector("[aria-label=Back]").disabled);
   } finally {
     window.close();
   }

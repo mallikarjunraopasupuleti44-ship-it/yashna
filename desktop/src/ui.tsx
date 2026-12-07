@@ -1,43 +1,114 @@
 import React, { useState, useEffect } from "react";
 import { createRoot } from "react-dom/client";
-import type { Snapshot, Action } from "./contract";
+import type { Snapshot, Action, TabCommand, TabState } from "./contract";
 function Shell() {
   const [state, set] = useState<Snapshot>({
-    url: "",
-    error: "",
+    tabs: [],
+    active: "",
     backend: "Starting",
-    back: false,
-    forward: false,
   });
-  const [address, edit] = useState(""),
-    [issue, fail] = useState("");
+  const [shellError, report] = useState("");
   useEffect(() => {
-    const off = window.yashna.listen(set);
+    let received = false;
+    const off = window.yashna.listen((snapshot) => {
+      received = true;
+      set(snapshot);
+    });
     window.yashna
       .state()
-      .then(set)
-      .catch(() => fail("Browser controls unavailable."));
+      .then((snapshot) => {
+        if (!received) set(snapshot);
+      })
+      .catch(() => report("Browser controls unavailable."));
     return off;
   }, []);
-  useEffect(() => {
-    edit(state.url === "about:blank" ? "" : state.url);
-  }, [state.url]);
-  function act(name: Action) {
-    fail("");
-    window.yashna.action(name).catch(() => fail("Browser action failed."));
+  function command(name: TabCommand, id?: string) {
+    report("");
+    window.yashna
+      .tab(name, id)
+      .catch(() => report("Tab is no longer available."));
   }
+  const active = state.tabs.find((tab) => tab.id === state.active);
+  const index = state.tabs.findIndex((tab) => tab.id === state.active);
   return (
     <>
       <header>
         <strong>YASHNA</strong>
         <span role="status">Backend · {state.backend}</span>
       </header>
+      <nav aria-label="Browser tabs">
+        <div className="strip">
+          {state.tabs.map((tab) => (
+            <button
+              key={tab.id}
+              aria-pressed={tab.id === state.active}
+              title={tab.title || tab.url || "New tab"}
+              onClick={() => command("select", tab.id)}
+            >
+              {tab.loading ? "… " : ""}
+              {tab.title || tab.url || "New tab"}
+            </button>
+          ))}
+        </div>
+        <button aria-label="New tab" onClick={() => command("create")}>
+          +
+        </button>
+        <button
+          aria-label="Move tab left"
+          disabled={index <= 0}
+          onClick={() => command("left", state.active)}
+        >
+          ‹
+        </button>
+        <button
+          aria-label="Move tab right"
+          disabled={index < 0 || index === state.tabs.length - 1}
+          onClick={() => command("right", state.active)}
+        >
+          ›
+        </button>
+        <button
+          aria-label="Close tab"
+          disabled={!active}
+          onClick={() => command("close", state.active)}
+        >
+          ×
+        </button>
+      </nav>
+      {active ? (
+        <Toolbar key={active.id} state={active} shellError={shellError} />
+      ) : (
+        <p role="alert">{shellError}</p>
+      )}
+    </>
+  );
+}
+function Toolbar({
+  state,
+  shellError,
+}: {
+  state: TabState;
+  shellError: string;
+}) {
+  const [address, edit] = useState(""),
+    [issue, fail] = useState("");
+  useEffect(() => {
+    edit(state.url === "about:blank" ? "" : state.url);
+  }, [state.url]);
+  function act(name: Action) {
+    fail("");
+    window.yashna
+      .action(state.id, name)
+      .catch(() => fail("Browser action failed."));
+  }
+  return (
+    <>
       <form
         onSubmit={(e) => {
           e.preventDefault();
           fail("");
           window.yashna
-            .navigate(address)
+            .navigate(state.id, address)
             .catch(() =>
               fail("Unable to open this address. Use HTTP or HTTPS."),
             );
@@ -63,6 +134,7 @@ function Shell() {
           ↻
         </button>
         <input
+          autoFocus
           aria-label="Address"
           placeholder="Enter a website address"
           value={address}
@@ -73,7 +145,7 @@ function Shell() {
       <aside>
         <h2>Assistant</h2>
         <p>Reserved for a future release</p>
-        <p role="alert">{state.error || issue}</p>
+        <p role="alert">{state.error || issue || shellError}</p>
       </aside>
     </>
   );

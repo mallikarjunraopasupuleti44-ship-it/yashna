@@ -1,14 +1,23 @@
 export type Action = "back" | "forward" | "reload";
-export interface Snapshot {
+export interface TabState {
+  id: string;
+  title: string;
   url: string;
+  loading: boolean;
   back: boolean;
   forward: boolean;
   error: string;
+}
+export interface Snapshot {
+  tabs: TabState[];
+  active: string;
   backend: string;
 }
+export type TabCommand = "create" | "close" | "select" | "left" | "right";
 export interface Bridge {
-  navigate(url: string): Promise<void>;
-  action(name: Action): Promise<void>;
+  tab(command: TabCommand, id?: string): Promise<void>;
+  navigate(id: string, url: string): Promise<void>;
+  action(id: string, name: Action): Promise<void>;
   state(): Promise<Snapshot>;
   listen(handler: (state: Snapshot) => void): () => void;
 }

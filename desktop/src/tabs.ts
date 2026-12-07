@@ -1,0 +1,71 @@
+import { randomUUID } from "node:crypto";
+import type { TabState } from "./contract";
+interface Tab {
+  state: TabState;
+  show(visible: boolean): void;
+  dispose(): void;
+}
+export class TabManager<T extends Tab> {
+  private ordered: T[] = [];
+  active = "";
+  private stopped = false;
+  private readonly factory: (id: string) => T;
+  private readonly changed: () => void;
+  constructor(factory: (id: string) => T, changed: () => void) {
+    this.factory = factory;
+    this.changed = changed;
+  }
+  states() {
+    return this.ordered.map((tab) => ({ ...tab.state }));
+  }
+  get(id: unknown) {
+    const tab = this.ordered.find((item) => item.state.id === id);
+    if (!tab) throw Error("Tab no longer exists");
+    return tab;
+  }
+  create() {
+    if (this.stopped) throw Error("Window is closing");
+    const tab = this.factory(randomUUID());
+    this.ordered.push(tab);
+    this.select(tab.state.id);
+  }
+  select(id: unknown) {
+    const next = this.get(id);
+    if (this.active && this.active !== id) this.get(this.active).show(false);
+    this.active = next.state.id;
+    next.show(true);
+    this.changed();
+  }
+  cycle() {
+    const index = this.ordered.indexOf(this.get(this.active));
+    this.select(this.ordered[(index + 1) % this.ordered.length].state.id);
+  }
+  move(id: unknown, offset: -1 | 1) {
+    const tab = this.get(id),
+      index = this.ordered.indexOf(tab),
+      target = index + offset;
+    if (target < 0 || target >= this.ordered.length) return;
+    this.ordered.splice(index, 1);
+    this.ordered.splice(target, 0, tab);
+    this.changed();
+  }
+  close(id: unknown) {
+    const tab = this.get(id),
+      index = this.ordered.indexOf(tab);
+    this.ordered.splice(index, 1);
+    const wasActive = this.active === id;
+    if (wasActive) this.active = "";
+    tab.dispose();
+    if (!this.ordered.length) this.create();
+    else if (wasActive)
+      this.select(
+        this.ordered[Math.min(index, this.ordered.length - 1)].state.id,
+      );
+    else this.changed();
+  }
+  dispose() {
+    this.stopped = true;
+    this.active = "";
+    for (const tab of this.ordered.splice(0)) tab.dispose();
+  }
+}

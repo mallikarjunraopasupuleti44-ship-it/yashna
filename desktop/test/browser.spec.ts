@@ -58,6 +58,46 @@ test("navigate, use history, retain a persistent login cookie after restart", as
       );
     }, origin + "/second");
     expect(isolation).toEqual(["undefined", "undefined", "undefined"]);
+    // Drive native shortcuts, then target the hidden tab through trusted chrome.
+    const first = (await shell.evaluate(() => window.yashna.state())).active;
+    await address.press("Control+t");
+    await expect(shell.locator(".strip button")).toHaveCount(2);
+    await expect(address).toHaveValue("");
+    await shell.evaluate(
+      async ({ id, url }) => window.yashna.navigate(id, url),
+      { id: first, url: origin + "/background" },
+    );
+    await expect(address).toHaveValue("");
+    await expect(
+      shell.getByRole("button", { name: "Back", exact: true }),
+    ).toBeDisabled();
+    await shell.getByRole("button", { name: "Move tab left" }).click();
+    await address.press("Control+Tab");
+    await expect(address).toHaveValue(origin + "/background");
+    await app.evaluate(
+      ({ webContents }, url) =>
+        webContents
+          .getAllWebContents()
+          .find((w) => w.getURL() === url)!
+          .forcefullyCrashRenderer(),
+      origin + "/background",
+    );
+    await expect(shell.getByRole("alert")).toContainText("Reload");
+    await shell.getByRole("button", { name: "Reload" }).click();
+    await expect(shell.getByRole("alert")).toBeEmpty();
+    await address.press("Control+w");
+    await expect(shell.locator(".strip button")).toHaveCount(1);
+    await expect(address).toHaveValue("");
+    expect(
+      await shell.evaluate(async (id) => {
+        try {
+          await window.yashna.action(id, "reload");
+          return false;
+        } catch {
+          return true;
+        }
+      }, first),
+    ).toBe(true);
     await app.close();
     app = await launch();
     const reopened = await app.firstWindow();

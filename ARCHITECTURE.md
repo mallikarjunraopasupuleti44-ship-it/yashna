@@ -30,10 +30,16 @@ Keep browser profiles independent from application memory. Private tabs use ephe
 
 Phase 1 targets CPU-only CPython 3.12 with pinned direct dependencies. The development host verified Linux installation. Windows acceptance is pending. Ollama, speech models and vector libraries are deferred to their owning phases. Before pinning them, verify Windows wheels or binaries, Chromium compatibility, model licensing and real device RAM, disk and latency. Measure Indian English command accuracy and cancellation latency on the user's microphone. No GPU or model download is required by the foundation.
 
-## Single-view desktop
+## Desktop shell
 
-Electron main owns a BrowserWindow for the bundled React interface and a sibling native WebContentsView for websites. Only the shell has a sandbox-compatible preload. Main checks the sender, top-level frame and exact shell URL before accepting navigation, history or snapshot requests. The shell subscribes to typed state changes. The guest has a separate persistent partition, no preload, and no Node integration. Site data stays in Chromium. Browser history controls currently apply only to the live view.
+Electron main owns a BrowserWindow for the bundled React interface and a native WebContentsView for each website tab. Only the shell has a sandbox-compatible preload. Main checks the sender, top-level frame and exact shell URL before accepting navigation, history or snapshot requests. The shell subscribes to typed state changes. The guest has a separate persistent partition, no preload, and no Node integration. Site data stays in Chromium. Each live view owns its Chromium navigation history.
 
 The desktop starts the project virtual environment's Python directly, without a shell. Its separate entry point binds an OS-assigned loopback port before reporting it over stdout. Main probes the real health endpoint every two seconds with a timeout. Closing the parent pipe signals Uvicorn to drain and exit on both Windows and Linux. Main waits for the child and flushes cookies before destroying the window, with a five-second fallback for an unresponsive child. A child crash marks the backend unavailable. The guest retains independent navigation.
 
 Dependencies are pinned in desktop/package-lock.json. The shell requires Node 24 for development, plus disk space for Electron and the platform build tools distributed by npm. Desktop startup does not load models or require a GPU inference runtime. Windows x64 packages are represented in the lockfile. Device resource measurements and Windows runtime acceptance are pending.
+
+## Tab ownership and targeting
+
+Electron main owns an ordered TabManager and issues a random UUID per tab. Each entry owns one native view and its event-driven URL, title, history capabilities, loading state and error. Selection changes visibility and bounds. Inactive pages keep their renderer, normal Chromium background throttling and the same persistent normal-profile session. Reordering changes strip order without changing selection or identity. Closing removes the entry, detaches the native view and closes its web contents. Window shutdown disposes every tab without creating a replacement.
+
+The shell sends the displayed tab ID with navigation and history commands. Main resolves the live ID after checking the sender. Commands for expired IDs fail; targeting another live tab does not select it. A renderer loss updates the affected entry and exposes Reload. Future AI tools will require separate authorization bound to a tab ID, origin, action and user-approved scope before using this routing. Tab IDs alone grant no access.

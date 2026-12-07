@@ -1,6 +1,6 @@
 # YASHNA
 
-Yashna is a personal, Windows-first Chromium browser project. The desktop shell combines a single Chromium browsing view with a local FastAPI health service. Voice, model inference and automation are later milestones.
+Yashna is a personal, Windows-first Chromium browser project. The desktop shell combines independent Chromium tabs with a local FastAPI health service. Voice, model inference and automation are later milestones.
 
 ## Launch the desktop on Windows
 
@@ -14,7 +14,9 @@ npm ci
 npm start
 ```
 
-The initial installation downloads packages and Electron. Enter an HTTPS address or hostname and press Enter. Back, Forward and Reload operate on the embedded page. The sidebar reserves space for the assistant. The backend indicator shows whether the managed local service answers health checks. If unavailable, browsing remains usable. Check the root virtual environment and relaunch the desktop to restart the service.
+The initial installation downloads packages and Electron. Enter an HTTPS address or hostname and press Enter. Back, Forward and Reload operate on the selected tab. The sidebar reserves space for the assistant. The backend indicator shows whether the managed local service answers health checks. If unavailable, browsing remains usable. Check the root virtual environment and relaunch the desktop to restart the service.
+
+Use **Ctrl+T** or **+** to open a tab, **Ctrl+Tab** to cycle in strip order and **Ctrl+W** or **×** to close the selected tab. Click a tab title to select it. The left and right chevrons move it along the strip. Closing the last tab opens a blank one. Switching tabs preserves their live pages and independent navigation history. If a page crashes, select that tab and use Reload.
 
 Normal browsing uses a named profile in Electron's per-user application data directory. Persistent cookies and site storage survive restart subject to the site's expiration rules. Popups, downloads and permission prompts are blocked in this milestone, which limits some login flows.
 

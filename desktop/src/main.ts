@@ -1,16 +1,10 @@
-import {
-  app,
-  BrowserWindow,
-  WebContentsView,
-  ipcMain,
-  session,
-  Menu,
-} from "electron";
-import type { IpcMainInvokeEvent } from "electron";
+import { app, BrowserWindow, ipcMain, session, Menu } from "electron";
+import type { IpcMainInvokeEvent, Event, Input } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { startBackend } from "./backend";
-import { webURL } from "./policy";
+import { TabManager } from "./tabs";
+import { createGuest } from "./guest";
 
 app.enableSandbox();
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -42,76 +36,57 @@ else
     );
     profile.setPermissionCheckHandler(() => false);
     profile.on("will-download", (event) => event.preventDefault());
-    const view = new WebContentsView({
-      webPreferences: { ...prefs, session: profile },
-    });
-    const page = view.webContents;
-    win.contentView.addChildView(view);
-    function resize() {
-      const [w, h] = win.getContentSize();
-      view.setBounds({
-        x: 0,
-        y: 98,
-        width: w - 180,
-        height: Math.max(0, h - 98),
-      });
+    let backend = "Starting",
+      closing = false,
+      shellReady = false;
+    const tabs = new TabManager(
+      (id) =>
+        createGuest(id, win, profile, publish, (e, input) => {
+          if (tabs.active === id) shortcut(e, input);
+        }),
+      publish,
+    );
+    function snapshot() {
+      return { active: tabs.active, tabs: tabs.states(), backend };
     }
-    resize();
-    win.on("resize", resize);
-    for (const wc of [page, win.webContents])
-      wc.setWindowOpenHandler(() => ({ action: "deny" }));
-    win.webContents.on("will-navigate", (event) => event.preventDefault());
-    win.webContents.on("will-redirect", (event) => event.preventDefault());
-    function restrictNavigation(event: {
-      url: string;
-      preventDefault(): void;
-    }) {
-      try {
-        webURL(event.url);
-      } catch {
-        event.preventDefault();
-      }
-    }
-    page.on("will-frame-navigate", restrictNavigation);
-    page.on("will-redirect", restrictNavigation);
-    page.setVisualZoomLevelLimits(1, 1);
-    let error = "",
-      backend = "Starting";
-    const snapshot = () => ({
-      url: page.getURL(),
-      back: page.navigationHistory.canGoBack(),
-      forward: page.navigationHistory.canGoForward(),
-      error,
-      backend,
-    });
     function publish() {
-      if (!win.isDestroyed() && !page.isDestroyed())
+      if (shellReady && !closing && !win.isDestroyed())
         win.webContents.send("changed", snapshot());
     }
-    page.on("did-start-navigation", (e) => {
-      if (e.isMainFrame) {
-        error = "";
-        publish();
-      }
-    });
-    page.on("did-navigate", publish);
-    page.on("did-navigate-in-page", publish);
-    page.on("did-stop-loading", publish);
-    page.on("did-fail-load", (_e, code, _description, _url, main) => {
-      if (main && code !== -3) {
-        error =
-          "Page could not be loaded (" +
-          code +
-          "). Check the address or connection.";
-        publish();
-      }
-    });
-    page.on("render-process-gone", () => {
-      error = "Page stopped responding. Reload to recover.";
+    function shortcut(e: Event, input: Input) {
+      if (
+        closing ||
+        input.type !== "keyDown" ||
+        !input.control ||
+        input.shift ||
+        input.alt ||
+        input.meta
+      )
+        return;
+      const key = input.key.toLowerCase();
+      if (!["t", "w", "tab"].includes(key)) return;
+      e.preventDefault();
+      if (input.isAutoRepeat) return;
+      if (key === "t") tabs.create();
+      else if (key === "w") tabs.close(tabs.active);
+      else tabs.cycle();
+      win.webContents.focus();
+    }
+    win.webContents.on("before-input-event", shortcut);
+    win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    win.webContents.on("will-navigate", (e) => e.preventDefault());
+    win.webContents.on("will-redirect", (e) => e.preventDefault());
+    win.webContents.on("did-finish-load", () => {
+      shellReady = true;
       publish();
+    });
+    tabs.create();
+    win.on("resize", () => {
+      if (tabs.active) tabs.get(tabs.active).resize();
     });
     function trusted(e: IpcMainInvokeEvent) {
       if (
+        closing ||
         win.isDestroyed() ||
         e.sender !== win.webContents ||
         e.senderFrame !== win.webContents.mainFrame ||
@@ -123,31 +98,35 @@ else
       trusted(e);
       return snapshot();
     });
-    ipcMain.handle("navigate", async (e, value: unknown) => {
+    ipcMain.handle("navigate", (e, id, value) => {
       trusted(e);
-      const url = webURL(value, true);
-      try {
-        await page.loadURL(url);
-      } catch (err) {
-        if ((err as { code?: string }).code !== "ERR_ABORTED")
-          throw Error("Navigation failed.");
-      }
+      return tabs.get(id).navigate(value);
     });
-    ipcMain.handle("action", (e, name: unknown) => {
+    ipcMain.handle("action", (e, id, name) => {
       trusted(e);
-      const history = page.navigationHistory;
-      switch (name) {
-        case "back":
-          if (history.canGoBack()) history.goBack();
+      tabs.get(id).action(name);
+    });
+    ipcMain.handle("tab", (e, command, id) => {
+      trusted(e);
+      switch (command) {
+        case "create":
+          if (id !== undefined) throw Error("Unexpected tab ID");
+          tabs.create();
           break;
-        case "forward":
-          if (history.canGoForward()) history.goForward();
+        case "close":
+          tabs.close(id);
           break;
-        case "reload":
-          page.reload();
+        case "select":
+          tabs.select(id);
+          break;
+        case "left":
+          tabs.move(id, -1);
+          break;
+        case "right":
+          tabs.move(id, 1);
           break;
         default:
-          throw Error("Unknown action");
+          throw Error("Unknown tab command");
       }
     });
     const root = path.resolve(__dirname, "../..");
@@ -162,7 +141,7 @@ else
         publish();
       }
     });
-    let closing = false;
+
     win.on("close", (e) => {
       if (closing) {
         e.preventDefault();
@@ -170,9 +149,9 @@ else
       }
       e.preventDefault();
       closing = true;
+      tabs.dispose();
       void Promise.allSettled([stop(), profile.cookies.flushStore()]).then(
         () => {
-          if (!page.isDestroyed()) page.close();
           win.destroy();
         },
       );

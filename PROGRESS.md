@@ -15,3 +15,11 @@ Phase 1 was published at 83153a0. The desktop package now contains React chrome,
 Validated on Linux with Node 24 and CPython 3.12. Nine existing backend tests, four desktop tests (URL policy, live backend lifecycle, missing interpreter and React shell controls), TypeScript, the production build, formatting, Ruff and pip checks passed. The Electron binary downloaded. The Playwright browser test attempted to launch Electron and was blocked before window creation because this environment denies Unix sockets. The browser test covers navigation, history, reload, guest isolation and persistent cookie reuse after relaunch.
 
 Windows launch, interactive layout, sandbox behavior, real-site sign-ins and the browser smoke test remain unverified. Run the README desktop steps on a graphical Windows machine. Next implement independent tabs after the single-view smoke test passes. Bookmarks, downloads, private browsing, AI and voice remain pending.
+
+## Phase 2, milestone 2
+
+Started from a409653. Implemented the main-process tab manager, independent Chromium views, explicit tab-ID routing, native shortcuts and tab controls. Closing selects the adjacent tab or opens a fresh blank tab. Each tab reports navigation errors and renderer loss separately.
+
+The existing graphical test was attempted before editing. Electron exited before creating a window because the Linux host denied its process-singleton socket. The expanded Playwright scenario includes background navigation, selection, reorder, native shortcuts, stale-ID rejection, renderer crash/reload and cookie persistence after restart. Windows and native graphical acceptance remain pending. No sandbox settings were relaxed.
+
+Nine Python and six desktop tests pass, including tab lifecycle, ordering, identity, cleanup and shell synchronization. Production TypeScript build, desktop formatting, Ruff and Python dependency checks pass. Next implement saved history and bookmarks and verify persistence across restart.
