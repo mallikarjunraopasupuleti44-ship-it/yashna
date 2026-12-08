@@ -20,8 +20,11 @@ import { startBackend } from "./backend";
 import type {
   AssistantCommandResult,
   BrowserContextSnapshot,
+  TtsSynthesizePayload,
   VoiceAudioPayload,
+  VoiceSettingsUpdatePayload,
   VoiceStatus,
+  WakeChunkPayload,
 } from "./contract";
 import { ShellMicGate, VoiceClient } from "./voice-client";
 import { installDownloads } from "./download-window";
@@ -367,13 +370,34 @@ else
       publish();
       return st;
     });
-    win.webContents.ipc.handle("voice-mic-arm", (e, arm: unknown) => {
+    win.webContents.ipc.handle("voice-settings", async (e, update: unknown) => {
       trusted(e);
-      if (!privacy.permits(profile, "ai", true)) return false;
-      if (arm === true) return micGate.arm(25000);
-      micGate.disarm();
-      return true;
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("Voice settings are disabled for this session.");
+      const st = await voice.updateSettings(
+        (update || {}) as VoiceSettingsUpdatePayload,
+        "normal",
+      );
+      if (st && st.wake_word_enabled === false) {
+        micGate.armContinuous(false);
+      }
+      voiceStatusState = st;
+      publish();
+      return st;
     });
+    win.webContents.ipc.handle(
+      "voice-mic-arm",
+      (e, arm: unknown, continuous?: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true)) return false;
+        if (arm !== true) {
+          micGate.disarm();
+          return true;
+        }
+        if (continuous === true) return micGate.armContinuous(true);
+        return micGate.arm(25000);
+      },
+    );
     win.webContents.ipc.handle(
       "voice-transcribe",
       async (e, payload: unknown, tabId?: unknown) => {
@@ -398,6 +422,64 @@ else
         await voice.cancel(
           typeof requestId === "string" && requestId ? requestId : undefined,
         );
+      },
+    );
+    win.webContents.ipc.handle(
+      "voice-wake-chunk",
+      async (e, payload: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("Wake listening is disabled for this session.");
+        return voice.sendWakeChunk(payload as WakeChunkPayload, "normal");
+      },
+    );
+    win.webContents.ipc.handle("voice-wake-reset", async (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true)) return;
+      await voice.resetWakeListening();
+    });
+    win.webContents.ipc.handle(
+      "voice-tts-synthesize",
+      async (e, payload: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("Speech synthesis is disabled for this session.");
+        return voice.synthesizeSpeech(
+          payload as TtsSynthesizePayload,
+          "normal",
+        );
+      },
+    );
+    win.webContents.ipc.handle(
+      "voice-tts-cancel",
+      async (e, requestId?: unknown) => {
+        trusted(e);
+        await voice.cancelSpeech(
+          typeof requestId === "string" && requestId ? requestId : undefined,
+        );
+      },
+    );
+    win.webContents.ipc.handle(
+      "voice-tts-playback",
+      async (e, speaking: unknown, tailCooldownMs?: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true)) return;
+        await voice.reportPlayback(
+          speaking === true,
+          typeof tailCooldownMs === "number" ? tailCooldownMs : 500,
+          "normal",
+        );
+      },
+    );
+    win.webContents.ipc.handle(
+      "voice-spoken",
+      async (e, commandId: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("Voice access is disabled for this session.");
+        if (typeof commandId !== "string" || !commandId)
+          throw Error("Invalid command ID.");
+        return voice.getSpokenText(commandId);
       },
     );
     win.webContents.on("before-input-event", shortcut);

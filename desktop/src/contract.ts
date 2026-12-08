@@ -109,6 +109,13 @@ export interface LocalModelStatus {
   enabled: boolean;
   modelName: string | null;
 }
+export interface VoiceOption {
+  id: string;
+  label: string;
+  engine: string;
+  gender: string;
+  language: string;
+}
 export interface VoiceStatus {
   enabled: boolean;
   mode: "auto" | "enabled" | "disabled";
@@ -121,6 +128,82 @@ export interface VoiceStatus {
   max_duration_seconds: number;
   busy?: boolean;
   last_error?: string | null;
+  wake_word_enabled?: boolean;
+  wake_word_engine?: string;
+  wake_word_phrase?: string;
+  wake_word_cached?: boolean;
+  wake_word_active?: boolean;
+  tts_enabled?: boolean;
+  tts_engine?: string;
+  tts_voice?: string;
+  tts_available_voices?: VoiceOption[];
+  tts_rate?: number;
+  tts_volume?: number;
+  tts_muted?: boolean;
+  speaking?: boolean;
+}
+export interface VoiceSettingsUpdatePayload {
+  wake_word_enabled?: boolean;
+  tts_voice?: string;
+  tts_rate?: number;
+  tts_volume?: number;
+  tts_muted?: boolean;
+}
+export interface WakeChunkPayload {
+  audio_base64: string;
+  format: "pcm_f32le" | "pcm_s16le";
+  sample_rate: number;
+  channels: number;
+  session_key?: string;
+  force_listening?: boolean;
+  reset_before?: boolean;
+}
+export interface WakeChunkResult {
+  ok: boolean;
+  detected: boolean;
+  suppressed_echo: boolean;
+  vad_speech: boolean;
+  vad_probability: number;
+  utterance_state:
+    | "standby"
+    | "wake_detected"
+    | "listening"
+    | "utterance_complete"
+    | "utterance_timeout"
+    | "suppressed";
+  utterance_audio_base64?: string | null;
+  utterance_duration_ms: number;
+  eval_ms: number;
+  error_code?: string | null;
+  error_message?: string | null;
+  persisted_audio?: false;
+}
+export interface TtsSynthesizePayload {
+  text: string;
+  voice?: string;
+  rate?: number;
+  volume?: number;
+  request_id?: string;
+}
+export interface TtsSynthesizeResult {
+  ok: boolean;
+  request_id: string;
+  audio_base64: string;
+  format: "wav";
+  sample_rate: number;
+  duration_ms: number;
+  ttfa_ms: number;
+  synthesis_ms: number;
+  voice_id: string;
+  engine: string;
+  error_code?: string | null;
+  error_message?: string | null;
+  persisted_audio?: false;
+}
+export interface SpokenTextResult {
+  command_id: string;
+  state: string;
+  spoken_text: string;
 }
 export interface VoiceAudioPayload {
   audio_base64: string;
@@ -182,12 +265,26 @@ export interface Bridge {
   cancelAssistant?(commandId: string): Promise<AssistantCommandResult>;
   resetAssistant?(): Promise<void>;
   voiceStatus?(): Promise<VoiceStatus | null>;
-  armVoiceMic?(arm: boolean): Promise<boolean>;
+  updateVoiceSettings?(
+    update: VoiceSettingsUpdatePayload,
+  ): Promise<VoiceStatus | null>;
+  armVoiceMic?(arm: boolean, continuous?: boolean): Promise<boolean>;
   transcribeVoice?(
     payload: VoiceAudioPayload,
     tabId?: string,
   ): Promise<VoiceTranscriptionResult>;
   cancelVoice?(requestId?: string): Promise<void>;
+  sendWakeChunk?(payload: WakeChunkPayload): Promise<WakeChunkResult>;
+  resetWakeListening?(): Promise<void>;
+  synthesizeSpeech?(
+    payload: TtsSynthesizePayload,
+  ): Promise<TtsSynthesizeResult>;
+  cancelSpeech?(requestId?: string): Promise<void>;
+  reportSpeechPlayback?(
+    speaking: boolean,
+    tailCooldownMs?: number,
+  ): Promise<void>;
+  getSpokenText?(commandId: string): Promise<SpokenTextResult>;
   state(): Promise<Snapshot>;
   listen(handler: (state: Snapshot) => void): () => void;
 }

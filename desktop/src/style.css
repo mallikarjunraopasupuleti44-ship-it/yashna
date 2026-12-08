@@ -110,6 +110,49 @@ aside .voice-review-toggle input {
   flex: none;
   margin: 0;
 }
+header .mic-indicator {
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid #39414c;
+  color: #bac3cd;
+}
+header .mic-indicator[data-mic-active="true"] {
+  border-color: #d6858f;
+  background: #3d2229;
+  color: #ffd6dc;
+}
+header .global-mic-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+aside .voice-settings {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #bac3cd;
+}
+aside .voice-settings summary {
+  cursor: pointer;
+}
+aside .voice-settings-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+aside .voice-settings-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+aside .voice-settings-grid select {
+  font: inherit;
+  background: #242a32;
+  color: inherit;
+  border: 1px solid #46505c;
+  border-radius: 4px;
+  padding: 4px;
+}
 aside .assistant-meta,
 aside .assistant-source,
 aside .assistant-interpretation {

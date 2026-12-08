@@ -10,17 +10,36 @@ import type {
   VoiceStatus,
   VoiceTranscriptionResult,
 } from "./contract";
-import { startMicCapture, type MicCaptureSession } from "./audio-capture";
+import {
+  createWebAudioSpeaker,
+  listAudioInputDevices,
+  startContinuousMicStream,
+  startMicCapture,
+  type AudioInputOption,
+  type ContinuousMicSession,
+  type MicCaptureSession,
+  type WebAudioSpeaker,
+} from "./audio-capture";
 
 export type VoiceDisplayState =
-  | "Idle"
+  | "Standby"
+  | "Wake word detected"
   | "Listening"
-  | "Processing audio"
-  | "Understanding command"
+  | "Processing"
+  | "Thinking"
+  | "Awaiting clarification"
   | "Awaiting approval"
   | "Executing"
+  | "Speaking"
   | "Completed"
   | "Failed";
+
+export type MicActivityLabel =
+  | "OFF"
+  | "Standby (Hey Yashna)"
+  | "Listening"
+  | "Paused (Speaking)"
+  | "Disabled";
 const isPrivate = document.body.classList.contains("private");
 const TERMINAL_STATES = new Set([
   "COMPLETED",
@@ -36,6 +55,8 @@ function Shell() {
     backend: "Starting",
   });
   const [shellError, report] = useState("");
+  const [globalMicOff, setGlobalMicOff] = useState(false);
+  const [micActivity, setMicActivity] = useState<MicActivityLabel>("OFF");
   useEffect(() => {
     let received = false;
     const off = window.yashna.listen((snapshot) => {
@@ -55,6 +76,20 @@ function Shell() {
     window.yashna
       .tab(name, id)
       .catch(() => report("Tab is no longer available."));
+  }
+  async function toggleGlobalMicOff() {
+    const nextOff = !globalMicOff;
+    setGlobalMicOff(nextOff);
+    if (nextOff) {
+      setMicActivity("Disabled");
+      await window.yashna.cancelSpeech?.().catch(() => {});
+      await window.yashna.armVoiceMic?.(false, false).catch(() => {});
+      await window.yashna
+        .updateVoiceSettings?.({ wake_word_enabled: false })
+        .catch(() => {});
+    } else {
+      setMicActivity("OFF");
+    }
   }
   const active = state.tabs.find((tab) => tab.id === state.active);
   const index = state.tabs.findIndex((tab) => tab.id === state.active);
@@ -95,7 +130,29 @@ function Shell() {
           <span>Saved workspace unavailable · see Startup settings</span>
         )}
         {state.storageProblem && <span>Browser storage unavailable</span>}
-        {!isPrivate && <span role="status">Backend · {state.backend}</span>}
+        {!isPrivate && (
+          <>
+            <span
+              className="mic-indicator"
+              data-mic-active={
+                micActivity === "Standby (Hey Yashna)" ||
+                micActivity === "Listening"
+              }
+            >
+              Mic: {globalMicOff ? "Disabled" : micActivity}
+            </span>
+            <button
+              type="button"
+              className="global-mic-btn"
+              aria-label="Global microphone off"
+              aria-pressed={globalMicOff}
+              onClick={() => void toggleGlobalMicOff()}
+            >
+              {globalMicOff ? "Enable mic" : "Mic off"}
+            </button>
+            <span role="status">Backend · {state.backend}</span>
+          </>
+        )}
       </header>
       <nav aria-label="Browser tabs">
         <div className="strip">
@@ -146,6 +203,8 @@ function Shell() {
           assistant={state.assistant ?? null}
           voiceReady={Boolean(state.voiceReady)}
           voiceStatus={state.voiceStatus ?? null}
+          globalMicOff={globalMicOff}
+          onMicActivityChange={setMicActivity}
           shellError={shellError}
         />
       ) : (
@@ -162,6 +221,8 @@ function Toolbar({
   assistant,
   voiceReady,
   voiceStatus,
+  globalMicOff,
+  onMicActivityChange,
   shellError,
 }: {
   state: TabState;
@@ -171,6 +232,8 @@ function Toolbar({
   assistant: AssistantCommandResult | null;
   voiceReady: boolean;
   voiceStatus?: VoiceStatus | null;
+  globalMicOff: boolean;
+  onMicActivityChange: (label: MicActivityLabel) => void;
   shellError: string;
 }) {
   const [address, edit] = useState(""),
@@ -244,6 +307,8 @@ function Toolbar({
             assistant={assistant}
             voiceReady={voiceReady}
             voiceStatus={voiceStatus}
+            globalMicOff={globalMicOff}
+            onMicActivityChange={onMicActivityChange}
           />
         )}
         <p role="alert">{state.error || issue || shellError}</p>
@@ -259,6 +324,8 @@ function AssistantSidebar({
   assistant,
   voiceReady,
   voiceStatus,
+  globalMicOff,
+  onMicActivityChange,
 }: {
   tabId: string;
   backend: string;
@@ -267,6 +334,8 @@ function AssistantSidebar({
   assistant: AssistantCommandResult | null;
   voiceReady: boolean;
   voiceStatus?: VoiceStatus | null;
+  globalMicOff: boolean;
+  onMicActivityChange: (label: MicActivityLabel) => void;
 }) {
   const [instruction, setInstruction] = useState("");
   const [localResult, setLocalResult] = useState<AssistantCommandResult | null>(
@@ -278,30 +347,208 @@ function AssistantSidebar({
     null,
   );
   const [voicePhase, setVoicePhase] = useState<
-    "idle" | "listening" | "processing" | "awaiting_confirm" | "failed"
-  >("idle");
+    | "standby"
+    | "wake_detected"
+    | "listening"
+    | "processing"
+    | "awaiting_clarification"
+    | "awaiting_confirm"
+    | "speaking"
+    | "failed"
+  >("standby");
   const [voiceSessionActive, setVoiceSessionActive] = useState(false);
   const [recognizedTranscript, setRecognizedTranscript] = useState("");
   const [voiceNote, setVoiceNote] = useState("");
   const [voiceError, setVoiceError] = useState("");
   const [reviewBeforeRun, setReviewBeforeRun] = useState(false);
 
+  const [localVoiceStatus, setLocalVoiceStatus] = useState<VoiceStatus | null>(
+    voiceStatus ?? null,
+  );
+  const [selectedMicId, setSelectedMicId] = useState("default");
+  const [micDevices, setMicDevices] = useState<AudioInputOption[]>([]);
+  const [pushToTalkOnly, setPushToTalkOnly] = useState(
+    !(voiceStatus?.wake_word_enabled ?? false),
+  );
+  const [ttsRate, setTtsRate] = useState(voiceStatus?.tts_rate ?? 1.0);
+  const [ttsVolume, setTtsVolume] = useState(voiceStatus?.tts_volume ?? 0.9);
+  const [ttsMuted, setTtsMuted] = useState(voiceStatus?.tts_muted ?? false);
+  const [ttsVoice, setTtsVoice] = useState(
+    voiceStatus?.tts_voice ?? "en_US-amy-medium",
+  );
+
   const captureRef = useRef<MicCaptureSession | null>(null);
+  const continuousRef = useRef<ContinuousMicSession | null>(null);
+  const speakerRef = useRef<WebAudioSpeaker | null>(null);
   const activeVoiceReqRef = useRef<string | null>(null);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const ackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const echoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startedByHoldRef = useRef(false);
   const suppressClickRef = useRef(false);
+  const wakeSuppressRef = useRef(false);
+  const forceNextVadRef = useRef(false);
+  const handlingWakeRef = useRef(false);
+
+  const activeVoiceStatus = localVoiceStatus ?? voiceStatus ?? null;
+  const wakeChecked = !globalMicOff && !pushToTalkOnly;
+  const wakeOptedIn =
+    wakeChecked && Boolean(activeVoiceStatus?.wake_word_enabled);
+
+  function setWakeWordOptIn(enable: boolean) {
+    setPushToTalkOnly(!enable);
+    void updateSettings({ wake_word_enabled: enable }).catch((err) => {
+      setPushToTalkOnly(enable);
+      setVoiceError(
+        err instanceof Error ? err.message : "Unable to change wake mode.",
+      );
+    });
+  }
 
   useEffect(() => {
+    if (voiceStatus) {
+      setLocalVoiceStatus(voiceStatus);
+      setPushToTalkOnly(!voiceStatus.wake_word_enabled);
+      if (typeof voiceStatus.tts_rate === "number")
+        setTtsRate(voiceStatus.tts_rate);
+      if (typeof voiceStatus.tts_volume === "number")
+        setTtsVolume(voiceStatus.tts_volume);
+      if (typeof voiceStatus.tts_muted === "boolean")
+        setTtsMuted(voiceStatus.tts_muted);
+      if (voiceStatus.tts_voice) setTtsVoice(voiceStatus.tts_voice);
+    }
+  }, [voiceStatus]);
+
+  useEffect(() => {
+    if (!speakerRef.current) {
+      speakerRef.current = createWebAudioSpeaker();
+    }
     return () => {
-      if (holdTimerRef.current !== null) {
-        clearTimeout(holdTimerRef.current);
-        holdTimerRef.current = null;
-      }
+      if (holdTimerRef.current !== null) clearTimeout(holdTimerRef.current);
+      if (ackTimerRef.current !== null) clearTimeout(ackTimerRef.current);
+      if (echoTimerRef.current !== null) clearTimeout(echoTimerRef.current);
       void captureRef.current?.cancel().catch(() => {});
       captureRef.current = null;
+      void continuousRef.current?.stop().catch(() => {});
+      continuousRef.current = null;
+      void speakerRef.current?.stop().catch(() => {});
     };
   }, []);
+
+  useEffect(() => {
+    if (globalMicOff) {
+      setVoiceSessionActive(false);
+      void stopAllVoiceHardware(true);
+      onMicActivityChange("Disabled");
+    } else if (voicePhase === "speaking") {
+      onMicActivityChange("Paused (Speaking)");
+    } else if (voicePhase === "listening" || voicePhase === "wake_detected") {
+      onMicActivityChange("Listening");
+    } else if (wakeOptedIn && assistantReady && voiceReady) {
+      onMicActivityChange("Standby (Hey Yashna)");
+    } else {
+      onMicActivityChange("OFF");
+    }
+  }, [globalMicOff, voicePhase, wakeOptedIn, assistantReady, voiceReady]);
+
+  useEffect(() => {
+    let cancelled = false;
+    async function syncWakeStream() {
+      if (
+        !wakeOptedIn ||
+        !assistantReady ||
+        !voiceReady ||
+        globalMicOff ||
+        !window.yashna.sendWakeChunk
+      ) {
+        if (continuousRef.current) {
+          await continuousRef.current.stop().catch(() => {});
+          continuousRef.current = null;
+        }
+        return;
+      }
+      if (continuousRef.current?.active || captureRef.current?.active) return;
+      try {
+        const stream = await startContinuousMicStream({
+          deviceId: selectedMicId,
+          isSuppressed: () =>
+            wakeSuppressRef.current ||
+            Boolean(captureRef.current?.active) ||
+            handlingWakeRef.current,
+          onChunk: async (chunk) => {
+            if (cancelled || wakeSuppressRef.current) return;
+            const force = forceNextVadRef.current;
+            if (force) forceNextVadRef.current = false;
+            const res = await window.yashna.sendWakeChunk!({
+              ...chunk,
+              session_key: tabId,
+              force_listening: force,
+            });
+            if (cancelled || !res.ok || res.suppressed_echo) return;
+
+            if (res.utterance_state === "wake_detected" || res.detected) {
+              setVoiceSessionActive(true);
+              setVoiceError("");
+              setVoicePhase("wake_detected");
+              setVoiceNote('Wake phrase "Hey Yashna" detected — listening…');
+            } else if (res.utterance_state === "listening") {
+              setVoicePhase("listening");
+            } else if (res.utterance_state === "utterance_timeout") {
+              setVoicePhase("standby");
+              setVoiceNote("Listening timed out; back on Hey Yashna standby.");
+            } else if (
+              res.utterance_state === "utterance_complete" &&
+              res.utterance_audio_base64
+            ) {
+              handlingWakeRef.current = true;
+              try {
+                await transcribeCapturedBuffer({
+                  audio_base64: res.utterance_audio_base64,
+                  format: "pcm_s16le",
+                  sample_rate: 16000,
+                  channels: 1,
+                });
+              } finally {
+                handlingWakeRef.current = false;
+              }
+            }
+          },
+          onError: (err) => {
+            if (!cancelled) {
+              setVoiceError(err.message);
+              setVoicePhase("failed");
+            }
+          },
+        });
+        if (cancelled) {
+          await stream.stop().catch(() => {});
+        } else {
+          continuousRef.current = stream;
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setVoiceError(
+            err instanceof Error
+              ? err.message
+              : "Unable to start wake-word microphone.",
+          );
+          setVoicePhase("failed");
+          await updateSettings({ wake_word_enabled: false }).catch(() => {});
+        }
+      }
+    }
+    void syncWakeStream();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    wakeOptedIn,
+    assistantReady,
+    voiceReady,
+    globalMicOff,
+    selectedMicId,
+    tabId,
+  ]);
 
   const displayed = assistant ?? localResult;
   const isRunning =
@@ -314,56 +561,235 @@ function AssistantSidebar({
   );
 
   function resolveVoiceDisplayState(): VoiceDisplayState {
+    if (voicePhase === "speaking") return "Speaking";
+    if (voicePhase === "wake_detected") return "Wake word detected";
     if (voicePhase === "listening") return "Listening";
-    if (voicePhase === "processing") return "Processing audio";
+    if (voicePhase === "processing") return "Processing";
+    if (voicePhase === "awaiting_clarification")
+      return "Awaiting clarification";
     if (voicePhase === "awaiting_confirm") return "Awaiting approval";
     if (voicePhase === "failed") return "Failed";
-    if (!voiceSessionActive) return "Idle";
+    if (!voiceSessionActive) return "Standby";
     if (displayed) {
       switch (displayed.state) {
         case "PENDING":
         case "ROUTING":
         case "PLANNING":
         case "VALIDATING":
-          return "Understanding command";
+          return "Thinking";
         case "AWAITING_APPROVAL":
           return "Awaiting approval";
         case "EXECUTING":
           return "Executing";
         case "COMPLETED":
-          return submitting ? "Understanding command" : "Completed";
+          return submitting ? "Thinking" : "Completed";
         case "FAILED":
         case "REJECTED":
         case "TIMED_OUT":
         case "CANCELLED":
-          return submitting ? "Understanding command" : "Failed";
+          if (submitting) return "Thinking";
+          if (
+            displayed.clarification ||
+            displayed.error?.code === "AMBIGUOUS_INTENT"
+          )
+            return "Awaiting clarification";
+          return "Failed";
       }
     }
-    if (submitting) return "Understanding command";
-    return "Idle";
+    if (submitting) return "Thinking";
+    return "Standby";
   }
   const voiceDisplayState = resolveVoiceDisplayState();
+
+  async function stopAllVoiceHardware(resetToStandby = true) {
+    if (holdTimerRef.current !== null) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    if (ackTimerRef.current !== null) {
+      clearTimeout(ackTimerRef.current);
+      ackTimerRef.current = null;
+    }
+    if (echoTimerRef.current !== null) {
+      clearTimeout(echoTimerRef.current);
+      echoTimerRef.current = null;
+    }
+    const cap = captureRef.current;
+    captureRef.current = null;
+    if (cap) await cap.cancel().catch(() => {});
+    const cont = continuousRef.current;
+    continuousRef.current = null;
+    if (cont) await cont.stop().catch(() => {});
+    await speakerRef.current?.stop().catch(() => {});
+    await window.yashna
+      .cancelVoice?.(activeVoiceReqRef.current || undefined)
+      .catch(() => {});
+    activeVoiceReqRef.current = null;
+    await window.yashna.cancelSpeech?.().catch(() => {});
+    await window.yashna.reportSpeechPlayback?.(false, 0).catch(() => {});
+    wakeSuppressRef.current = false;
+    if (resetToStandby) setVoicePhase("standby");
+  }
+
+  async function updateSettings(patch: Record<string, unknown>) {
+    if (!window.yashna.updateVoiceSettings) return null;
+    const st = await window.yashna.updateVoiceSettings(patch);
+    if (st) {
+      setLocalVoiceStatus(st);
+      setPushToTalkOnly(!st.wake_word_enabled);
+      setTtsRate(st.tts_rate ?? ttsRate);
+      setTtsVolume(st.tts_volume ?? ttsVolume);
+      setTtsMuted(Boolean(st.tts_muted));
+      if (st.tts_voice) setTtsVoice(st.tts_voice);
+    }
+    return st;
+  }
+
+  async function stopSpeakingOnly() {
+    if (echoTimerRef.current !== null) {
+      clearTimeout(echoTimerRef.current);
+      echoTimerRef.current = null;
+    }
+    await speakerRef.current?.stop().catch(() => {});
+    await window.yashna.cancelSpeech?.().catch(() => {});
+    await window.yashna.reportSpeechPlayback?.(false, 300).catch(() => {});
+    echoTimerRef.current = setTimeout(() => {
+      wakeSuppressRef.current = false;
+      echoTimerRef.current = null;
+    }, 300);
+    setVoicePhase("standby");
+  }
+
+  async function speakText(
+    text: string,
+    options?: {
+      afterState?: typeof voicePhase;
+      expectClarificationFollowup?: boolean;
+    },
+  ) {
+    const cleaned = text.trim();
+    const afterPhase = options?.afterState ?? "standby";
+    if (
+      !cleaned ||
+      ttsMuted ||
+      globalMicOff ||
+      activeVoiceStatus?.tts_enabled === false ||
+      !window.yashna.synthesizeSpeech
+    ) {
+      setVoicePhase(afterPhase);
+      return;
+    }
+
+    if (echoTimerRef.current !== null) {
+      clearTimeout(echoTimerRef.current);
+      echoTimerRef.current = null;
+    }
+    wakeSuppressRef.current = true;
+    await window.yashna.reportSpeechPlayback?.(true, 550).catch(() => {});
+    setVoicePhase("speaking");
+    try {
+      const synth = await window.yashna.synthesizeSpeech({
+        text: cleaned,
+        voice: ttsVoice,
+        rate: ttsRate,
+        volume: ttsVolume,
+      });
+      if (synth.ok && synth.audio_base64 && speakerRef.current) {
+        await speakerRef.current.speakWavBase64(synth.audio_base64, ttsVolume);
+      }
+    } catch {
+      /* Ignore interrupted or unavailable speaker device errors cleanly. */
+    } finally {
+      await window.yashna.reportSpeechPlayback?.(false, 500).catch(() => {});
+      echoTimerRef.current = setTimeout(() => {
+        wakeSuppressRef.current = false;
+        echoTimerRef.current = null;
+        if (
+          options?.expectClarificationFollowup &&
+          wakeOptedIn &&
+          !globalMicOff
+        ) {
+          forceNextVadRef.current = true;
+          setVoicePhase("listening");
+          setVoiceNote("Listening for spoken clarification…");
+        }
+      }, 500);
+      setVoicePhase(afterPhase);
+    }
+  }
 
   async function executeInstruction(text: string, fromVoice: boolean) {
     if (!text.trim() || !window.yashna.runAssistant) return;
     setAssistantError("");
     setVoiceError("");
     if (fromVoice) {
-      setVoicePhase("idle");
+      setVoicePhase("standby");
       setVoiceSessionActive(true);
     } else {
-      setVoicePhase("idle");
+      setVoicePhase("standby");
       setVoiceSessionActive(false);
     }
     setSubmitting(true);
+
+    if (fromVoice && !ttsMuted && !globalMicOff) {
+      if (ackTimerRef.current !== null) clearTimeout(ackTimerRef.current);
+      ackTimerRef.current = setTimeout(() => {
+        ackTimerRef.current = null;
+        if (speakerRef.current && !speakerRef.current.speaking) {
+          void speakText("Working on it.", { afterState: "standby" });
+        }
+      }, 650);
+    }
+
     try {
       const res = await window.yashna.runAssistant(text, tabId);
+      if (ackTimerRef.current !== null) {
+        clearTimeout(ackTimerRef.current);
+        ackTimerRef.current = null;
+      }
       setLocalResult(res);
+
+      if (fromVoice) {
+        let spoken = "";
+        if (window.yashna.getSpokenText) {
+          try {
+            const fmt = await window.yashna.getSpokenText(res.command_id);
+            spoken = fmt.spoken_text;
+          } catch {
+            spoken = res.clarification || res.error?.message || "";
+          }
+        }
+        const isClarify =
+          Boolean(res.clarification) || res.error?.code === "AMBIGUOUS_INTENT";
+        if (isClarify) {
+          await speakText(spoken || res.clarification || "", {
+            afterState: "awaiting_clarification",
+            expectClarificationFollowup: true,
+          });
+        } else if (res.state === "AWAITING_APPROVAL") {
+          await speakText(spoken, { afterState: "standby" });
+        } else if (res.state === "COMPLETED") {
+          await speakText(spoken, { afterState: "standby" });
+        } else if (
+          res.state === "FAILED" ||
+          res.state === "REJECTED" ||
+          res.state === "TIMED_OUT"
+        ) {
+          await speakText(spoken, { afterState: "failed" });
+        }
+      }
     } catch (err) {
-      setAssistantError(
-        err instanceof Error ? err.message : "Assistant command failed.",
-      );
-      if (fromVoice) setVoicePhase("failed");
+      if (ackTimerRef.current !== null) {
+        clearTimeout(ackTimerRef.current);
+        ackTimerRef.current = null;
+      }
+      const msg =
+        err instanceof Error ? err.message : "Assistant command failed.";
+      setAssistantError(msg);
+      if (fromVoice) {
+        setVoicePhase("failed");
+        await speakText(msg, { afterState: "failed" });
+      }
     } finally {
       setSubmitting(false);
     }
@@ -371,19 +797,27 @@ function AssistantSidebar({
 
   async function runCommand(e: React.FormEvent) {
     e.preventDefault();
-    const pendingConfirm = voicePhase === "awaiting_confirm";
-    await executeInstruction(instruction, pendingConfirm || voiceSessionActive);
+    const pendingVoiceConfirm =
+      voicePhase === "awaiting_confirm" ||
+      voicePhase === "awaiting_clarification";
+    await executeInstruction(
+      instruction,
+      pendingVoiceConfirm || voiceSessionActive,
+    );
   }
 
-  async function handleAudioPayload(
-    payloadPromise: ReturnType<MicCaptureSession["stop"]>,
-  ) {
+  async function transcribeCapturedBuffer(payload: {
+    audio_base64: string;
+    format: "pcm_f32le" | "pcm_s16le" | "wav";
+    sample_rate: number;
+    channels: number;
+    request_id?: string;
+  }) {
     setVoicePhase("processing");
     setVoiceSessionActive(true);
     setVoiceError("");
     setVoiceNote("");
     try {
-      const payload = await payloadPromise;
       const reqId = `voice-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
       activeVoiceReqRef.current = reqId;
       payload.request_id = reqId;
@@ -397,23 +831,34 @@ function AssistantSidebar({
       activeVoiceReqRef.current = null;
       if (!res.ok) {
         if (res.error_code === "CANCELLED") {
-          setVoicePhase("idle");
+          setVoicePhase("standby");
           setVoiceSessionActive(false);
           return;
         }
-        setVoiceError(
-          res.error_message || "Could not recognize clear English speech.",
-        );
+        const errMsg =
+          res.error_message || "Could not recognize clear English speech.";
+        setVoiceError(errMsg);
         setVoicePhase("failed");
+        await speakText(errMsg, { afterState: "failed" });
         return;
       }
 
       setRecognizedTranscript(res.transcript);
       setInstruction(res.transcript);
-      if (res.uncertain || reviewBeforeRun) {
-        setVoiceNote(
+      if (res.uncertain) {
+        const cl =
           res.clarification ||
-            "Review or edit the recognized transcript below, then click Run.",
+          "I was not certain of what you said. Please edit or confirm the transcript.";
+        setVoiceNote(cl);
+        await speakText(cl, {
+          afterState: "awaiting_clarification",
+          expectClarificationFollowup: true,
+        });
+        return;
+      }
+      if (reviewBeforeRun) {
+        setVoiceNote(
+          "Review or edit the recognized transcript, then click Run.",
         );
         setVoicePhase("awaiting_confirm");
         return;
@@ -425,6 +870,22 @@ function AssistantSidebar({
       await executeInstruction(res.transcript, true);
     } catch (err) {
       activeVoiceReqRef.current = null;
+      const errMsg =
+        err instanceof Error ? err.message : "Voice processing failed.";
+      setVoiceError(errMsg);
+      setVoicePhase("failed");
+    }
+  }
+
+  async function handleAudioPayload(
+    payloadPromise: ReturnType<MicCaptureSession["stop"]>,
+  ) {
+    setVoicePhase("processing");
+    setVoiceSessionActive(true);
+    try {
+      const payload = await payloadPromise;
+      await transcribeCapturedBuffer(payload);
+    } catch (err) {
       setVoiceError(
         err instanceof Error ? err.message : "Voice processing failed.",
       );
@@ -436,6 +897,7 @@ function AssistantSidebar({
 
   async function beginListening() {
     if (
+      globalMicOff ||
       voicePhase === "listening" ||
       voicePhase === "processing" ||
       !assistantReady ||
@@ -445,12 +907,19 @@ function AssistantSidebar({
     setVoiceError("");
     setAssistantError("");
     setVoiceNote("");
+    // Stop TTS or continuous wake stream so one exclusive capture opens cleanly.
+    await stopSpeakingOnly().catch(() => {});
+    if (continuousRef.current) {
+      await continuousRef.current.stop().catch(() => {});
+      continuousRef.current = null;
+    }
     try {
       const maxMs = Math.max(
         1000,
-        Math.round((voiceStatus?.max_duration_seconds ?? 15) * 1000),
+        Math.round((activeVoiceStatus?.max_duration_seconds ?? 15) * 1000),
       );
       const session = await startMicCapture({
+        deviceId: selectedMicId,
         maxDurationMs: maxMs,
         onAutoStop: (payloadPromise) => {
           captureRef.current = null;
@@ -481,27 +950,13 @@ function AssistantSidebar({
   }
 
   async function cancelVoiceFlow() {
-    if (holdTimerRef.current !== null) {
-      clearTimeout(holdTimerRef.current);
-      holdTimerRef.current = null;
-    }
-    const activeSession = captureRef.current;
-    captureRef.current = null;
-    if (activeSession) {
-      await activeSession.cancel().catch(() => {});
-    }
-    const reqId = activeVoiceReqRef.current || undefined;
-    activeVoiceReqRef.current = null;
-    if (window.yashna.cancelVoice) {
-      await window.yashna.cancelVoice(reqId).catch(() => {});
-    }
+    await stopAllVoiceHardware(true);
     if (isRunning && displayed?.command_id && window.yashna.cancelAssistant) {
       const res = await window.yashna
         .cancelAssistant(displayed.command_id)
         .catch(() => null);
       if (res) setLocalResult(res);
     }
-    setVoicePhase("idle");
     setVoiceSessionActive(false);
     setVoiceNote("");
     setVoiceError("");
@@ -509,6 +964,7 @@ function AssistantSidebar({
 
   function onMicPointerDown() {
     if (
+      globalMicOff ||
       voicePhase === "listening" ||
       voicePhase === "processing" ||
       !assistantReady ||
@@ -550,6 +1006,11 @@ function AssistantSidebar({
     }
   }
 
+  async function refreshMics() {
+    const devices = await listAudioInputDevices().catch(() => []);
+    setMicDevices(devices);
+  }
+
   async function approveActive() {
     if (
       !displayed?.command_id ||
@@ -566,6 +1027,16 @@ function AssistantSidebar({
         pid,
       );
       setLocalResult(res);
+      if (voiceSessionActive && window.yashna.getSpokenText) {
+        const fmt = await window.yashna
+          .getSpokenText(res.command_id)
+          .catch(() => null);
+        if (fmt?.spoken_text) {
+          await speakText(fmt.spoken_text, {
+            afterState: res.state === "COMPLETED" ? "standby" : "failed",
+          });
+        }
+      }
     } catch (err) {
       setAssistantError(
         err instanceof Error ? err.message : "Unable to approve action.",
@@ -591,6 +1062,9 @@ function AssistantSidebar({
         pid,
       );
       setLocalResult(res);
+      if (voiceSessionActive) {
+        await speakText("Action rejected.", { afterState: "standby" });
+      }
     } catch (err) {
       setAssistantError(
         err instanceof Error ? err.message : "Unable to reject action.",
@@ -619,8 +1093,9 @@ function AssistantSidebar({
     setVoiceError("");
     setVoiceNote("");
     setRecognizedTranscript("");
-    setVoicePhase("idle");
     setVoiceSessionActive(false);
+    await stopSpeakingOnly().catch(() => {});
+    setVoicePhase("standby");
     try {
       await window.yashna.resetAssistant();
       setInstruction("");
@@ -643,9 +1118,12 @@ function AssistantSidebar({
     Boolean(displayed?.model_name);
 
   const showVoiceCancel =
+    voicePhase === "wake_detected" ||
     voicePhase === "listening" ||
     voicePhase === "processing" ||
-    voicePhase === "awaiting_confirm";
+    voicePhase === "awaiting_confirm" ||
+    voicePhase === "awaiting_clarification" ||
+    voicePhase === "speaking";
 
   return (
     <section aria-label="Assistant">
@@ -662,7 +1140,9 @@ function AssistantSidebar({
       <div className="voice-panel" aria-label="Voice controls">
         <p className="voice-state">
           Voice: <strong>{voiceDisplayState}</strong>
-          {voiceStatus?.model_name ? ` · ${voiceStatus.model_name}` : ""}
+          {activeVoiceStatus?.model_name
+            ? ` · ${activeVoiceStatus.model_name}`
+            : ""}
         </p>
         <div className="voice-actions">
           <button
@@ -671,9 +1151,10 @@ function AssistantSidebar({
             aria-label="Push to talk"
             aria-pressed={voicePhase === "listening"}
             disabled={
+              globalMicOff ||
               !assistantReady ||
               !voiceReady ||
-              voiceStatus?.enabled === false ||
+              activeVoiceStatus?.enabled === false ||
               voicePhase === "processing" ||
               submitting
             }
@@ -696,7 +1177,44 @@ function AssistantSidebar({
               Cancel voice
             </button>
           )}
+          {voicePhase === "speaking" && (
+            <button
+              type="button"
+              aria-label="Stop speaking"
+              onClick={() => void stopSpeakingOnly()}
+            >
+              Stop speaking
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="Mute speech output"
+            aria-pressed={ttsMuted}
+            disabled={!voiceReady}
+            onClick={() => {
+              const nextMuted = !ttsMuted;
+              setTtsMuted(nextMuted);
+              if (nextMuted) void stopSpeakingOnly();
+              void updateSettings({ tts_muted: nextMuted }).catch(() => {});
+            }}
+          >
+            {ttsMuted ? "Unmute" : "Mute"}
+          </button>
         </div>
+        <label className="voice-review-toggle">
+          <input
+            type="checkbox"
+            checked={wakeChecked}
+            disabled={
+              globalMicOff ||
+              !assistantReady ||
+              !voiceReady ||
+              activeVoiceStatus?.wake_word_cached === false
+            }
+            onChange={(e) => setWakeWordOptIn(e.target.checked)}
+          />
+          <span>Wake word (&ldquo;Hey Yashna&rdquo;)</span>
+        </label>
         <label className="voice-review-toggle">
           <input
             type="checkbox"
@@ -705,17 +1223,121 @@ function AssistantSidebar({
           />
           <span>Review transcript before running</span>
         </label>
+        <details className="voice-settings" onToggle={() => void refreshMics()}>
+          <summary>Voice settings</summary>
+          <div className="voice-settings-grid">
+            <label>
+              <span>Mode</span>
+              <select
+                aria-label="Voice activation mode"
+                value={pushToTalkOnly ? "ptt" : "wake"}
+                disabled={globalMicOff || !voiceReady}
+                onChange={(e) => setWakeWordOptIn(e.target.value !== "ptt")}
+              >
+                <option value="ptt">Push-to-talk only</option>
+                <option
+                  value="wake"
+                  disabled={activeVoiceStatus?.wake_word_cached === false}
+                >
+                  Hey Yashna wake + PTT
+                </option>
+              </select>
+            </label>
+            <label>
+              <span>Microphone</span>
+              <select
+                aria-label="Microphone device"
+                value={selectedMicId}
+                onChange={(e) => setSelectedMicId(e.target.value)}
+              >
+                <option value="default">Default Microphone</option>
+                {micDevices
+                  .filter((d) => d.deviceId !== "default")
+                  .map((d) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <label>
+              <span>Voice</span>
+              <select
+                aria-label="TTS voice"
+                value={ttsVoice}
+                disabled={!voiceReady}
+                onChange={(e) => {
+                  const nextVoice = e.target.value;
+                  setTtsVoice(nextVoice);
+                  void updateSettings({ tts_voice: nextVoice }).catch((err) =>
+                    setVoiceError(
+                      err instanceof Error
+                        ? err.message
+                        : "Unable to change voice.",
+                    ),
+                  );
+                }}
+              >
+                {(activeVoiceStatus?.tts_available_voices ?? []).length ===
+                0 ? (
+                  <option value={ttsVoice}>{ttsVoice}</option>
+                ) : (
+                  (activeVoiceStatus?.tts_available_voices ?? []).map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))
+                )}
+              </select>
+            </label>
+            <label>
+              <span>Speech rate ({ttsRate.toFixed(1)}x)</span>
+              <input
+                type="range"
+                aria-label="Speech rate"
+                min={0.6}
+                max={1.6}
+                step={0.1}
+                value={ttsRate}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setTtsRate(v);
+                  void updateSettings({ tts_rate: v }).catch(() => {});
+                }}
+              />
+            </label>
+            <label>
+              <span>Volume ({Math.round(ttsVolume * 100)}%)</span>
+              <input
+                type="range"
+                aria-label="Speech volume"
+                min={0}
+                max={1}
+                step={0.05}
+                value={ttsVolume}
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setTtsVolume(v);
+                  speakerRef.current?.setVolume(v);
+                  void updateSettings({ tts_volume: v }).catch(() => {});
+                }}
+              />
+            </label>
+          </div>
+        </details>
         {recognizedTranscript && (
           <p className="voice-transcript" aria-live="polite">
             Transcript: <span>{recognizedTranscript}</span>
           </p>
         )}
         {voiceNote && <p className="voice-note">{voiceNote}</p>}
-        {voiceStatus && !voiceStatus.enabled && voiceStatus.last_error && (
-          <p className="assistant-error" data-voice-error="true">
-            {voiceStatus.last_error}
-          </p>
-        )}
+        {activeVoiceStatus &&
+          !activeVoiceStatus.enabled &&
+          activeVoiceStatus.last_error && (
+            <p className="assistant-error" data-voice-error="true">
+              {activeVoiceStatus.last_error}
+            </p>
+          )}
         {voiceError && (
           <p className="assistant-error" data-voice-error="true">
             {voiceError}

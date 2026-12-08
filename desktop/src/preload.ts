@@ -17,10 +17,21 @@ const api: Bridge = {
     ipcRenderer.invoke("assistant-cancel", commandId),
   resetAssistant: () => ipcRenderer.invoke("assistant-reset"),
   voiceStatus: () => ipcRenderer.invoke("voice-status"),
-  armVoiceMic: (arm) => ipcRenderer.invoke("voice-mic-arm", arm),
+  updateVoiceSettings: (update) => ipcRenderer.invoke("voice-settings", update),
+  armVoiceMic: (arm, continuous) =>
+    ipcRenderer.invoke("voice-mic-arm", arm, continuous),
   transcribeVoice: (payload, tabId) =>
     ipcRenderer.invoke("voice-transcribe", payload, tabId),
   cancelVoice: (requestId) => ipcRenderer.invoke("voice-cancel", requestId),
+  sendWakeChunk: (payload) => ipcRenderer.invoke("voice-wake-chunk", payload),
+  resetWakeListening: () => ipcRenderer.invoke("voice-wake-reset"),
+  synthesizeSpeech: (payload) =>
+    ipcRenderer.invoke("voice-tts-synthesize", payload),
+  cancelSpeech: (requestId) =>
+    ipcRenderer.invoke("voice-tts-cancel", requestId),
+  reportSpeechPlayback: (speaking, tailCooldownMs) =>
+    ipcRenderer.invoke("voice-tts-playback", speaking, tailCooldownMs),
+  getSpokenText: (commandId) => ipcRenderer.invoke("voice-spoken", commandId),
   state: () => ipcRenderer.invoke("state"),
   listen: (handler) => {
     const listener = (_event: unknown, state: Snapshot) => handler(state);

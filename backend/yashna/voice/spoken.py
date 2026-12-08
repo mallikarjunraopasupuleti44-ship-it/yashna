@@ -1,0 +1,143 @@
+"""Safe, bounded natural English speech formatting for command coordinator outcomes."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+from urllib.parse import urlparse
+
+from .models import sanitize_transcript_text
+
+_FIRST_SENTENCES_RE = re.compile(r"([^.!?]+[.!?])")
+
+
+def _clean_host(url: str) -> str:
+    if not url:
+        return "this page"
+    parsed = urlparse(url)
+    return parsed.hostname or url[:60]
+
+
+def _truncate_sentences(text: str, max_chars: int = 320) -> str:
+    cleaned = sanitize_transcript_text(text, max_len=max_chars * 2)
+    if len(cleaned) <= max_chars:
+        return cleaned
+    parts = _FIRST_SENTENCES_RE.findall(cleaned)
+    out = ""
+    for part in parts:
+        candidate = f"{out} {part}".strip() if out else part.strip()
+        if len(candidate) > max_chars:
+            break
+        out = candidate
+    if out:
+        return out
+    return cleaned[:max_chars].rsplit(" ", 1)[0].strip() + "."
+
+
+def format_spoken_command_response(result: dict[str, Any]) -> str:
+    """Convert a structured CommandResult snapshot into safe, speakable text."""
+    state = str(result.get("state", ""))
+    clarification = result.get("clarification")
+    if isinstance(clarification, str) and clarification.strip():
+        return sanitize_transcript_text(clarification, 280)
+
+    if state == "AWAITING_APPROVAL":
+        prop = result.get("proposal")
+        if isinstance(prop, dict):
+            label = sanitize_transcript_text(
+                str(prop.get("action_label") or "action"), 80
+            )
+            dest = str(prop.get("destination") or "")
+            host = (
+                _clean_host(dest)
+                if dest.startswith("http")
+                else sanitize_transcript_text(dest, 80)
+            )
+            return (
+                f"Ready to {label.lower()} targeting {host}. "
+                "Please click Approve in the assistant panel to proceed, or Reject to cancel."
+            )
+        return "Action confirmation required. Click Approve or Reject in the panel."
+
+    if state == "CANCELLED":
+        return "Okay, the task was cancelled."
+
+    if state == "TIMED_OUT":
+        return "That command timed out before completing."
+
+    if state in {"FAILED", "REJECTED"}:
+        err = result.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return sanitize_transcript_text(str(err["message"]), 240)
+        return "I could not complete that request."
+
+    if state == "COMPLETED":
+        output = result.get("output")
+        if not isinstance(output, dict):
+            return "Done."
+        item = output
+        if isinstance(output.get("step_outputs"), dict) and output["step_outputs"]:
+            last_key = list(output["step_outputs"].keys())[-1]
+            candidate = output["step_outputs"][last_key]
+            if isinstance(candidate, dict):
+                item = candidate
+
+        if item.get("action") in {"reset", "cancel"} and item.get("message"):
+            return sanitize_transcript_text(str(item["message"]), 200)
+
+        if "summary" in item and isinstance(item["summary"], str):
+            return f"Here is the summary. {_truncate_sentences(item['summary'], 320)}"
+
+        if item.get("verified") is True:
+            if "target_tab_id" in item:
+                title = sanitize_transcript_text(
+                    str(item.get("target_title") or "tab"), 90
+                )
+                return f"Switched to {title}."
+            action = str(item.get("action") or "action")
+            title = sanitize_transcript_text(str(item.get("title") or ""), 90)
+            host = _clean_host(str(item.get("sanitized_final_url") or ""))
+            label = title or host
+            if action == "reload":
+                return f"Reloaded {label}."
+            if action == "go_back":
+                return f"Went back to {label}."
+            if action == "go_forward":
+                return f"Went forward to {label}."
+            if action == "open_new":
+                return f"Opened {label} in a new tab."
+            return f"Opened {label}."
+
+        if "title" in item and "loading" not in item and "text" not in item:
+            if item.get("is_blank"):
+                return "This tab is currently blank."
+            title = sanitize_transcript_text(
+                str(item.get("title") or "untitled page"), 140
+            )
+            return f"The page title is {title}."
+
+        if "sanitized_url" in item and "text" not in item and "loading" not in item:
+            if item.get("is_blank"):
+                return "This tab is blank."
+            return f"The current website is {_clean_host(str(item['sanitized_url']))}."
+
+        if "headings" in item or "links" in item:
+            h_cnt = len(item.get("headings") or [])
+            l_cnt = len(item.get("links") or [])
+            return f"Found {h_cnt} headings and {l_cnt} visible links on this page."
+
+        if "text" in item and isinstance(item["text"], str):
+            count = int(item.get("char_count") or len(item["text"]))
+            return f"Read {count} characters of visible page text. {_truncate_sentences(item['text'], 220)}"
+
+        if "loading" in item:
+            title = sanitize_transcript_text(
+                str(item.get("title") or "current tab"), 90
+            )
+            return (
+                f"Tab {title} is {'still loading' if item.get('loading') else 'ready'}."
+            )
+
+        return "Done."
+
+    return ""

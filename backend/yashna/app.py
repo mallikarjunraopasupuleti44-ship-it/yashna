@@ -36,13 +36,25 @@ from .commands import (
 )
 from .config import HOST, LocalAISettings, VoiceSettings
 from .voice import (
+    ContinuousWakeManager,
+    DisabledSpeechSynthesizer,
     DisabledSpeechTranscriber,
     FasterWhisperTranscriber,
+    PiperSpeechSynthesizer,
+    SpeechSynthesizer,
     SpeechTranscriber,
+    TtsPlaybackReport,
+    TtsSynthesizeResult,
+    TtsSynthesizeSubmission,
     VoiceAudioSubmission,
     VoiceCancelSubmission,
+    VoiceSettingsUpdate,
     VoiceStatus,
     VoiceTranscriptionResult,
+    WakeChunkResult,
+    WakeChunkSubmission,
+    WakeManagerProtocol,
+    format_spoken_command_response,
 )
 
 logger = logging.getLogger("yashna")
@@ -82,14 +94,25 @@ def _build_local_model() -> LocalModelProvider:
     )
 
 
-def _build_voice_transcriber() -> SpeechTranscriber:
+def _safe_voice_settings() -> VoiceSettings | None:
     try:
-        voice_cfg = VoiceSettings.from_env()
-    except ValueError as exc:
-        return DisabledSpeechTranscriber(str(exc))
+        return VoiceSettings.from_env()
+    except ValueError:
+        return None
+
+
+def _build_voice_transcriber(voice_cfg: VoiceSettings | None) -> SpeechTranscriber:
+    if voice_cfg is None:
+        return DisabledSpeechTranscriber("Invalid voice configuration.")
     if voice_cfg.mode == "disabled":
         return DisabledSpeechTranscriber("Voice recognition disabled by configuration.")
     return FasterWhisperTranscriber(voice_cfg)
+
+
+def _build_speech_synthesizer(voice_cfg: VoiceSettings | None) -> SpeechSynthesizer:
+    if voice_cfg is None or voice_cfg.tts_mode == "disabled":
+        return DisabledSpeechSynthesizer("Speech synthesis disabled by configuration.")
+    return PiperSpeechSynthesizer(voice_cfg)
 
 
 def create_app(
@@ -98,10 +121,20 @@ def create_app(
     coordinator: CommandCoordinator | None = None,
     local_model: LocalModelProvider | None = None,
     voice_transcriber: SpeechTranscriber | None = None,
+    wake_manager: WakeManagerProtocol | None = None,
+    speech_synthesizer: SpeechSynthesizer | None = None,
 ) -> FastAPI:
     auth = desktop_auth or DesktopChannelAuth()
     model_provider = local_model or _build_local_model()
-    active_voice = voice_transcriber or _build_voice_transcriber()
+    voice_cfg = _safe_voice_settings()
+    active_voice = voice_transcriber or _build_voice_transcriber(voice_cfg)
+    active_wake = wake_manager or ContinuousWakeManager(voice_cfg)
+    active_tts = speech_synthesizer or _build_speech_synthesizer(voice_cfg)
+    voice_runtime: dict[str, Any] = {
+        "rate": voice_cfg.tts_rate if voice_cfg else 1.0,
+        "volume": voice_cfg.tts_volume if voice_cfg else 0.9,
+        "muted": voice_cfg.tts_muted if voice_cfg else False,
+    }
     registry = ToolRegistry()
     active_coordinator = coordinator or CommandCoordinator(
         registry=registry,
@@ -116,6 +149,8 @@ def create_app(
         try:
             yield
         finally:
+            await active_tts.shutdown()
+            await active_wake.shutdown()
             await active_voice.shutdown()
             await active_coordinator.shutdown()
             logger.info("Backend stopped")
@@ -126,6 +161,38 @@ def create_app(
     app.state.coordinator = active_coordinator
     app.state.local_model = model_provider
     app.state.voice_transcriber = active_voice
+    app.state.wake_manager = active_wake
+    app.state.speech_synthesizer = active_tts
+
+    def _build_voice_status() -> VoiceStatus:
+        base = active_voice.status()
+        voices = active_tts.available_voices()
+        tts_enabled = (
+            (voice_cfg.tts_enabled if voice_cfg else False)
+            and active_tts.engine_name != "disabled"
+            and bool(voices)
+        )
+        return base.model_copy(
+            update={
+                "wake_word_enabled": active_wake.enabled,
+                "wake_word_engine": (
+                    voice_cfg.wake_engine if voice_cfg else "disabled"
+                ),
+                "wake_word_phrase": (
+                    voice_cfg.wake_phrase if voice_cfg else "Hey Yashna"
+                ),
+                "wake_word_cached": active_wake.is_cached(),
+                "wake_word_active": active_wake.enabled and active_wake.is_cached(),
+                "tts_enabled": tts_enabled,
+                "tts_engine": active_tts.engine_name,
+                "tts_voice": active_tts.current_voice,
+                "tts_available_voices": voices,
+                "tts_rate": float(voice_runtime["rate"]),
+                "tts_volume": float(voice_runtime["volume"]),
+                "tts_muted": bool(voice_runtime["muted"]),
+                "speaking": active_wake.speaking,
+            }
+        )
 
     def require_desktop_channel(
         request: Request,
@@ -176,7 +243,43 @@ def create_app(
     async def voice_status(
         _session_id: str = Depends(require_desktop_channel),
     ) -> VoiceStatus:
-        return active_voice.status()
+        return _build_voice_status()
+
+    @app.post("/v1/voice/settings", response_model=VoiceStatus)
+    async def update_voice_settings(
+        update: VoiceSettingsUpdate,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> VoiceStatus:
+        if update.execution_scope != "normal":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Voice settings are disabled outside the normal window.",
+            )
+        if update.wake_word_enabled is not None:
+            if update.wake_word_enabled and not active_wake.is_cached():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Local 'Hey Yashna' wake-word model is not cached offline.",
+                )
+            active_wake.set_enabled(update.wake_word_enabled)
+        if update.tts_voice is not None:
+            try:
+                active_tts.configure(voice=update.tts_voice)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                ) from None
+        if update.tts_rate is not None:
+            voice_runtime["rate"] = update.tts_rate
+        if update.tts_volume is not None:
+            voice_runtime["volume"] = update.tts_volume
+        if update.tts_muted is not None:
+            voice_runtime["muted"] = update.tts_muted
+            if update.tts_muted:
+                await active_tts.cancel(None)
+                active_wake.set_speaking(False, tail_cooldown_ms=0)
+        return _build_voice_status()
 
     @app.post("/v1/voice/transcribe", response_model=VoiceTranscriptionResult)
     async def voice_transcribe(
@@ -196,7 +299,99 @@ def create_app(
         _session_id: str = Depends(require_desktop_channel),
     ) -> dict[str, Any]:
         request_id = payload.request_id if payload is not None else None
+        await active_wake.reset_listening()
+        await active_tts.cancel(request_id)
         return await active_voice.cancel(request_id)
+
+    @app.post("/v1/voice/wake/chunk", response_model=WakeChunkResult)
+    async def voice_wake_chunk(
+        submission: WakeChunkSubmission,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> WakeChunkResult:
+        if submission.execution_scope != "normal":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Wake-word capture is disabled outside the normal window.",
+            )
+        return await active_wake.process_chunk(submission)
+
+    @app.post("/v1/voice/wake/reset")
+    async def voice_wake_reset(
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, bool]:
+        await active_wake.reset_listening()
+        return {"reset": True}
+
+    @app.post("/v1/voice/tts/synthesize", response_model=TtsSynthesizeResult)
+    async def voice_tts_synthesize(
+        submission: TtsSynthesizeSubmission,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> TtsSynthesizeResult:
+        if submission.execution_scope != "normal":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Speech output is disabled outside the normal window.",
+            )
+        if voice_runtime["muted"]:
+            return TtsSynthesizeResult(
+                ok=False,
+                request_id=submission.request_id or "muted",
+                error_code="TTS_MUTED",
+                error_message="Speech output is currently muted.",
+            )
+        normalized = submission.model_copy(
+            update={
+                "rate": submission.rate
+                if submission.rate is not None
+                else float(voice_runtime["rate"]),
+                "volume": submission.volume
+                if submission.volume is not None
+                else float(voice_runtime["volume"]),
+            }
+        )
+        return await active_tts.synthesize(normalized)
+
+    @app.post("/v1/voice/tts/cancel")
+    async def voice_tts_cancel(
+        payload: VoiceCancelSubmission | None = None,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        request_id = payload.request_id if payload is not None else None
+        active_wake.set_speaking(False, tail_cooldown_ms=300)
+        return await active_tts.cancel(request_id)
+
+    @app.post("/v1/voice/tts/playback")
+    async def voice_tts_playback(
+        report: TtsPlaybackReport,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, bool]:
+        if report.execution_scope != "normal":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Playback state updates are disabled outside the normal window.",
+            )
+        active_wake.set_speaking(
+            report.speaking, tail_cooldown_ms=report.tail_cooldown_ms
+        )
+        return {"speaking": active_wake.speaking}
+
+    @app.get("/v1/voice/spoken/{command_id}")
+    async def voice_spoken_text(
+        command_id: str,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, str]:
+        try:
+            snap = active_coordinator.get(command_id)
+        except CommandNotFoundError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Command not found",
+            ) from None
+        return {
+            "command_id": command_id,
+            "state": snap.state.value,
+            "spoken_text": format_spoken_command_response(snap.model_dump()),
+        }
 
     @app.get("/v1/conversation")
     async def get_conversation(

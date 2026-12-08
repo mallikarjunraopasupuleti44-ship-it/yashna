@@ -7,6 +7,31 @@ HOST = "127.0.0.1"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_STT_MODEL = "base.en"
 ALLOWED_STT_MODELS = frozenset({"tiny.en", "base.en", "small.en", "medium.en"})
+DEFAULT_TTS_VOICE = "en_US-amy-medium"
+DEFAULT_WAKE_PHRASE = "Hey Yashna"
+
+
+def _parse_int_env(name: str, default: int, min_val: int, max_val: int) -> int:
+    raw = os.getenv(name, str(default)).strip()
+    if not raw.isascii() or not raw.isdigit():
+        raise ValueError(f"{name} must be an integer")
+    val = int(raw)
+    if not min_val <= val <= max_val:
+        raise ValueError(f"{name} must be between {min_val} and {max_val}")
+    return val
+
+
+def _parse_float_env(
+    name: str, default: float, min_val: float, max_val: float
+) -> float:
+    raw = os.getenv(name, str(default)).strip()
+    try:
+        val = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a number") from None
+    if not min_val <= val <= max_val:
+        raise ValueError(f"{name} must be between {min_val} and {max_val}")
+    return val
 
 
 @dataclass(frozen=True)
@@ -106,6 +131,22 @@ class VoiceSettings:
     timeout_ms: int = 20000
     download_approved: bool = False
     language: Literal["en"] = "en"
+    wake_enabled: bool = False
+    wake_engine: Literal["sherpa_onnx", "disabled"] = "sherpa_onnx"
+    wake_phrase: str = DEFAULT_WAKE_PHRASE
+    wake_score: float = 1.8
+    wake_threshold: float = 0.20
+    wake_cooldown_ms: int = 1800
+    vad_threshold: float = 0.50
+    vad_end_silence_ms: int = 900
+    vad_speech_start_timeout_ms: int = 3800
+    tts_enabled: bool = True
+    tts_mode: Literal["auto", "enabled", "disabled"] = "auto"
+    tts_voice: str = DEFAULT_TTS_VOICE
+    tts_rate: float = 1.0
+    tts_volume: float = 0.9
+    tts_muted: bool = False
+    tts_timeout_ms: int = 15000
 
     @classmethod
     def from_env(cls) -> "VoiceSettings":
@@ -136,29 +177,61 @@ class VoiceSettings:
             raise ValueError("Invalid YASHNA_STT_COMPUTE_TYPE")
         compute_type: Literal["int8", "float32", "int8_float32"] = compute_raw  # type: ignore[assignment]
 
-        threads_raw = os.getenv("YASHNA_STT_CPU_THREADS", "4").strip()
-        if not threads_raw.isascii() or not threads_raw.isdigit():
-            raise ValueError("YASHNA_STT_CPU_THREADS must be an integer")
-        cpu_threads = int(threads_raw)
-        if not 1 <= cpu_threads <= 16:
-            raise ValueError("YASHNA_STT_CPU_THREADS must be between 1 and 16")
-
-        max_sec_raw = os.getenv("YASHNA_STT_MAX_SECONDS", "15").strip()
-        if not max_sec_raw.isascii() or not max_sec_raw.isdigit():
-            raise ValueError("YASHNA_STT_MAX_SECONDS must be an integer")
-        max_duration_seconds = float(int(max_sec_raw))
-        if not 1.0 <= max_duration_seconds <= 30.0:
-            raise ValueError("YASHNA_STT_MAX_SECONDS must be between 1 and 30")
-
-        timeout_raw = os.getenv("YASHNA_STT_TIMEOUT_MS", "20000").strip()
-        if not timeout_raw.isascii() or not timeout_raw.isdigit():
-            raise ValueError("YASHNA_STT_TIMEOUT_MS must be an integer")
-        timeout_ms = int(timeout_raw)
-        if not 1000 <= timeout_ms <= 45000:
-            raise ValueError("YASHNA_STT_TIMEOUT_MS must be between 1000 and 45000")
+        cpu_threads = _parse_int_env("YASHNA_STT_CPU_THREADS", 4, 1, 16)
+        max_duration_seconds = float(
+            _parse_int_env("YASHNA_STT_MAX_SECONDS", 15, 1, 30)
+        )
+        timeout_ms = _parse_int_env("YASHNA_STT_TIMEOUT_MS", 20000, 1000, 45000)
 
         dl_raw = os.getenv("YASHNA_STT_ALLOW_DOWNLOAD", "false").strip().lower()
         download_approved = dl_raw in {"true", "1", "yes"}
+
+        wake_raw = os.getenv("YASHNA_WAKE_ENABLED", "false").strip().lower()
+        if wake_raw not in {"false", "true", "0", "1"}:
+            raise ValueError("YASHNA_WAKE_ENABLED must be true or false")
+        wake_enabled = wake_raw in {"true", "1"}
+
+        wake_eng_raw = os.getenv("YASHNA_WAKE_ENGINE", "sherpa_onnx").strip().lower()
+        if wake_eng_raw not in {"sherpa_onnx", "disabled"}:
+            raise ValueError("YASHNA_WAKE_ENGINE must be sherpa_onnx or disabled")
+        wake_engine: Literal["sherpa_onnx", "disabled"] = wake_eng_raw  # type: ignore[assignment]
+
+        wake_score = _parse_float_env("YASHNA_WAKE_SCORE", 1.8, 0.5, 4.0)
+        wake_threshold = _parse_float_env("YASHNA_WAKE_THRESHOLD", 0.20, 0.05, 0.95)
+        wake_cooldown_ms = _parse_int_env("YASHNA_WAKE_COOLDOWN_MS", 1800, 500, 10000)
+        vad_threshold = _parse_float_env("YASHNA_VAD_THRESHOLD", 0.50, 0.10, 0.95)
+        vad_end_silence_ms = _parse_int_env("YASHNA_VAD_END_SILENCE_MS", 900, 300, 3000)
+        vad_start_timeout_ms = _parse_int_env(
+            "YASHNA_VAD_START_TIMEOUT_MS", 3800, 1000, 10000
+        )
+
+        tts_raw = os.getenv("YASHNA_TTS_ENABLED", "auto").strip().lower()
+        if tts_raw not in {"auto", "true", "false", "1", "0"}:
+            raise ValueError("YASHNA_TTS_ENABLED must be auto, true, or false")
+        if tts_raw in {"false", "0"}:
+            tts_mode: Literal["auto", "enabled", "disabled"] = "disabled"
+            tts_enabled = False
+        elif tts_raw in {"true", "1"}:
+            tts_mode = "enabled"
+            tts_enabled = True
+        else:
+            tts_mode = "auto"
+            tts_enabled = True
+
+        tts_voice = (
+            os.getenv("YASHNA_TTS_VOICE", DEFAULT_TTS_VOICE).strip()
+            or DEFAULT_TTS_VOICE
+        )
+        if len(tts_voice) > 128 or any(ord(ch) < 32 for ch in tts_voice):
+            raise ValueError("Invalid YASHNA_TTS_VOICE")
+        tts_rate = _parse_float_env("YASHNA_TTS_RATE", 1.0, 0.6, 1.6)
+        tts_volume = _parse_float_env("YASHNA_TTS_VOLUME", 0.9, 0.0, 1.0)
+        tts_muted = os.getenv("YASHNA_TTS_MUTED", "false").strip().lower() in {
+            "true",
+            "1",
+            "yes",
+        }
+        tts_timeout_ms = _parse_int_env("YASHNA_TTS_TIMEOUT_MS", 15000, 1000, 45000)
 
         return cls(
             enabled=enabled,
@@ -170,4 +243,20 @@ class VoiceSettings:
             timeout_ms=timeout_ms,
             download_approved=download_approved,
             language="en",
+            wake_enabled=wake_enabled,
+            wake_engine=wake_engine,
+            wake_phrase=DEFAULT_WAKE_PHRASE,
+            wake_score=wake_score,
+            wake_threshold=wake_threshold,
+            wake_cooldown_ms=wake_cooldown_ms,
+            vad_threshold=vad_threshold,
+            vad_end_silence_ms=vad_end_silence_ms,
+            vad_speech_start_timeout_ms=vad_start_timeout_ms,
+            tts_enabled=tts_enabled,
+            tts_mode=tts_mode,
+            tts_voice=tts_voice,
+            tts_rate=tts_rate,
+            tts_volume=tts_volume,
+            tts_muted=tts_muted,
+            tts_timeout_ms=tts_timeout_ms,
         )

@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { BackendChannel } from "./backend";
 import type {
+  SpokenTextResult,
+  TtsSynthesizePayload,
+  TtsSynthesizeResult,
   VoiceAudioPayload,
+  VoiceSettingsUpdatePayload,
   VoiceStatus,
   VoiceTranscriptionResult,
+  WakeChunkPayload,
+  WakeChunkResult,
 } from "./contract";
 
 export interface ShellPermissionDetails {
@@ -19,6 +25,7 @@ export class ShellMicGate {
   private readonly isClosing: () => boolean;
   private readonly ownerMatches: (contents: unknown) => boolean;
   private armedUntil = 0;
+  private continuousArmed = false;
 
   constructor(options: {
     shellUrl: string;
@@ -31,7 +38,10 @@ export class ShellMicGate {
   }
 
   get isArmed() {
-    return !this.isClosing() && Date.now() <= this.armedUntil;
+    return (
+      !this.isClosing() &&
+      (this.continuousArmed || Date.now() <= this.armedUntil)
+    );
   }
 
   arm(durationMs = 20000): boolean {
@@ -41,8 +51,21 @@ export class ShellMicGate {
     return true;
   }
 
+  armContinuous(enabled: boolean): boolean {
+    if (this.isClosing()) {
+      this.disarm();
+      return false;
+    }
+    this.continuousArmed = Boolean(enabled);
+    if (!this.continuousArmed) {
+      this.armedUntil = 0;
+    }
+    return this.continuousArmed;
+  }
+
   disarm() {
     this.armedUntil = 0;
+    this.continuousArmed = false;
   }
 
   private matchesShellFrame(
@@ -116,10 +139,165 @@ export class VoiceClient {
   async status(): Promise<VoiceStatus | null> {
     if (!this.channel) return null;
     const resp = await this.channel.request("/v1/voice/status", {
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(3500),
     });
     if (!resp.ok) return null;
     return (await resp.json()) as VoiceStatus;
+  }
+
+  async updateSettings(
+    update: VoiceSettingsUpdatePayload,
+    executionScope: "normal" | "private" | "unknown",
+  ): Promise<VoiceStatus | null> {
+    if (!this.channel) {
+      throw Error("Local AI voice backend channel is unavailable.");
+    }
+    if (executionScope !== "normal") {
+      throw Error("Voice settings are disabled outside the normal window.");
+    }
+    const resp = await this.channel.request("/v1/voice/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...update, execution_scope: executionScope }),
+    });
+    if (!resp.ok) {
+      let msg = "Could not update voice settings.";
+      try {
+        const d = (await resp.json()) as { detail?: string };
+        if (typeof d?.detail === "string") msg = d.detail;
+      } catch {
+        /* ignore */
+      }
+      throw Error(msg);
+    }
+    return (await resp.json()) as VoiceStatus;
+  }
+
+  async sendWakeChunk(
+    payload: WakeChunkPayload,
+    executionScope: "normal" | "private" | "unknown",
+  ): Promise<WakeChunkResult> {
+    if (!this.channel) {
+      throw Error("Local AI speech backend channel is unavailable.");
+    }
+    if (executionScope !== "normal") {
+      throw Error("Wake listening is disabled outside the normal window.");
+    }
+    const resp = await this.channel.request("/v1/voice/wake/chunk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: AbortSignal.timeout(4000),
+      body: JSON.stringify({ ...payload, execution_scope: executionScope }),
+    });
+    if (!resp.ok) {
+      throw Error("Wake-word chunk processing failed.");
+    }
+    return (await resp.json()) as WakeChunkResult;
+  }
+
+  async resetWakeListening(): Promise<void> {
+    if (!this.channel) return;
+    await this.channel
+      .request("/v1/voice/wake/reset", { method: "POST" })
+      .catch(() => {});
+  }
+
+  async synthesizeSpeech(
+    payload: TtsSynthesizePayload,
+    executionScope: "normal" | "private" | "unknown",
+  ): Promise<TtsSynthesizeResult> {
+    if (!this.channel) {
+      throw Error("Local speech synthesis channel is unavailable.");
+    }
+    if (executionScope !== "normal") {
+      throw Error("Speech synthesis is disabled outside the normal window.");
+    }
+    const requestId = payload.request_id || `tts-${randomUUID()}`;
+    const controller = new AbortController();
+    this.activeControllers.set(requestId, controller);
+    try {
+      const resp = await this.channel.request("/v1/voice/tts/synthesize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          ...payload,
+          request_id: requestId,
+          execution_scope: executionScope,
+        }),
+      });
+      if (!resp.ok) {
+        throw Error("Local speech synthesis request failed.");
+      }
+      return (await resp.json()) as TtsSynthesizeResult;
+    } catch (err) {
+      if (controller.signal.aborted) {
+        return {
+          ok: false,
+          request_id: requestId,
+          audio_base64: "",
+          format: "wav",
+          sample_rate: 22050,
+          duration_ms: 0,
+          ttfa_ms: 0,
+          synthesis_ms: 0,
+          voice_id: "",
+          engine: "",
+          error_code: "CANCELLED",
+          error_message: "Speech synthesis cancelled.",
+          persisted_audio: false,
+        };
+      }
+      throw err;
+    } finally {
+      this.activeControllers.delete(requestId);
+    }
+  }
+
+  async cancelSpeech(requestId?: string): Promise<void> {
+    if (requestId) {
+      this.activeControllers.get(requestId)?.abort();
+    } else {
+      for (const [k, ctrl] of this.activeControllers.entries()) {
+        if (k.startsWith("tts-")) ctrl.abort();
+      }
+    }
+    if (!this.channel) return;
+    await this.channel
+      .request("/v1/voice/tts/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestId ? { request_id: requestId } : {}),
+      })
+      .catch(() => {});
+  }
+
+  async reportPlayback(
+    speaking: boolean,
+    tailCooldownMs: number,
+    executionScope: "normal" | "private" | "unknown",
+  ): Promise<void> {
+    if (!this.channel || executionScope !== "normal") return;
+    await this.channel
+      .request("/v1/voice/tts/playback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          speaking,
+          tail_cooldown_ms: tailCooldownMs,
+          execution_scope: executionScope,
+        }),
+      })
+      .catch(() => {});
+  }
+
+  async getSpokenText(commandId: string): Promise<SpokenTextResult> {
+    if (!this.channel) throw Error("Backend channel is unavailable.");
+    const resp = await this.channel.request(
+      `/v1/voice/spoken/${encodeURIComponent(commandId)}`,
+    );
+    if (!resp.ok) throw Error("Could not format spoken response.");
+    return (await resp.json()) as SpokenTextResult;
   }
 
   async transcribe(

@@ -96,15 +96,17 @@ def _decode_wav_container(raw: bytes) -> tuple[np.ndarray, int, int]:
     return samples, sample_rate, channels
 
 
-def prepare_audio(
+def _decode_to_mono_16k(
     audio_base64: str,
     *,
     fmt: str,
     sample_rate: int,
     channels: int,
+    max_bytes: int,
+    min_duration_seconds: float,
     max_duration_seconds: float,
-) -> ValidatedAudio:
-    """Decode, validate, demean, mix to mono, and resample transient audio to 16 kHz."""
+) -> tuple[np.ndarray, float]:
+    """Decode validated base64 audio to clamped, demeaned 16 kHz mono float32."""
     try:
         raw = base64.b64decode(audio_base64.encode("ascii"), validate=True)
     except (binascii.Error, UnicodeEncodeError):
@@ -115,7 +117,7 @@ def prepare_audio(
     try:
         if not raw:
             raise AudioValidationError("AUDIO_EMPTY", "Audio recording is empty.")
-        if len(raw) > MAX_AUDIO_BYTES:
+        if len(raw) > max_bytes:
             raise AudioValidationError(
                 "AUDIO_TOO_LARGE", "Audio buffer exceeds maximum allowed memory limit."
             )
@@ -158,7 +160,7 @@ def prepare_audio(
         samples = samples.reshape(-1, actual_ch).mean(axis=1)
 
     duration_s = float(samples.size) / float(actual_sr)
-    if duration_s < MIN_DURATION_SECONDS:
+    if duration_s < min_duration_seconds:
         raise AudioValidationError(
             "AUDIO_TOO_SHORT",
             "Recording is too short. Hold and speak a full English command.",
@@ -177,6 +179,54 @@ def prepare_audio(
         old_idx = np.linspace(0.0, float(samples.size - 1), num=samples.size)
         new_idx = np.linspace(0.0, float(samples.size - 1), num=out_len)
         samples = np.interp(new_idx, old_idx, samples).astype(np.float32)
+
+    return samples, duration_s
+
+
+def decode_streaming_chunk(
+    audio_base64: str,
+    *,
+    fmt: str,
+    sample_rate: int,
+    channels: int,
+) -> np.ndarray:
+    """Decode an ambient or streaming wake/VAD chunk without silence rejection."""
+    samples, _ = _decode_to_mono_16k(
+        audio_base64,
+        fmt=fmt,
+        sample_rate=sample_rate,
+        channels=channels,
+        max_bytes=512 * 1024,
+        min_duration_seconds=0.02,
+        max_duration_seconds=2.5,
+    )
+    return samples
+
+
+def encode_pcm_s16le_base64(samples: np.ndarray) -> str:
+    """Encode 16 kHz mono float32 samples cleanly as signed 16-bit PCM base64."""
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+    return base64.b64encode(pcm.tobytes()).decode("ascii")
+
+
+def prepare_audio(
+    audio_base64: str,
+    *,
+    fmt: str,
+    sample_rate: int,
+    channels: int,
+    max_duration_seconds: float,
+) -> ValidatedAudio:
+    """Decode, validate, demean, mix to mono, and resample transient audio to 16 kHz."""
+    samples, duration_s = _decode_to_mono_16k(
+        audio_base64,
+        fmt=fmt,
+        sample_rate=sample_rate,
+        channels=channels,
+        max_bytes=MAX_AUDIO_BYTES,
+        min_duration_seconds=MIN_DURATION_SECONDS,
+        max_duration_seconds=max_duration_seconds,
+    )
 
     rms = float(np.sqrt(np.mean(np.square(samples))))
     peak = float(np.max(np.abs(samples)))

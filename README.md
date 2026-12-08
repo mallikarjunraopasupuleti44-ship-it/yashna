@@ -89,12 +89,13 @@ In a normal browser window, the right-hand **Assistant** sidebar connects over a
 
 The sidebar supports multi-turn clarification (for example refining a vague request across turns before providing a destination URL), **Approve** / **Reject** action confirmation, **Cancel**, and **Reset** for temporary in-memory conversation context. Arbitrary DOM clicks, form submissions, messaging, purchases, script execution, shell commands, password/cookie inspection, and private windows remain rejected. Private windows omit the Assistant controls and have no AI channel access.
 
-## Voice commands (Phase 4, milestone 1)
+## Voice commands (Phase 4, milestones 1–2)
 
-Normal windows include local offline English push-to-talk speech recognition in the **Assistant** sidebar using Faster-Whisper (`base.en` CPU `int8` by default — zero cloud speech APIs or paid subscriptions):
+Normal windows include offline local English speech recognition (`Faster-Whisper`, `base.en` CPU `int8`), opt-in local `"Hey Yashna"` wake-word detection (`Sherpa-ONNX` 3.3M Zipformer KWS + stateful Silero VAD), and local neural speech synthesis (`Piper TTS`, `en_US-amy-medium` 22.05 kHz English female voice with Windows WinRT fallback voices discovered locally — zero cloud speech APIs or paid subscriptions):
 
-- **Explicit push-to-talk only**: Click **Push to talk** (or hold and release) to capture microphone audio via isolated browser Web Audio (`AudioContext`), display real-time status transitions (`Idle` → `Listening` → `Processing audio` → `Understanding command` → `Awaiting approval` → `Executing` → `Completed` / `Failed`), show the recognized transcript before execution, allow editing or toggling **Review transcript before running** prior to command routing, or cancel immediately via **Cancel voice** or speaking `"Cancel the current task."`.
-- **Privacy & boundaries**: No background or wake-word listening runs. Microphone access stays scoped exclusively to the trusted top-level normal shell chrome during an active push-to-talk gesture; website renderers and private browsing windows have zero microphone permissions or voice IPC, and raw microphone recordings are never persisted to disk (`persisted_audio: false`).
+- **Push-to-talk & opt-in `"Hey Yashna"` mode**: Continuous `"Hey Yashna"` wake detection is **OFF by default** and activates only when explicitly opted into via **Wake word ("Hey Yashna")** or **Voice settings → Mode**. Push-to-talk (**Push to talk**) remains an independent fallback alongside **Review transcript before running** and **Cancel voice**.
+- **Eleven-state voice UI & spoken dialogue**: Real-time states (`Standby`, `Wake word detected`, `Listening`, `Processing`, `Thinking`, `Awaiting clarification`, `Awaiting approval`, `Executing`, `Speaking`, `Completed`, `Failed`), spoken acknowledgements, spoken ambiguous/uncertain clarifications with follow-up capture, verified task results, error announcements, volume/speed sliders, **Mute**, and interruptible **Stop speaking** while still requiring manual **Approve** / **Reject** clicks for browser actions.
+- **Privacy & hardware controls**: Normal window header displays a persistent microphone state badge (`Mic: OFF`, `Mic: Standby (Hey Yashna)`, `Mic: Listening`, `Mic: Paused (Speaking)`, `Mic: Disabled`) and a one-click global **Mic off** kill switch. Faster-Whisper never runs continuously on ambient audio, YASHNA mutes wake/VAD input during playback + trailing echo cooldown, raw audio/TTS WAV buffers never persist to disk (`persisted_audio: false`), and guest webpages and private browsing windows have zero microphone permissions or voice UI/IPC.
 
 ## Configuration
 
@@ -113,6 +114,22 @@ Normal windows include local offline English push-to-talk speech recognition in 
 | YASHNA_STT_MAX_SECONDS | 15 | 1–30 |
 | YASHNA_STT_TIMEOUT_MS | 20000 | 1000–45000 |
 | YASHNA_STT_ALLOW_DOWNLOAD | false | false, true (explicit consent required if not cached) |
+| YASHNA_WAKE_ENABLED | false | false, true (explicit UI/env opt-in required) |
+| YASHNA_WAKE_ENGINE | sherpa_onnx | `sherpa_onnx`, `disabled` |
+| YASHNA_WAKE_SCORE | 1.8 | 0.5–4.0 |
+| YASHNA_WAKE_THRESHOLD | 0.20 | 0.05–0.95 |
+| YASHNA_WAKE_COOLDOWN_MS | 1800 | 500–10000 |
+| YASHNA_VAD_THRESHOLD | 0.50 | 0.10–0.95 |
+| YASHNA_VAD_END_SILENCE_MS | 900 | 300–3000 |
+| YASHNA_VAD_START_TIMEOUT_MS | 3800 | 1000–10000 |
+| YASHNA_KWS_DIR | `~/.cache/yashna/models/kws/...` | Local Sherpa-ONNX Zipformer KWS model directory |
+| YASHNA_TTS_ENABLED | auto | auto, true, false |
+| YASHNA_TTS_VOICE | en_US-amy-medium | Cached Piper voice ID or local `winrt:...` voice |
+| YASHNA_TTS_RATE | 1.0 | 0.6–1.6 |
+| YASHNA_TTS_VOLUME | 0.9 | 0.0–1.0 |
+| YASHNA_TTS_MUTED | false | false, true |
+| YASHNA_TTS_TIMEOUT_MS | 15000 | 1000–45000 |
+| YASHNA_PIPER_DIR | `~/.cache/yashna/models/piper` | Local Piper `.onnx` + `.onnx.json` cache directory |
 
 Set variables in the launching shell, for example `$env:YASHNA_PORT = "8770"`. The launcher binds IPv4 loopback. An occupied port causes startup to fail. Health reports that this process can serve an HTTP request. Future components will have independent readiness checks.
 

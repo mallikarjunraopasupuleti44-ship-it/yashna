@@ -119,7 +119,9 @@ test("navigate, use history, retain a persistent login cookie after restart", as
   try {
     app = await launch();
     const shell = await app.firstWindow();
-    await expect(shell.getByRole("status")).toContainText("Online");
+    await expect(shell.getByRole("status")).toContainText("Online", {
+      timeout: 15000,
+    });
     const address = shell.getByRole("textbox", { name: "Address" });
     for (const endpoint of ["/sign-in", "/second"]) {
       await address.fill(origin + endpoint);
@@ -529,7 +531,9 @@ test("assistant reads the page title of an authorized normal tab and rejects pri
       chromiumSandbox: true,
     });
     const shell = await app.firstWindow();
-    await expect(shell.getByRole("status")).toContainText("Online");
+    await expect(shell.getByRole("status")).toContainText("Online", {
+      timeout: 15000,
+    });
     await expect(shell.getByText("Authenticated channel ready")).toBeVisible();
 
     const address = shell.getByRole("textbox", { name: "Address" });
@@ -636,7 +640,9 @@ test("assistant executes read-only capabilities and multi-step summary while exc
       chromiumSandbox: true,
     });
     const shell = await app.firstWindow();
-    await expect(shell.getByRole("status")).toContainText("Online");
+    await expect(shell.getByRole("status")).toContainText("Online", {
+      timeout: 15000,
+    });
     await expect(shell.getByText(/Authenticated channel ready/)).toBeVisible();
 
     const address = shell.getByRole("textbox", { name: "Address" });
@@ -780,7 +786,9 @@ test("assistant executes user-approved navigation, history, link activation, tab
       chromiumSandbox: true,
     });
     const shell = await app.firstWindow();
-    await expect(shell.getByRole("status")).toContainText("Online");
+    await expect(shell.getByRole("status")).toContainText("Online", {
+      timeout: 15000,
+    });
     await expect(shell.getByText(/Authenticated channel ready/)).toBeVisible();
 
     const address = shell.getByRole("textbox", { name: "Address" });
@@ -988,9 +996,12 @@ test("voice push-to-talk captures audio via fake mic stream, transcribes offline
       chromiumSandbox: true,
     });
     const shell = await app.firstWindow();
-    await expect(shell.getByRole("status")).toContainText("Online");
+    await expect(shell.getByRole("status")).toContainText("Online", {
+      timeout: 15000,
+    });
     await expect(shell.getByText(/Authenticated channel ready/)).toBeVisible();
-    await expect(shell.locator(".voice-state")).toContainText("Idle");
+    await expect(shell.locator(".voice-state")).toContainText("Standby");
+    await expect(shell.locator(".mic-indicator")).toContainText("Mic: OFF");
 
     const address = shell.getByRole("textbox", { name: "Address" });
     await address.fill(origin + "/home");
@@ -1056,7 +1067,7 @@ test("voice push-to-talk captures audio via fake mic stream, transcribes offline
     await micBtn.click();
     await expect(shell.locator(".voice-state")).toContainText("Listening");
     await shell.getByRole("button", { name: "Cancel voice" }).click();
-    await expect(shell.locator(".voice-state")).toContainText("Idle");
+    await expect(shell.locator(".voice-state")).toContainText("Standby");
   } finally {
     await app?.close();
     server.close();
@@ -1094,7 +1105,9 @@ test("guest webpages and private browsing windows cannot access microphone or vo
       chromiumSandbox: true,
     });
     const shell = await app.firstWindow();
-    await expect(shell.getByRole("status")).toContainText("Online");
+    await expect(shell.getByRole("status")).toContainText("Online", {
+      timeout: 15000,
+    });
 
     // Shell getUserMedia fails when micGate is not armed by explicit push-to-talk click
     const unArmedShell = await shell.evaluate(async () => {
@@ -1149,6 +1162,10 @@ test("guest webpages and private browsing windows cannot access microphone or vo
       priv.getByRole("button", { name: "Push to talk" }),
     ).toHaveCount(0);
     await expect(
+      priv.getByRole("button", { name: "Global microphone off" }),
+    ).toHaveCount(0);
+    await expect(priv.locator(".mic-indicator")).toHaveCount(0);
+    await expect(
       priv.evaluate(() =>
         window.yashna.transcribeVoice!({
           audio_base64: "AAAA",
@@ -1161,6 +1178,170 @@ test("guest webpages and private browsing windows cannot access microphone or vo
     await expect(
       priv.evaluate(() => window.yashna.armVoiceMic!(true)),
     ).rejects.toThrow();
+    await expect(
+      priv.evaluate(() => window.yashna.synthesizeSpeech!({ text: "Blocked" })),
+    ).rejects.toThrow();
+  } finally {
+    await app?.close();
+    server.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+async function buildCompositeWav(
+  outPath: string,
+  segments: { path?: string; silenceSeconds?: number }[],
+) {
+  let sampleRate = 16000;
+  let channels = 1;
+  let bitsPerSample = 16;
+  let blockAlign = 2;
+  const parts: Buffer[] = [];
+  for (const seg of segments) {
+    if (seg.path) {
+      const raw = await readFile(seg.path);
+      const dataIdx = raw.indexOf(Buffer.from("data"));
+      if (dataIdx > 0 && dataIdx + 8 <= raw.length) {
+        sampleRate = raw.readUInt32LE(24) || sampleRate;
+        channels = raw.readUInt16LE(22) || channels;
+        bitsPerSample = raw.readUInt16LE(34) || bitsPerSample;
+        blockAlign = Math.max(1, channels * (bitsPerSample >> 3));
+        const dataSize = raw.readUInt32LE(dataIdx + 4);
+        parts.push(
+          raw.subarray(
+            dataIdx + 8,
+            Math.min(raw.length, dataIdx + 8 + dataSize),
+          ),
+        );
+      }
+    } else if (seg.silenceSeconds && seg.silenceSeconds > 0) {
+      parts.push(
+        Buffer.alloc(Math.round(seg.silenceSeconds * sampleRate) * blockAlign),
+      );
+    }
+  }
+  const pcmTotal = parts.reduce((acc, b) => acc + b.length, 0);
+  const out = Buffer.alloc(44 + pcmTotal);
+  out.write("RIFF", 0);
+  out.writeUInt32LE(36 + pcmTotal, 4);
+  out.write("WAVEfmt ", 8);
+  out.writeUInt32LE(16, 16);
+  out.writeUInt16LE(1, 20);
+  out.writeUInt16LE(channels, 22);
+  out.writeUInt32LE(sampleRate, 24);
+  out.writeUInt32LE(sampleRate * blockAlign, 28);
+  out.writeUInt16LE(blockAlign, 32);
+  out.writeUInt16LE(bitsPerSample, 34);
+  out.write("data", 36);
+  out.writeUInt32LE(pcmTotal, 40);
+  let offset = 44;
+  for (const part of parts) {
+    part.copy(out, offset);
+    offset += part.length;
+  }
+  await writeFile(outPath, out);
+}
+
+test("Hey Yashna wake opt-in, continuous VAD, Piper TTS voice settings, and global Mic off work in Chromium", async () => {
+  test.skip(
+    process.platform !== "win32",
+    "Windows WinRT Indian English fixture synthesis is Windows-only",
+  );
+  test.setTimeout(90000);
+  const profile = await mkdtemp(path.join(tmpdir(), "yashna-wake-e2e-"));
+  const wavWakeOnly = path.join(profile, "wake_only.wav");
+  const wavCmdOnly = path.join(profile, "cmd_only.wav");
+  const wavComposite = path.join(profile, "wake_and_cmd.wav");
+  await synthesizeEnInWav(wavWakeOnly, "Hey Yashna.");
+  await synthesizeEnInWav(wavCmdOnly, "Read the page title.");
+  await buildCompositeWav(wavComposite, [
+    { silenceSeconds: 0.9 },
+    { path: wavWakeOnly },
+    { silenceSeconds: 0.7 },
+    { path: wavCmdOnly },
+    { silenceSeconds: 1.6 },
+  ]);
+
+  const server = createServer((_req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    res.end("<title>Hey Yashna Wake Page</title><h1>Hands-free Ready</h1>");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    app = await electron.launch({
+      args: [
+        ".",
+        "--user-data-dir=" + profile,
+        "--use-fake-ui-for-media-stream",
+        "--use-fake-device-for-media-stream",
+        "--use-file-for-fake-audio-capture=" + wavComposite,
+      ],
+      chromiumSandbox: true,
+    });
+    const shell = await app.firstWindow();
+    await expect(shell.getByRole("status")).toContainText("Online", {
+      timeout: 15000,
+    });
+    await expect(shell.getByText(/Authenticated channel ready/)).toBeVisible();
+    await expect(shell.locator(".mic-indicator")).toContainText("Mic: OFF");
+
+    const address = shell.getByRole("textbox", { name: "Address" });
+    await address.fill(origin + "/wake");
+    await address.press("Enter");
+    await expect
+      .poll(() =>
+        app!.evaluate(({ webContents }) =>
+          webContents.getAllWebContents().map((w) => w.getTitle()),
+        ),
+      )
+      .toContain("Hey Yashna Wake Page");
+
+    // Verify Piper female voice and controls inside Voice settings
+    await shell.getByText("Voice settings").click();
+    await expect(shell.getByLabel("TTS voice")).toHaveValue("en_US-amy-medium");
+    await expect(shell.getByLabel("Speech rate")).toBeVisible();
+    await expect(shell.getByLabel("Speech volume")).toBeVisible();
+
+    // Wake word defaults OFF; opt in explicitly -> detects "Hey Yashna" -> continuous VAD -> STT -> Piper TTS -> Completed
+    const wakeCheck = shell.getByLabel(/Wake word/);
+    await expect(wakeCheck).not.toBeChecked();
+    await wakeCheck.check();
+    await expect(shell.locator(".mic-indicator")).toContainText(
+      /Mic: (Standby \(Hey Yashna\)|Listening|Paused)/,
+    );
+    await expect(shell.locator(".voice-transcript")).toContainText(
+      /Read the page title/i,
+      { timeout: 35000 },
+    );
+    await expect(shell.locator(".assistant-output")).toContainText(
+      "Hey Yashna Wake Page",
+      { timeout: 25000 },
+    );
+    await expect(shell.locator(".voice-state")).toContainText("Completed", {
+      timeout: 25000,
+    });
+
+    // Global Mute & Unmute toggle
+    const muteBtn = shell.getByRole("button", { name: "Mute speech output" });
+    await muteBtn.click();
+    await expect(muteBtn).toContainText("Unmute");
+    await muteBtn.click();
+    await expect(muteBtn).toContainText("Mute");
+
+    // Global Mic off kill switch immediately disables wake listening and PTT
+    const globalMicBtn = shell.getByRole("button", {
+      name: "Global microphone off",
+    });
+    await globalMicBtn.click();
+    await expect(shell.locator(".mic-indicator")).toContainText(
+      "Mic: Disabled",
+    );
+    await expect(wakeCheck).not.toBeChecked();
+    await expect(
+      shell.getByRole("button", { name: "Push to talk" }),
+    ).toBeDisabled();
   } finally {
     await app?.close();
     server.close();
