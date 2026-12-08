@@ -109,6 +109,44 @@ export interface LocalModelStatus {
   enabled: boolean;
   modelName: string | null;
 }
+export interface VoiceStatus {
+  enabled: boolean;
+  mode: "auto" | "enabled" | "disabled";
+  engine: string;
+  model_name: string;
+  model_cached: boolean;
+  download_required: boolean;
+  supported_language: "en";
+  compute_type: string;
+  max_duration_seconds: number;
+  busy?: boolean;
+  last_error?: string | null;
+}
+export interface VoiceAudioPayload {
+  audio_base64: string;
+  format: "pcm_f32le" | "pcm_s16le" | "wav";
+  sample_rate: number;
+  channels: number;
+  request_id?: string;
+}
+export interface VoiceTranscriptionResult {
+  ok: boolean;
+  request_id: string;
+  transcript: string;
+  language: "en";
+  confidence: "high" | "low" | "none";
+  uncertain: boolean;
+  clarification?: string | null;
+  model_name: string;
+  duration_ms: number;
+  audio_duration_ms: number;
+  vad_duration_ms: number;
+  avg_logprob?: number | null;
+  no_speech_prob?: number | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  persisted_audio?: false;
+}
 export interface Snapshot {
   tabs: TabState[];
   active: string;
@@ -116,6 +154,8 @@ export interface Snapshot {
   assistantReady?: boolean;
   localModel?: LocalModelStatus;
   assistant?: AssistantCommandResult | null;
+  voiceReady?: boolean;
+  voiceStatus?: VoiceStatus | null;
   storageProblem?: boolean;
   workspaceIssue?: boolean;
 }
@@ -141,6 +181,13 @@ export interface Bridge {
   ): Promise<AssistantCommandResult>;
   cancelAssistant?(commandId: string): Promise<AssistantCommandResult>;
   resetAssistant?(): Promise<void>;
+  voiceStatus?(): Promise<VoiceStatus | null>;
+  armVoiceMic?(arm: boolean): Promise<boolean>;
+  transcribeVoice?(
+    payload: VoiceAudioPayload,
+    tabId?: string,
+  ): Promise<VoiceTranscriptionResult>;
+  cancelVoice?(requestId?: string): Promise<void>;
   state(): Promise<Snapshot>;
   listen(handler: (state: Snapshot) => void): () => void;
 }

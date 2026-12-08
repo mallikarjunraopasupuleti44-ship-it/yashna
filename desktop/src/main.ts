@@ -20,7 +20,10 @@ import { startBackend } from "./backend";
 import type {
   AssistantCommandResult,
   BrowserContextSnapshot,
+  VoiceAudioPayload,
+  VoiceStatus,
 } from "./contract";
+import { ShellMicGate, VoiceClient } from "./voice-client";
 import { installDownloads } from "./download-window";
 import { Workspace } from "./workspace";
 import { lazyTab } from "./lazy-tab";
@@ -80,8 +83,23 @@ else
     let backend = "Starting",
       closing = false,
       shellReady = false,
-      assistantState: AssistantCommandResult | null = null;
+      assistantState: AssistantCommandResult | null = null,
+      voiceStatusState: VoiceStatus | null = null;
     const assistant = new AssistantClient();
+    const voice = new VoiceClient();
+    const micGate = new ShellMicGate({
+      shellUrl: pathToFileURL(shellFile).href,
+      ownerMatches: (contents) => contents === win.webContents,
+      isClosing: () => closing || !privacy.permits(profile, "ai", true),
+    });
+    session.defaultSession.setPermissionCheckHandler(
+      (webContents, permission, _requestingOrigin, details) =>
+        micGate.canCheck(webContents, permission, details),
+    );
+    session.defaultSession.setPermissionRequestHandler(
+      (webContents, permission, callback, details) =>
+        callback(micGate.canRequest(webContents, permission, details)),
+    );
     let repository: Repository | undefined;
     let storageProblem = false;
     try {
@@ -186,6 +204,8 @@ else
         assistantReady: assistant.ready,
         localModel: assistant.localModel,
         assistant: assistantState,
+        voiceReady: voice.ready,
+        voiceStatus: voiceStatusState,
         storageProblem,
         workspaceIssue,
       };
@@ -339,6 +359,47 @@ else
       assistantState = null;
       publish();
     });
+    win.webContents.ipc.handle("voice-status", async (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true)) return null;
+      const st = await voice.status();
+      voiceStatusState = st;
+      publish();
+      return st;
+    });
+    win.webContents.ipc.handle("voice-mic-arm", (e, arm: unknown) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true)) return false;
+      if (arm === true) return micGate.arm(25000);
+      micGate.disarm();
+      return true;
+    });
+    win.webContents.ipc.handle(
+      "voice-transcribe",
+      async (e, payload: unknown, tabId?: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI voice access is disabled for this session.");
+        const targetId =
+          typeof tabId === "string" && tabId ? tabId : tabs.active;
+        tabs.get(targetId);
+        return voice.transcribe(
+          payload as VoiceAudioPayload,
+          targetId,
+          "normal",
+        );
+      },
+    );
+    win.webContents.ipc.handle(
+      "voice-cancel",
+      async (e, requestId?: unknown) => {
+        trusted(e);
+        micGate.disarm();
+        await voice.cancel(
+          typeof requestId === "string" && requestId ? requestId : undefined,
+        );
+      },
+    );
     win.webContents.on("before-input-event", shortcut);
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-navigate", (e) => e.preventDefault());
@@ -472,8 +533,18 @@ else
             isClosing: () => closing,
           });
           assistant.setChannel(channel, broker);
+          voice.setChannel(channel);
+          void voice
+            .status()
+            .then((st) => {
+              voiceStatusState = st;
+              publish();
+            })
+            .catch(() => {});
         } else {
           assistant.setChannel(null, null);
+          voice.setChannel(null);
+          voiceStatusState = null;
         }
         publish();
       },
@@ -488,7 +559,9 @@ else
       closing = true;
       clearInterval(retention);
       clearTimeout(saveTimer);
+      micGate.disarm();
       assistant.dispose();
+      voice.dispose();
       const finalLayout = capture();
       library?.destroy();
       const draining = downloads.close();

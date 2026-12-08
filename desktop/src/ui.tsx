@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import type {
   Snapshot,
@@ -7,7 +7,20 @@ import type {
   TabState,
   AssistantCommandResult,
   LocalModelStatus,
+  VoiceStatus,
+  VoiceTranscriptionResult,
 } from "./contract";
+import { startMicCapture, type MicCaptureSession } from "./audio-capture";
+
+export type VoiceDisplayState =
+  | "Idle"
+  | "Listening"
+  | "Processing audio"
+  | "Understanding command"
+  | "Awaiting approval"
+  | "Executing"
+  | "Completed"
+  | "Failed";
 const isPrivate = document.body.classList.contains("private");
 const TERMINAL_STATES = new Set([
   "COMPLETED",
@@ -131,6 +144,8 @@ function Shell() {
           assistantReady={Boolean(state.assistantReady)}
           localModel={state.localModel}
           assistant={state.assistant ?? null}
+          voiceReady={Boolean(state.voiceReady)}
+          voiceStatus={state.voiceStatus ?? null}
           shellError={shellError}
         />
       ) : (
@@ -145,6 +160,8 @@ function Toolbar({
   assistantReady,
   localModel,
   assistant,
+  voiceReady,
+  voiceStatus,
   shellError,
 }: {
   state: TabState;
@@ -152,6 +169,8 @@ function Toolbar({
   assistantReady: boolean;
   localModel?: LocalModelStatus;
   assistant: AssistantCommandResult | null;
+  voiceReady: boolean;
+  voiceStatus?: VoiceStatus | null;
   shellError: string;
 }) {
   const [address, edit] = useState(""),
@@ -223,6 +242,8 @@ function Toolbar({
             assistantReady={assistantReady}
             localModel={localModel}
             assistant={assistant}
+            voiceReady={voiceReady}
+            voiceStatus={voiceStatus}
           />
         )}
         <p role="alert">{state.error || issue || shellError}</p>
@@ -236,12 +257,16 @@ function AssistantSidebar({
   assistantReady,
   localModel,
   assistant,
+  voiceReady,
+  voiceStatus,
 }: {
   tabId: string;
   backend: string;
   assistantReady: boolean;
   localModel?: LocalModelStatus;
   assistant: AssistantCommandResult | null;
+  voiceReady: boolean;
+  voiceStatus?: VoiceStatus | null;
 }) {
   const [instruction, setInstruction] = useState("");
   const [localResult, setLocalResult] = useState<AssistantCommandResult | null>(
@@ -252,6 +277,31 @@ function AssistantSidebar({
   const [decidingProposalId, setDecidingProposalId] = useState<string | null>(
     null,
   );
+  const [voicePhase, setVoicePhase] = useState<
+    "idle" | "listening" | "processing" | "awaiting_confirm" | "failed"
+  >("idle");
+  const [voiceSessionActive, setVoiceSessionActive] = useState(false);
+  const [recognizedTranscript, setRecognizedTranscript] = useState("");
+  const [voiceNote, setVoiceNote] = useState("");
+  const [voiceError, setVoiceError] = useState("");
+  const [reviewBeforeRun, setReviewBeforeRun] = useState(false);
+
+  const captureRef = useRef<MicCaptureSession | null>(null);
+  const activeVoiceReqRef = useRef<string | null>(null);
+  const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startedByHoldRef = useRef(false);
+  const suppressClickRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (holdTimerRef.current !== null) {
+        clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+      void captureRef.current?.cancel().catch(() => {});
+      captureRef.current = null;
+    };
+  }, []);
 
   const displayed = assistant ?? localResult;
   const isRunning =
@@ -263,20 +313,240 @@ function AssistantSidebar({
     decidingProposalId === displayed.proposal.proposal_id,
   );
 
-  async function runCommand(e: React.FormEvent) {
-    e.preventDefault();
-    if (!instruction.trim() || !window.yashna.runAssistant) return;
+  function resolveVoiceDisplayState(): VoiceDisplayState {
+    if (voicePhase === "listening") return "Listening";
+    if (voicePhase === "processing") return "Processing audio";
+    if (voicePhase === "awaiting_confirm") return "Awaiting approval";
+    if (voicePhase === "failed") return "Failed";
+    if (!voiceSessionActive) return "Idle";
+    if (displayed) {
+      switch (displayed.state) {
+        case "PENDING":
+        case "ROUTING":
+        case "PLANNING":
+        case "VALIDATING":
+          return "Understanding command";
+        case "AWAITING_APPROVAL":
+          return "Awaiting approval";
+        case "EXECUTING":
+          return "Executing";
+        case "COMPLETED":
+          return submitting ? "Understanding command" : "Completed";
+        case "FAILED":
+        case "REJECTED":
+        case "TIMED_OUT":
+        case "CANCELLED":
+          return submitting ? "Understanding command" : "Failed";
+      }
+    }
+    if (submitting) return "Understanding command";
+    return "Idle";
+  }
+  const voiceDisplayState = resolveVoiceDisplayState();
+
+  async function executeInstruction(text: string, fromVoice: boolean) {
+    if (!text.trim() || !window.yashna.runAssistant) return;
     setAssistantError("");
+    setVoiceError("");
+    if (fromVoice) {
+      setVoicePhase("idle");
+      setVoiceSessionActive(true);
+    } else {
+      setVoicePhase("idle");
+      setVoiceSessionActive(false);
+    }
     setSubmitting(true);
     try {
-      const res = await window.yashna.runAssistant(instruction, tabId);
+      const res = await window.yashna.runAssistant(text, tabId);
       setLocalResult(res);
     } catch (err) {
       setAssistantError(
         err instanceof Error ? err.message : "Assistant command failed.",
       );
+      if (fromVoice) setVoicePhase("failed");
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function runCommand(e: React.FormEvent) {
+    e.preventDefault();
+    const pendingConfirm = voicePhase === "awaiting_confirm";
+    await executeInstruction(instruction, pendingConfirm || voiceSessionActive);
+  }
+
+  async function handleAudioPayload(
+    payloadPromise: ReturnType<MicCaptureSession["stop"]>,
+  ) {
+    setVoicePhase("processing");
+    setVoiceSessionActive(true);
+    setVoiceError("");
+    setVoiceNote("");
+    try {
+      const payload = await payloadPromise;
+      const reqId = `voice-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      activeVoiceReqRef.current = reqId;
+      payload.request_id = reqId;
+      if (!window.yashna.transcribeVoice) {
+        throw Error("Local speech recognition bridge is unavailable.");
+      }
+      const res: VoiceTranscriptionResult = await window.yashna.transcribeVoice(
+        payload,
+        tabId,
+      );
+      activeVoiceReqRef.current = null;
+      if (!res.ok) {
+        if (res.error_code === "CANCELLED") {
+          setVoicePhase("idle");
+          setVoiceSessionActive(false);
+          return;
+        }
+        setVoiceError(
+          res.error_message || "Could not recognize clear English speech.",
+        );
+        setVoicePhase("failed");
+        return;
+      }
+
+      setRecognizedTranscript(res.transcript);
+      setInstruction(res.transcript);
+      if (res.uncertain || reviewBeforeRun) {
+        setVoiceNote(
+          res.clarification ||
+            "Review or edit the recognized transcript below, then click Run.",
+        );
+        setVoicePhase("awaiting_confirm");
+        return;
+      }
+
+      setVoiceNote(
+        `Recognized (${res.model_name || "local"}, ${res.duration_ms} ms)`,
+      );
+      await executeInstruction(res.transcript, true);
+    } catch (err) {
+      activeVoiceReqRef.current = null;
+      setVoiceError(
+        err instanceof Error ? err.message : "Voice processing failed.",
+      );
+      setVoicePhase("failed");
+    } finally {
+      captureRef.current = null;
+    }
+  }
+
+  async function beginListening() {
+    if (
+      voicePhase === "listening" ||
+      voicePhase === "processing" ||
+      !assistantReady ||
+      !voiceReady
+    )
+      return;
+    setVoiceError("");
+    setAssistantError("");
+    setVoiceNote("");
+    try {
+      const maxMs = Math.max(
+        1000,
+        Math.round((voiceStatus?.max_duration_seconds ?? 15) * 1000),
+      );
+      const session = await startMicCapture({
+        maxDurationMs: maxMs,
+        onAutoStop: (payloadPromise) => {
+          captureRef.current = null;
+          void handleAudioPayload(payloadPromise);
+        },
+        onError: (err) => {
+          captureRef.current = null;
+          setVoiceError(err.message);
+          setVoicePhase("failed");
+        },
+      });
+      captureRef.current = session;
+      setVoiceSessionActive(true);
+      setVoicePhase("listening");
+    } catch (err) {
+      setVoiceError(
+        err instanceof Error ? err.message : "Microphone capture failed.",
+      );
+      setVoicePhase("failed");
+    }
+  }
+
+  async function stopListeningAndTranscribe() {
+    const session = captureRef.current;
+    if (!session) return;
+    captureRef.current = null;
+    await handleAudioPayload(session.stop());
+  }
+
+  async function cancelVoiceFlow() {
+    if (holdTimerRef.current !== null) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    const activeSession = captureRef.current;
+    captureRef.current = null;
+    if (activeSession) {
+      await activeSession.cancel().catch(() => {});
+    }
+    const reqId = activeVoiceReqRef.current || undefined;
+    activeVoiceReqRef.current = null;
+    if (window.yashna.cancelVoice) {
+      await window.yashna.cancelVoice(reqId).catch(() => {});
+    }
+    if (isRunning && displayed?.command_id && window.yashna.cancelAssistant) {
+      const res = await window.yashna
+        .cancelAssistant(displayed.command_id)
+        .catch(() => null);
+      if (res) setLocalResult(res);
+    }
+    setVoicePhase("idle");
+    setVoiceSessionActive(false);
+    setVoiceNote("");
+    setVoiceError("");
+  }
+
+  function onMicPointerDown() {
+    if (
+      voicePhase === "listening" ||
+      voicePhase === "processing" ||
+      !assistantReady ||
+      !voiceReady
+    )
+      return;
+    startedByHoldRef.current = false;
+    suppressClickRef.current = false;
+    holdTimerRef.current = setTimeout(() => {
+      holdTimerRef.current = null;
+      startedByHoldRef.current = true;
+      void beginListening();
+    }, 260);
+  }
+
+  function onMicPointerUp() {
+    if (holdTimerRef.current !== null) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    if (startedByHoldRef.current) {
+      startedByHoldRef.current = false;
+      suppressClickRef.current = true;
+      if (captureRef.current) {
+        void stopListeningAndTranscribe();
+      }
+    }
+  }
+
+  function onMicClick() {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    if (voicePhase === "listening") {
+      void stopListeningAndTranscribe();
+    } else {
+      void beginListening();
     }
   }
 
@@ -346,6 +616,11 @@ function AssistantSidebar({
   async function resetConversation() {
     if (!window.yashna.resetAssistant) return;
     setAssistantError("");
+    setVoiceError("");
+    setVoiceNote("");
+    setRecognizedTranscript("");
+    setVoicePhase("idle");
+    setVoiceSessionActive(false);
     try {
       await window.yashna.resetAssistant();
       setInstruction("");
@@ -367,6 +642,11 @@ function AssistantSidebar({
     out?.summary_source === "local_model" ||
     Boolean(displayed?.model_name);
 
+  const showVoiceCancel =
+    voicePhase === "listening" ||
+    voicePhase === "processing" ||
+    voicePhase === "awaiting_confirm";
+
   return (
     <section aria-label="Assistant">
       <h2>Assistant</h2>
@@ -379,6 +659,69 @@ function AssistantSidebar({
             ? "Connecting channel…"
             : `Backend ${backend.toLowerCase()}`}
       </p>
+      <div className="voice-panel" aria-label="Voice controls">
+        <p className="voice-state">
+          Voice: <strong>{voiceDisplayState}</strong>
+          {voiceStatus?.model_name ? ` · ${voiceStatus.model_name}` : ""}
+        </p>
+        <div className="voice-actions">
+          <button
+            type="button"
+            className="voice-mic-btn"
+            aria-label="Push to talk"
+            aria-pressed={voicePhase === "listening"}
+            disabled={
+              !assistantReady ||
+              !voiceReady ||
+              voiceStatus?.enabled === false ||
+              voicePhase === "processing" ||
+              submitting
+            }
+            onPointerDown={onMicPointerDown}
+            onPointerUp={onMicPointerUp}
+            onClick={onMicClick}
+          >
+            {voicePhase === "listening"
+              ? "Stop & transcribe"
+              : voicePhase === "processing"
+                ? "Transcribing…"
+                : "Push to talk"}
+          </button>
+          {showVoiceCancel && (
+            <button
+              type="button"
+              aria-label="Cancel voice"
+              onClick={() => void cancelVoiceFlow()}
+            >
+              Cancel voice
+            </button>
+          )}
+        </div>
+        <label className="voice-review-toggle">
+          <input
+            type="checkbox"
+            checked={reviewBeforeRun}
+            onChange={(e) => setReviewBeforeRun(e.target.checked)}
+          />
+          <span>Review transcript before running</span>
+        </label>
+        {recognizedTranscript && (
+          <p className="voice-transcript" aria-live="polite">
+            Transcript: <span>{recognizedTranscript}</span>
+          </p>
+        )}
+        {voiceNote && <p className="voice-note">{voiceNote}</p>}
+        {voiceStatus && !voiceStatus.enabled && voiceStatus.last_error && (
+          <p className="assistant-error" data-voice-error="true">
+            {voiceStatus.last_error}
+          </p>
+        )}
+        {voiceError && (
+          <p className="assistant-error" data-voice-error="true">
+            {voiceError}
+          </p>
+        )}
+      </div>
       <form className="assistant-form" onSubmit={runCommand}>
         <input
           aria-label="Assistant command"
@@ -515,10 +858,11 @@ function AssistantOutputView({ output }: { output: Record<string, unknown> }) {
         return (
           <div key={idx} className="assistant-output-block">
             {"action" in item &&
-              item.action === "reset" &&
+              (item.action === "reset" || item.action === "cancel") &&
               "message" in item && (
                 <p>
-                  Session: <span>{String(item.message ?? "")}</span>
+                  {item.action === "cancel" ? "Task:" : "Session:"}{" "}
+                  <span>{String(item.message ?? "")}</span>
                 </p>
               )}
             {"verified" in item && "sanitized_final_url" in item && (

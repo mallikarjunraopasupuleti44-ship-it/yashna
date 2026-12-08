@@ -1,10 +1,73 @@
 import { test, expect, _electron as electron } from "@playwright/test";
+import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { once } from "node:events";
+import { promisify } from "node:util";
 import type { AddressInfo } from "node:net";
+
+const execFileAsync = promisify(execFile);
+
+async function synthesizeEnInWav(
+  wavPath: string,
+  phrase: string,
+  leadSilenceSeconds = 0,
+  trailSilenceSeconds = 0,
+) {
+  await execFileAsync("powershell", [
+    "-NoProfile",
+    "-Command",
+    `Add-Type -AssemblyName System.Runtime.WindowsRuntime;
+$null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType=WindowsRuntime];
+$m = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation\`1' } | Select-Object -First 1;
+$s = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer;
+$v = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Language -eq 'en-IN' } | Select-Object -First 1;
+if ($v) { $s.Voice = $v };
+$st = $m.MakeGenericMethod([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]).Invoke($null, @($s.SynthesizeTextToStreamAsync('${phrase.replace(/'/g, "''")}'))).GetAwaiter().GetResult();
+$r = New-Object Windows.Storage.Streams.DataReader($st.GetInputStreamAt(0));
+$null = $r.LoadAsync([uint32]$st.Size).GetAwaiter().GetResult();
+$b = New-Object byte[] $st.Size;
+$r.ReadBytes($b);
+[System.IO.File]::WriteAllBytes('${wavPath.replace(/'/g, "''")}', $b);`,
+  ]);
+  if (leadSilenceSeconds > 0 || trailSilenceSeconds > 0) {
+    const raw = await readFile(wavPath);
+    const dataIdx = raw.indexOf(Buffer.from("data"));
+    if (dataIdx > 0 && dataIdx + 8 <= raw.length) {
+      const sampleRate = raw.readUInt32LE(24) || 16000;
+      const channels = raw.readUInt16LE(22) || 1;
+      const bitsPerSample = raw.readUInt16LE(34) || 16;
+      const blockAlign = Math.max(1, channels * (bitsPerSample >> 3));
+      const dataSize = raw.readUInt32LE(dataIdx + 4);
+      const pcm = raw.subarray(
+        dataIdx + 8,
+        Math.min(raw.length, dataIdx + 8 + dataSize),
+      );
+      const leadBytes =
+        Math.round(leadSilenceSeconds * sampleRate) * blockAlign;
+      const trailBytes =
+        Math.round(trailSilenceSeconds * sampleRate) * blockAlign;
+      const totalData = leadBytes + pcm.length + trailBytes;
+      const out = Buffer.alloc(44 + totalData);
+      out.write("RIFF", 0);
+      out.writeUInt32LE(36 + totalData, 4);
+      out.write("WAVEfmt ", 8);
+      out.writeUInt32LE(16, 16);
+      out.writeUInt16LE(1, 20);
+      out.writeUInt16LE(channels, 22);
+      out.writeUInt32LE(sampleRate, 24);
+      out.writeUInt32LE(sampleRate * blockAlign, 28);
+      out.writeUInt16LE(blockAlign, 32);
+      out.writeUInt16LE(bitsPerSample, 34);
+      out.write("data", 36);
+      out.writeUInt32LE(totalData, 40);
+      pcm.copy(out, 44 + leadBytes);
+      await writeFile(wavPath, out);
+    }
+  }
+}
 
 async function pressShortcut(
   app: Awaited<ReturnType<typeof electron.launch>>,
@@ -881,6 +944,223 @@ test("assistant executes user-approved navigation, history, link activation, tab
 
     await shell.getByRole("button", { name: "Reset", exact: true }).click();
     await expect(shell.locator(".assistant-result")).toHaveCount(0);
+  } finally {
+    await app?.close();
+    server.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("voice push-to-talk captures audio via fake mic stream, transcribes offline, allows manual edit, and respects action approvals", async () => {
+  test.skip(
+    process.platform !== "win32",
+    "Windows WinRT Indian English fixture synthesis is Windows-only",
+  );
+  test.setTimeout(90000);
+  const profile = await mkdtemp(path.join(tmpdir(), "yashna-voice-e2e-"));
+  const wavTitle = path.join(profile, "read_title.wav");
+  const wavReload = path.join(profile, "reload_page.wav");
+  await synthesizeEnInWav(wavTitle, "Read the page title.", 0.7, 2.0);
+  await synthesizeEnInWav(wavReload, "Reload this page.");
+
+  const server = createServer((req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    if (req.url === "/next") {
+      res.end("<title>Second Voice Page</title><h1>Next</h1>");
+      return;
+    }
+    res.end(
+      "<title>Voice Acceptance Title</title><h1>YASHNA Voice Ready</h1><p>Offline Faster-Whisper voice test page.</p>",
+    );
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    app = await electron.launch({
+      args: [
+        ".",
+        "--user-data-dir=" + profile,
+        "--use-fake-ui-for-media-stream",
+        "--use-fake-device-for-media-stream",
+        "--use-file-for-fake-audio-capture=" + wavTitle,
+      ],
+      chromiumSandbox: true,
+    });
+    const shell = await app.firstWindow();
+    await expect(shell.getByRole("status")).toContainText("Online");
+    await expect(shell.getByText(/Authenticated channel ready/)).toBeVisible();
+    await expect(shell.locator(".voice-state")).toContainText("Idle");
+
+    const address = shell.getByRole("textbox", { name: "Address" });
+    await address.fill(origin + "/home");
+    await address.press("Enter");
+    await expect
+      .poll(() =>
+        app!.evaluate(({ webContents }) =>
+          webContents.getAllWebContents().map((w) => w.getTitle()),
+        ),
+      )
+      .toContain("Voice Acceptance Title");
+
+    // 1. Live browser Push-to-Talk via getUserMedia -> AudioContext -> IPC -> real Faster-Whisper
+    const micBtn = shell.getByRole("button", { name: "Push to talk" });
+    await micBtn.click();
+    await expect(shell.locator(".voice-state")).toContainText("Listening");
+    await shell.waitForTimeout(2600);
+    await micBtn.click();
+    await expect(shell.locator(".voice-transcript")).toContainText(
+      /Read the page title/i,
+      { timeout: 25000 },
+    );
+    await expect(shell.locator(".voice-state")).toContainText("Completed", {
+      timeout: 25000,
+    });
+    await expect(shell.locator(".assistant-output")).toContainText(
+      "Voice Acceptance Title",
+    );
+
+    // 2. Real Indian English "Reload this page." through voice IPC + Review-before-run manual edit
+    const reloadB64 = (await readFile(wavReload)).toString("base64");
+    const reloadRes = await shell.evaluate(async (b64) => {
+      return window.yashna.transcribeVoice!({
+        audio_base64: b64,
+        format: "wav",
+        sample_rate: 16000,
+        channels: 1,
+      });
+    }, reloadB64);
+    expect(reloadRes.ok).toBe(true);
+    expect(reloadRes.transcript.toLowerCase()).toContain("reload");
+    expect(reloadRes.persisted_audio).toBe(false);
+
+    // Pause for review checkbox -> Push-to-talk pauses at Awaiting approval for manual correction
+    await shell.getByLabel("Review transcript before running").check();
+    await micBtn.click();
+    await expect(shell.locator(".voice-state")).toContainText("Listening");
+    await shell.waitForTimeout(2600);
+    await micBtn.click();
+    await expect(shell.locator(".voice-state")).toContainText(
+      "Awaiting approval",
+      { timeout: 25000 },
+    );
+    await shell.getByLabel("Assistant command").fill("Reload this page");
+    await shell.getByRole("button", { name: "Run", exact: true }).click();
+    await expect(shell.locator(".assistant-proposal")).toContainText(
+      "tab.reload",
+    );
+    await shell.getByRole("button", { name: "Approve" }).click();
+    await expect(shell.locator(".voice-state")).toContainText("Completed");
+
+    // 3. Cancel voice cleans up listening cleanly without executing
+    await micBtn.click();
+    await expect(shell.locator(".voice-state")).toContainText("Listening");
+    await shell.getByRole("button", { name: "Cancel voice" }).click();
+    await expect(shell.locator(".voice-state")).toContainText("Idle");
+  } finally {
+    await app?.close();
+    server.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test("guest webpages and private browsing windows cannot access microphone or voice IPC", async () => {
+  test.setTimeout(60000);
+  const profile = await mkdtemp(path.join(tmpdir(), "yashna-voice-sec-"));
+  const server = createServer((_req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    res.end(`<!doctype html>
+      <head><title>Untrusted Media Probe</title></head>
+      <body>
+        <script>
+          window.__micProbeResult = "pending";
+          if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+            navigator.mediaDevices.getUserMedia({ audio: true })
+              .then(() => { window.__micProbeResult = "GRANTED_UNEXPECTED"; })
+              .catch((err) => { window.__micProbeResult = "DENIED:" + (err && err.name); });
+          } else {
+            window.__micProbeResult = "UNAVAILABLE";
+          }
+        </script>
+      </body>`);
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  try {
+    // Launch WITHOUT --use-fake-ui-for-media-stream to verify real Electron permission gates
+    app = await electron.launch({
+      args: [".", "--user-data-dir=" + profile],
+      chromiumSandbox: true,
+    });
+    const shell = await app.firstWindow();
+    await expect(shell.getByRole("status")).toContainText("Online");
+
+    // Shell getUserMedia fails when micGate is not armed by explicit push-to-talk click
+    const unArmedShell = await shell.evaluate(async () => {
+      try {
+        await navigator.mediaDevices.getUserMedia({ audio: true });
+        return "GRANTED_UNEXPECTED";
+      } catch (err) {
+        return "DENIED:" + (err instanceof Error ? err.name : String(err));
+      }
+    });
+    expect(unArmedShell).toMatch(/^DENIED:/);
+
+    // Load untrusted webpage attempting to grab microphone inside guest session
+    const address = shell.getByRole("textbox", { name: "Address" });
+    await address.fill(origin + "/probe");
+    await address.press("Enter");
+    await expect
+      .poll(() =>
+        app!.evaluate(async ({ webContents }) => {
+          const guest = webContents
+            .getAllWebContents()
+            .find((w) => w.getURL().includes("/probe"));
+          return guest
+            ? await guest.executeJavaScript("window.__micProbeResult")
+            : "loading";
+        }),
+      )
+      .toMatch(/^(DENIED:|UNAVAILABLE)/);
+
+    // Even if shell explicitly arms micGate, the guest webpage still cannot grab mic
+    await shell.evaluate(() => window.yashna.armVoiceMic!(true));
+    const guestAfterArm = await app.evaluate(async ({ webContents }) => {
+      const guest = webContents
+        .getAllWebContents()
+        .find((w) => w.getURL().includes("/probe"));
+      if (!guest) return "missing";
+      return await guest.executeJavaScript(
+        "navigator.mediaDevices.getUserMedia({ audio: true }).then(() => 'GRANTED_UNEXPECTED').catch((e) => 'DENIED:' + e.name)",
+      );
+    });
+    expect(guestAfterArm).toMatch(/^DENIED:/);
+    await shell.evaluate(() => window.yashna.armVoiceMic!(false));
+
+    // Private window hides voice UI and rejects voice IPC calls
+    const created = app.waitForEvent("window");
+    await shell.getByRole("button", { name: "New private window" }).click();
+    const priv = await created;
+    await expect(
+      priv.getByRole("heading", { name: "Private browsing" }),
+    ).toBeVisible();
+    await expect(
+      priv.getByRole("button", { name: "Push to talk" }),
+    ).toHaveCount(0);
+    await expect(
+      priv.evaluate(() =>
+        window.yashna.transcribeVoice!({
+          audio_base64: "AAAA",
+          format: "pcm_f32le",
+          sample_rate: 16000,
+          channels: 1,
+        }),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      priv.evaluate(() => window.yashna.armVoiceMic!(true)),
+    ).rejects.toThrow();
   } finally {
     await app?.close();
     server.close();

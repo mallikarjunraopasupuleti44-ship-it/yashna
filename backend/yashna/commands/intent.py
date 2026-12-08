@@ -80,9 +80,9 @@ _READ_TITLE_PATTERN = re.compile(
     r"(?:what\s+is\s+|what's\s+)?"
     r"(?:the\s+|this\s+|its\s+)?"
     r"(?:current\s+|active\s+)?"
-    r"(?:(?:page|tab|website|site)(?:'s|s)?\s+)?"
+    r"(?:(?:web\s*page|webpage|page|tab|website|site)(?:'s|s)?\s+)?"
     r"title"
-    r"(?:\s+(?:of|for)\s+(?:this|the|current|active)\s+(?:page|tab|website|site))?"
+    r"(?:\s+(?:of|for)\s+(?:this|the|current|active)\s+(?:web\s*page|webpage|page|tab|website|site))?"
     r"(?:\s+please)?$"
 )
 
@@ -93,9 +93,9 @@ _READ_URL_PATTERN = re.compile(
     r"(?:what\s+is\s+|what's\s+)?"
     r"(?:the\s+|this\s+|its\s+)?"
     r"(?:current\s+|active\s+|sanitized\s+)?"
-    r"(?:(?:page|tab|website|site)\s+)?"
+    r"(?:(?:web\s*page|webpage|page|tab|website|site)\s+)?"
     r"(?:url|web\s+address|website\s+address|address)"
-    r"(?:\s+(?:of|for)\s+(?:this|the|current|active)\s+(?:page|tab|website|site))?"
+    r"(?:\s+(?:of|for)\s+(?:this|the|current|active)\s+(?:web\s*page|webpage|page|tab|website|site))?"
     r"(?:\s+please)?$"
 )
 
@@ -104,8 +104,8 @@ _READ_TEXT_PATTERN = re.compile(
     r"(?:can\s+you\s+|could\s+you\s+)?"
     r"(?:get|read|show|extract)\s+"
     r"(?:the\s+|its\s+)?"
-    r"(?:visible\s+)?(?:page\s+|tab\s+|website\s+)?text"
-    r"(?:\s+(?:on|of|from)\s+(?:this|the|current)\s+(?:page|tab|website))?"
+    r"(?:visible\s+)?(?:web\s*page\s+|webpage\s+|page\s+|tab\s+|website\s+)?text"
+    r"(?:\s+(?:on|of|from)\s+(?:this|the|current)\s+(?:web\s*page|webpage|page|tab|website))?"
     r"(?:\s+please)?$"
 )
 
@@ -116,7 +116,7 @@ _READ_HEADINGS_LINKS_PATTERN = re.compile(
     r"(?:the\s+)?"
     r"(?:visible\s+|page\s+)?"
     r"(?:headings(?:\s+and\s+links)?|links(?:\s+and\s+headings)?|outline)"
-    r"(?:\s+(?:on|of|from)\s+(?:this|the|current)\s+(?:page|tab|website))?"
+    r"(?:\s+(?:on|of|from)\s+(?:this|the|current)\s+(?:web\s*page|webpage|page|tab|website))?"
     r"(?:\s+please)?$"
 )
 
@@ -134,7 +134,7 @@ _SUMMARIZE_PATTERN = re.compile(
     r"^(?:please\s+)?"
     r"(?:can\s+you\s+|could\s+you\s+)?"
     r"(?:(?:summarize|summarise|give\s+(?:me\s+)?a\s+summary\s+of)\s+"
-    r"(?:(?:this\s+|the\s+|current\s+)?(?:page|tab|website|site|content)|it|that))"
+    r"(?:(?:this\s+|the\s+|current\s+)?(?:web\s*page|webpage|page|tab|website|site|content)|it|that))"
     r"(?:\s+please)?$"
 )
 
@@ -152,10 +152,21 @@ _CANCEL_CLARIFICATION_PATTERN = re.compile(
     r"^(?:cancel|stop|never\s*mind|nevermind|forget\s+it|abort)$"
 )
 
+_CANCEL_COMMAND_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
+    r"(?:cancel|stop|abort)\s+(?:the\s+)?(?:(?:current|active)\s+)?"
+    r"(?:task|command|action|request|operation)(?:\s+please)?$"
+)
+
+_OPEN_BLANK_NEW_TAB_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
+    r"open\s+(?:a\s+)?new\s+tab(?:\s+please)?$"
+)
+
 _RELOAD_PATTERN = re.compile(
     r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
     r"(?:reload|refresh)"
-    r"(?:\s+(?:(?:this|the|current|active|selected)\s+)?(?:page|tab|site|it|that))?"
+    r"(?:\s+(?:(?:this|the|current|active|selected)\s+)?(?:web\s*page|webpage|page|tab|site|it|that))?"
     r"(?:\s+please)?$"
 )
 
@@ -328,6 +339,7 @@ class PlanResolution:
         "ambiguous",
         "unsupported",
         "conversation_reset",
+        "cancel_active",
         "needs_link_lookup",
     ]
     plan: ExecutionPlan | None = None
@@ -800,6 +812,20 @@ class IntentRecognizer:
                 source="deterministic",
             )
 
+        if _OPEN_BLANK_NEW_TAB_PATTERN.fullmatch(cleaned):
+            return PlanResolution(
+                status="ambiguous",
+                reason="Destination website is unspecified for the new tab.",
+                clarification=(
+                    "Which website should I open in the new tab? Provide its name or exact http(s) URL."
+                ),
+                clarification_kind="missing_target",
+                clarification_subject="new tab",
+                intended_capability="tab.open_new",
+                open_in_new_tab=True,
+                source="deterministic",
+            )
+
         nav_match = _NAVIGATE_PREFIX_PATTERN.fullmatch(raw_instruction.strip())
         if nav_match:
             tail = nav_match.group(1).strip().rstrip("?.!,;:")
@@ -1018,6 +1044,13 @@ class IntentRecognizer:
                 reason="Conversational context reset.",
             )
 
+        if _CANCEL_COMMAND_PATTERN.fullmatch(cleaned):
+            return PlanResolution(
+                status="cancel_active",
+                reason="Cancelled active task and cleared pending clarification.",
+                source="deterministic",
+            )
+
         blocked_reason = self._check_policy_blocks(instruction, cleaned)
         if blocked_reason is not None:
             return PlanResolution(
@@ -1232,7 +1265,8 @@ class IntentRecognizer:
         )
         return IntentResolution(
             status="unsupported"
-            if res.status in {"conversation_reset", "needs_link_lookup"}
+            if res.status
+            in {"conversation_reset", "cancel_active", "needs_link_lookup"}
             else res.status,
             capability=cap,
             reason=res.reason,

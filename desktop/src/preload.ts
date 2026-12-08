@@ -16,6 +16,11 @@ const api: Bridge = {
   cancelAssistant: (commandId) =>
     ipcRenderer.invoke("assistant-cancel", commandId),
   resetAssistant: () => ipcRenderer.invoke("assistant-reset"),
+  voiceStatus: () => ipcRenderer.invoke("voice-status"),
+  armVoiceMic: (arm) => ipcRenderer.invoke("voice-mic-arm", arm),
+  transcribeVoice: (payload, tabId) =>
+    ipcRenderer.invoke("voice-transcribe", payload, tabId),
+  cancelVoice: (requestId) => ipcRenderer.invoke("voice-cancel", requestId),
   state: () => ipcRenderer.invoke("state"),
   listen: (handler) => {
     const listener = (_event: unknown, state: Snapshot) => handler(state);

@@ -89,6 +89,13 @@ In a normal browser window, the right-hand **Assistant** sidebar connects over a
 
 The sidebar supports multi-turn clarification (for example refining a vague request across turns before providing a destination URL), **Approve** / **Reject** action confirmation, **Cancel**, and **Reset** for temporary in-memory conversation context. Arbitrary DOM clicks, form submissions, messaging, purchases, script execution, shell commands, password/cookie inspection, and private windows remain rejected. Private windows omit the Assistant controls and have no AI channel access.
 
+## Voice commands (Phase 4, milestone 1)
+
+Normal windows include local offline English push-to-talk speech recognition in the **Assistant** sidebar using Faster-Whisper (`base.en` CPU `int8` by default — zero cloud speech APIs or paid subscriptions):
+
+- **Explicit push-to-talk only**: Click **Push to talk** (or hold and release) to capture microphone audio via isolated browser Web Audio (`AudioContext`), display real-time status transitions (`Idle` → `Listening` → `Processing audio` → `Understanding command` → `Awaiting approval` → `Executing` → `Completed` / `Failed`), show the recognized transcript before execution, allow editing or toggling **Review transcript before running** prior to command routing, or cancel immediately via **Cancel voice** or speaking `"Cancel the current task."`.
+- **Privacy & boundaries**: No background or wake-word listening runs. Microphone access stays scoped exclusively to the trusted top-level normal shell chrome during an active push-to-talk gesture; website renderers and private browsing windows have zero microphone permissions or voice IPC, and raw microphone recordings are never persisted to disk (`persisted_audio: false`).
+
 ## Configuration
 
 | Variable | Default | Accepted values |
@@ -99,6 +106,13 @@ The sidebar supports multi-turn clarification (for example refining a vague requ
 | YASHNA_OLLAMA_URL | http://127.0.0.1:11434 | Loopback HTTP (`127.0.0.1` or `localhost`) |
 | YASHNA_OLLAMA_MODEL | (auto-select) | Optional local Ollama model override |
 | YASHNA_OLLAMA_TIMEOUT_MS | 20000 | 200-45000 |
+| YASHNA_STT_ENABLED | auto | auto, true, false |
+| YASHNA_STT_MODEL | base.en | `tiny.en`, `base.en`, `small.en`, `medium.en` |
+| YASHNA_STT_COMPUTE_TYPE | int8 | `int8`, `float32`, `int8_float32` |
+| YASHNA_STT_CPU_THREADS | 4 | 1–16 |
+| YASHNA_STT_MAX_SECONDS | 15 | 1–30 |
+| YASHNA_STT_TIMEOUT_MS | 20000 | 1000–45000 |
+| YASHNA_STT_ALLOW_DOWNLOAD | false | false, true (explicit consent required if not cached) |
 
 Set variables in the launching shell, for example `$env:YASHNA_PORT = "8770"`. The launcher binds IPv4 loopback. An occupied port causes startup to fail. Health reports that this process can serve an HTTP request. Future components will have independent readiness checks.
 

@@ -34,7 +34,16 @@ from .commands import (
     IntentRecognizer,
     ToolRegistry,
 )
-from .config import HOST, LocalAISettings
+from .config import HOST, LocalAISettings, VoiceSettings
+from .voice import (
+    DisabledSpeechTranscriber,
+    FasterWhisperTranscriber,
+    SpeechTranscriber,
+    VoiceAudioSubmission,
+    VoiceCancelSubmission,
+    VoiceStatus,
+    VoiceTranscriptionResult,
+)
 
 logger = logging.getLogger("yashna")
 
@@ -73,14 +82,26 @@ def _build_local_model() -> LocalModelProvider:
     )
 
 
+def _build_voice_transcriber() -> SpeechTranscriber:
+    try:
+        voice_cfg = VoiceSettings.from_env()
+    except ValueError as exc:
+        return DisabledSpeechTranscriber(str(exc))
+    if voice_cfg.mode == "disabled":
+        return DisabledSpeechTranscriber("Voice recognition disabled by configuration.")
+    return FasterWhisperTranscriber(voice_cfg)
+
+
 def create_app(
     *,
     desktop_auth: DesktopChannelAuth | None = None,
     coordinator: CommandCoordinator | None = None,
     local_model: LocalModelProvider | None = None,
+    voice_transcriber: SpeechTranscriber | None = None,
 ) -> FastAPI:
     auth = desktop_auth or DesktopChannelAuth()
     model_provider = local_model or _build_local_model()
+    active_voice = voice_transcriber or _build_voice_transcriber()
     registry = ToolRegistry()
     active_coordinator = coordinator or CommandCoordinator(
         registry=registry,
@@ -95,6 +116,7 @@ def create_app(
         try:
             yield
         finally:
+            await active_voice.shutdown()
             await active_coordinator.shutdown()
             logger.info("Backend stopped")
 
@@ -103,6 +125,7 @@ def create_app(
     app.state.desktop_auth = auth
     app.state.coordinator = active_coordinator
     app.state.local_model = model_provider
+    app.state.voice_transcriber = active_voice
 
     def require_desktop_channel(
         request: Request,
@@ -148,6 +171,32 @@ def create_app(
         _session_id: str = Depends(require_desktop_channel),
     ) -> dict[str, Any]:
         return describe_provider_status(model_provider)
+
+    @app.get("/v1/voice/status", response_model=VoiceStatus)
+    async def voice_status(
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> VoiceStatus:
+        return active_voice.status()
+
+    @app.post("/v1/voice/transcribe", response_model=VoiceTranscriptionResult)
+    async def voice_transcribe(
+        submission: VoiceAudioSubmission,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> VoiceTranscriptionResult:
+        if submission.execution_scope != "normal":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Voice commands are disabled outside the normal window.",
+            )
+        return await active_voice.transcribe(submission)
+
+    @app.post("/v1/voice/cancel")
+    async def voice_cancel(
+        payload: VoiceCancelSubmission | None = None,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        request_id = payload.request_id if payload is not None else None
+        return await active_voice.cancel(request_id)
 
     @app.get("/v1/conversation")
     async def get_conversation(

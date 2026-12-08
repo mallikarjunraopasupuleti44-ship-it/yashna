@@ -219,6 +219,7 @@ class _CommandRecord:
     execution_scope: str
     started_at: str
     started_mono: float
+    session_id: str = ""
     state: TaskState = TaskState.PENDING
     capability: str | None = None
     intent_source: str | None = None
@@ -397,6 +398,7 @@ class CommandCoordinator:
             execution_scope=normalized_sub.execution_scope,
             started_at=utc_iso_now(),
             started_mono=time.monotonic(),
+            session_id=session_id,
         )
         self._records[command_id] = record
         self._prune_old_records()
@@ -980,6 +982,43 @@ class CommandCoordinator:
                 record,
                 TaskState.COMPLETED,
                 "Conversation reset",
+                output=out,
+            )
+            return
+
+        if resolution.status == "cancel_active":
+            conv.pending_clarification = None
+            cancelled_ids: list[str] = []
+            for other_id, other in list(self._records.items()):
+                if (
+                    other_id != record.command_id
+                    and other.session_id == record.session_id
+                    and other.state not in TERMINAL_TASK_STATES
+                ):
+                    await self.cancel(other_id)
+                    cancelled_ids.append(other_id)
+            msg = (
+                f"Cancelled {len(cancelled_ids)} active task(s)."
+                if cancelled_ids
+                else "No active task was running; pending clarification cleared."
+            )
+            conv.add_turn(
+                "assistant",
+                msg,
+                command_id=record.command_id,
+                tab_id=submission.authorized_tab_id,
+                state=TaskState.COMPLETED.value,
+            )
+            out = ConversationActionOutput(
+                action="cancel",
+                conversation_id=conv.conversation_id,
+                message=msg,
+                cancelled_command_ids=cancelled_ids,
+            ).model_dump()
+            self._transition(
+                record,
+                TaskState.COMPLETED,
+                "Active task cancelled",
                 output=out,
             )
             return

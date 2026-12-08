@@ -608,13 +608,14 @@ class TabSwitchOutput(BaseModel):
 
 
 class ConversationActionOutput(BaseModel):
-    """Validated output schema for local conversation-control actions such as reset."""
+    """Validated output schema for local conversation-control actions such as reset or cancel."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    action: Literal["reset"] = "reset"
+    action: Literal["reset", "cancel"] = "reset"
     conversation_id: str
     message: str
+    cancelled_command_ids: list[str] = Field(default_factory=list)
     untrusted: Literal[False] = False
     source: Literal["assistant_session"] = "assistant_session"
 
