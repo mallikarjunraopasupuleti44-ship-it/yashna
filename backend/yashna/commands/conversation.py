@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from .models import utc_iso_now
@@ -14,6 +14,7 @@ ClarificationKind = Literal[
     "missing_destination_url",
     "ambiguous_tab",
     "ambiguous_link",
+    "ambiguous_element",
     "general",
 ]
 
@@ -44,6 +45,8 @@ class PendingClarification:
     candidates: list[dict[str, str]] = field(default_factory=list)
     document_revision: int = 0
     page_url: str = ""
+    pending_page_actions: list[dict[str, Any]] = field(default_factory=list)
+    ambiguous_action_index: int = 0
 
 
 @dataclass

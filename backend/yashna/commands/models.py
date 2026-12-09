@@ -99,6 +99,7 @@ class TaskState(StrEnum):
     AWAITING_APPROVAL = "AWAITING_APPROVAL"
     EXECUTING = "EXECUTING"
     COMPLETED = "COMPLETED"
+    UNCERTAIN = "UNCERTAIN"
     FAILED = "FAILED"
     REJECTED = "REJECTED"
     TIMED_OUT = "TIMED_OUT"
@@ -108,6 +109,7 @@ class TaskState(StrEnum):
 TERMINAL_TASK_STATES = frozenset(
     {
         TaskState.COMPLETED,
+        TaskState.UNCERTAIN,
         TaskState.FAILED,
         TaskState.REJECTED,
         TaskState.TIMED_OUT,
@@ -247,13 +249,27 @@ class PlanStep(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     step_id: str = Field(min_length=1, max_length=32)
+    action_id: str = Field(default_factory=lambda: str(uuid4()))
     capability: str = Field(min_length=3, max_length=128)
     depends_on: list[str] = Field(default_factory=list, max_length=6)
     authorized_tab_id: str = Field(min_length=1, max_length=128)
+    target_element_id: str | None = Field(default=None, max_length=128)
+    target_origin: str = Field(default="", max_length=256)
+    expected_doc_revision: int = Field(default=0, ge=0)
     execution_scope: Literal["normal"] = "normal"
     expected_output: str = Field(min_length=1, max_length=64)
     requires_approval: bool = False
     arguments: dict[str, Any] = Field(default_factory=dict)
+    preconditions: list[str] = Field(default_factory=list, max_length=12)
+    expected_postconditions: list[str] = Field(default_factory=list, max_length=12)
+    deadline_ms: int = Field(default=15000, ge=100, le=60000)
+    verification_method: str = Field(
+        default="schema_and_metadata_recheck", max_length=64
+    )
+
+    @property
+    def approved_parameters(self) -> dict[str, Any]:
+        return dict(self.arguments)
 
     @field_validator("step_id")
     @classmethod
@@ -279,6 +295,23 @@ class ExecutionPlan(BaseModel):
     steps: list[PlanStep] = Field(min_length=1, max_length=6)
 
 
+class ApprovedActionStepSummary(BaseModel):
+    """Exact bound metadata for one user-approved interactive step inside an ActionProposal."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    step_id: str = Field(min_length=1, max_length=32)
+    action_id: str = Field(min_length=1, max_length=128)
+    capability: str = Field(min_length=3, max_length=128)
+    action_label: str = Field(min_length=1, max_length=128)
+    target_element_id: str | None = Field(default=None, max_length=128)
+    target_origin: str = Field(default="", max_length=256)
+    expected_doc_revision: int = Field(default=0, ge=0)
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    expected_effect: str = Field(min_length=1, max_length=256)
+    verification_method: str = Field(default="", max_length=64)
+
+
 class ActionProposal(BaseModel):
     """Explicit single-use confirmation payload bound to exact target, revision, and deadline."""
 
@@ -296,6 +329,9 @@ class ActionProposal(BaseModel):
     destination_tab_id: str | None = Field(default=None, max_length=128)
     expected_effect: str = Field(min_length=1, max_length=256)
     parameters: dict[str, Any] = Field(default_factory=dict)
+    approved_steps: list[ApprovedActionStepSummary] = Field(
+        default_factory=list, max_length=6
+    )
     document_revision: int = Field(ge=0)
     page_url: str = Field(default="", max_length=512)
     session_id: str = Field(min_length=8, max_length=128)
@@ -607,6 +643,206 @@ class TabSwitchOutput(BaseModel):
         )
 
 
+class SelectOptionDescriptor(BaseModel):
+    """Sanitized visible option for dropdown/combobox inspection."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    value: str = Field(default="", max_length=160)
+    label: str = Field(default="", max_length=160)
+    selected: bool = False
+    disabled: bool = False
+
+    @field_validator("value", "label", mode="before")
+    @classmethod
+    def _clean_opt(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+
+
+class PageElementDescriptor(BaseModel):
+    """Structured representation of a visible webpage control bound to tab, origin, and revision."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    element_id: str = Field(min_length=3, max_length=128)
+    role: Literal[
+        "button",
+        "link",
+        "textbox",
+        "searchbox",
+        "combobox",
+        "checkbox",
+        "radio",
+    ]
+    tag: str = Field(default="", max_length=32)
+    accessible_name: str = Field(default="", max_length=160)
+    enabled: bool = True
+    visible: Literal[True] = True
+    in_viewport: bool = True
+    sensitive: bool = False
+    sensitivity_reason: str = Field(default="", max_length=64)
+    checked: bool | None = None
+    value_preview: str = Field(default="", max_length=160)
+    has_value: bool = False
+    selected_option: str = Field(default="", max_length=160)
+    options: list[SelectOptionDescriptor] = Field(default_factory=list, max_length=40)
+    heading_context: str = Field(default="", max_length=160)
+
+    @field_validator(
+        "accessible_name",
+        "sensitivity_reason",
+        "value_preview",
+        "selected_option",
+        "heading_context",
+        mode="before",
+    )
+    @classmethod
+    def _clean_fields(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+
+
+class PageStructureOutput(BaseModel):
+    """Structured untrusted representation of an authorized webpage for planning."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tab_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(default="", max_length=256)
+    sanitized_url: str = Field(default="", max_length=512)
+    origin: str = Field(default="", max_length=256)
+    document_revision: int = Field(default=0, ge=0)
+    loading: bool = False
+    adapter_id: str = Field(default="generic_web", max_length=64)
+    adapter_version: str = Field(default="1.0.0", max_length=32)
+    page_state: str = Field(default="interactive_page", max_length=64)
+    login_state: str = Field(default="unknown", max_length=32)
+    blocked_reason: str | None = Field(default=None, max_length=256)
+    visible_alert_text: str = Field(default="", max_length=512)
+    landmarks: list[str] = Field(default_factory=list, max_length=16)
+    headings: list[PageHeading] = Field(default_factory=list, max_length=25)
+    elements: list[PageElementDescriptor] = Field(default_factory=list, max_length=60)
+    inspect_latency_ms: int = Field(default=0, ge=0)
+    untrusted: Literal[True] = True
+    source: Literal["normal_browser_tab"] = "normal_browser_tab"
+
+    @field_validator("title", "visible_alert_text", "origin", mode="before")
+    @classmethod
+    def _clean_page_text(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 512)
+
+    @field_validator("sanitized_url", mode="before")
+    @classmethod
+    def _clean_url(cls, value: Any) -> str:
+        return sanitize_http_url(
+            value if isinstance(value, str) else "", allow_blank=True
+        )
+
+
+class ActionVerificationReport(BaseModel):
+    """Structured precondition/postcondition audit outcome for a step."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    method: str = Field(default="metadata_recheck", max_length=64)
+    preconditions_met: bool = True
+    postconditions_met: bool = True
+    verified: bool = True
+    uncertain: bool = False
+    detail: str = Field(default="", max_length=256)
+    verify_latency_ms: int = Field(default=0, ge=0)
+
+
+class PageActionOutput(BaseModel):
+    """Validated verified outcome for controlled webpage DOM/UI interactions."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tab_id: str = Field(min_length=1, max_length=128)
+    action: Literal[
+        "click",
+        "focus",
+        "type",
+        "clear",
+        "select_option",
+        "toggle_checkbox",
+        "scroll",
+    ]
+    element_id: str | None = Field(default=None, max_length=128)
+    element_role: str = Field(default="", max_length=32)
+    element_name: str = Field(default="", max_length=160)
+    origin: str = Field(default="", max_length=256)
+    document_revision: int = Field(default=0, ge=0)
+    value_preview: str = Field(default="", max_length=160)
+    checked: bool | None = None
+    selected_option: str = Field(default="", max_length=160)
+    scroll_y: int = Field(default=0, ge=0)
+    verified: bool = True
+    uncertain: bool = False
+    uncertain_reason: str | None = Field(default=None, max_length=256)
+    observed_detail: str = Field(default="", max_length=256)
+    post_text_preview: str = Field(default="", max_length=600)
+    adapter_id: str = Field(default="generic_web", max_length=64)
+    untrusted: Literal[True] = True
+    source: Literal["normal_browser_tab"] = "normal_browser_tab"
+
+    @field_validator(
+        "element_name",
+        "origin",
+        "value_preview",
+        "selected_option",
+        "observed_detail",
+        mode="before",
+    )
+    @classmethod
+    def _clean_single(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 256)
+
+    @field_validator("post_text_preview", mode="before")
+    @classmethod
+    def _clean_post(cls, value: Any) -> str:
+        return sanitize_untrusted_text(value if isinstance(value, str) else "", 600)
+
+
+class PageWaitOutput(BaseModel):
+    """Validated outcome from bounded dynamic DOM wait condition polling."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tab_id: str = Field(min_length=1, max_length=128)
+    query: str = Field(default="", max_length=160)
+    target_role: str = Field(default="", max_length=32)
+    origin: str = Field(default="", max_length=256)
+    document_revision: int = Field(default=0, ge=0)
+    found: bool = True
+    matched_element_id: str | None = Field(default=None, max_length=128)
+    matched_label: str = Field(default="", max_length=160)
+    waited_ms: int = Field(default=0, ge=0)
+    verified: Literal[True] = True
+    observed_detail: str = Field(default="", max_length=256)
+    untrusted: Literal[True] = True
+    source: Literal["normal_browser_tab"] = "normal_browser_tab"
+
+    @field_validator(
+        "query", "origin", "matched_label", "observed_detail", mode="before"
+    )
+    @classmethod
+    def _clean_wait(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 256)
+
+
+class ExecutionMetrics(BaseModel):
+    """Timing breakdown across understand, inspect, plan, execute, and verify stages."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    inspect_latency_ms: int = Field(default=0, ge=0)
+    resolution_latency_ms: int = Field(default=0, ge=0)
+    planning_latency_ms: int = Field(default=0, ge=0)
+    execution_latency_ms: int = Field(default=0, ge=0)
+    verification_latency_ms: int = Field(default=0, ge=0)
+    total_latency_ms: int = Field(default=0, ge=0)
+
+
 class ConversationActionOutput(BaseModel):
     """Validated output schema for local conversation-control actions such as reset or cancel."""
 
@@ -645,11 +881,20 @@ class PlanStepResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     step_id: str
+    action_id: str = ""
     capability: str
     depends_on: list[str] = Field(default_factory=list)
+    target_element_id: str | None = None
+    target_origin: str = ""
+    expected_doc_revision: int = 0
+    preconditions: list[str] = Field(default_factory=list)
+    expected_postconditions: list[str] = Field(default_factory=list)
+    verification_method: str = ""
     expected_output: str
     requires_approval: bool = False
     state: TaskState = TaskState.PENDING
+    outcome_status: Literal["pending", "verified", "failed", "uncertain"] = "pending"
+    verification: ActionVerificationReport | None = None
     duration_ms: int | None = None
     output: dict[str, Any] | None = None
     error: CommandError | None = None
@@ -663,6 +908,15 @@ class CommandResult(BaseModel):
     command_id: str
     conversation_id: str | None = None
     state: TaskState
+    outcome_status: Literal[
+        "pending",
+        "verified",
+        "failed",
+        "uncertain",
+        "rejected",
+        "cancelled",
+        "timed_out",
+    ] = "pending"
     capability: str | None = None
     intent_source: Literal["deterministic", "local_model", "explicit"] | None = None
     interpretation: str | None = None
@@ -676,6 +930,7 @@ class CommandResult(BaseModel):
     output: dict[str, Any] | None = None
     error: CommandError | None = None
     clarification: str | None = None
+    metrics: ExecutionMetrics | None = None
     started_at: str
     finished_at: str | None = None
     duration_ms: int | None = None

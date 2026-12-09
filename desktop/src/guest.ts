@@ -12,6 +12,302 @@ export interface VerifiedNavigationResult {
   errorMessage?: string;
 }
 
+export interface RawInspectedElement {
+  refKey: string;
+  role:
+    | "button"
+    | "link"
+    | "textbox"
+    | "searchbox"
+    | "combobox"
+    | "checkbox"
+    | "radio";
+  tag: string;
+  accessibleName: string;
+  enabled: boolean;
+  inViewport: boolean;
+  sensitive: boolean;
+  sensitivityReason: string;
+  checked: boolean | null;
+  valuePreview: string;
+  hasValue: boolean;
+  selectedOption: string;
+  options: {
+    value: string;
+    label: string;
+    selected: boolean;
+    disabled: boolean;
+  }[];
+  headingContext: string;
+}
+
+export interface DomInspectResult<TSession = Session> {
+  session: TSession;
+  title: string;
+  url: string;
+  origin: string;
+  docRevision: number;
+  loading: boolean;
+  epoch: string;
+  landmarks: string[];
+  headings: { level: number; text: string }[];
+  visibleAlertText: string;
+  elements: RawInspectedElement[];
+}
+
+export interface DomInteractionRequest {
+  action:
+    "click" | "focus" | "type" | "clear" | "select_option" | "toggle_checkbox";
+  refKey: string;
+  epoch: string;
+  expectedOrigin: string;
+  expectedRole: string;
+  expectedName: string;
+  text?: string;
+  clearFirst?: boolean;
+  optionValue?: string;
+  optionLabel?: string;
+  targetChecked?: boolean | null;
+}
+
+export interface DomInteractionResult {
+  ok: boolean;
+  uncertain?: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  docRevision: number;
+  origin: string;
+  valuePreview?: string;
+  checked?: boolean | null;
+  selectedOption?: string;
+  scrollY?: number;
+  postTextPreview?: string;
+  observedDetail?: string;
+}
+
+export interface DomWaitResult {
+  ok: boolean;
+  found: boolean;
+  waitedMs: number;
+  epoch: string;
+  origin: string;
+  docRevision: number;
+  matchedRefKey?: string;
+  matchedRole?: string;
+  matchedLabel?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+const YASHNA_ISOLATED_WORLD_ID = 9001;
+
+// Audited, fixed WAI-ARIA + visible control inspection routine executed strictly
+// inside Chromium Isolated World 9001 (inaccessible to untrusted page main-world JS).
+function buildIsolatedInspectScript(epochToken: string): string {
+  return `(() => {
+    const EPOCH = ${JSON.stringify(epochToken)};
+    const store = (globalThis.__yashnaDomStore = {
+      epoch: EPOCH,
+      refs: new Map(),
+      counter: 0,
+    });
+    const SENSITIVE_RE = /\\b(?:password|passwd|passcode|pin|otp|one.?time|2fa|mfa|totp|verification\\s*code|secret|token|api.?key|cookie|cvv|cvc|card.?number|credit.?card|debit|iban|routing|ssn|tax.?id|payment|billing|bank)\\b/i;
+    const SENSITIVE_AC_RE = /\\b(?:current-password|new-password|one-time-code|cc-)\\b/i;
+    const isHidden = (el) => {
+      if (!el || el.nodeType !== 1) return true;
+      const tag = el.tagName;
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") return true;
+      if (tag === "INPUT" && (el.type || "").toLowerCase() === "hidden") return true;
+      if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") return true;
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        if (cur.hasAttribute("hidden") || cur.getAttribute("aria-hidden") === "true") return true;
+        const st = getComputedStyle(cur);
+        if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return true;
+        cur = cur.parentElement;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width < 2 || rect.height < 2;
+    };
+    const isDisabled = (el) => Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+    const getAccessibleName = (el) => {
+      const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+      if (ariaLabel) return ariaLabel;
+      const labelledBy = (el.getAttribute("aria-labelledby") || "").trim();
+      if (labelledBy) {
+        const parts = labelledBy.split(/\\s+/).map((id) => document.getElementById(id)?.innerText?.trim() || "").filter(Boolean);
+        if (parts.length) return parts.join(" ");
+      }
+      if (el.id) {
+        try {
+          const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+          const lblText = (lbl?.innerText || "").trim();
+          if (lblText) return lblText;
+        } catch {}
+      }
+      const wrapLabel = el.closest("label");
+      if (wrapLabel) {
+        const cloned = wrapLabel.cloneNode(true);
+        cloned.querySelectorAll("input,select,textarea,button").forEach((n) => n.remove());
+        const t = (cloned.textContent || "").trim();
+        if (t) return t;
+      }
+      if (el.tagName === "INPUT") {
+        const t = (el.type || "text").toLowerCase();
+        if (t === "button" || t === "submit" || t === "reset") {
+          return (el.value || el.getAttribute("title") || "").trim();
+        }
+        return (el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "").trim();
+      }
+      if (el.tagName === "TEXTAREA" || el.tagName === "SELECT") {
+        return (el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "").trim();
+      }
+      return (el.innerText || el.textContent || el.getAttribute("title") || "").replace(/\\s+/g, " ").trim();
+    };
+    const classifyRole = (el) => {
+      const ar = (el.getAttribute("role") || "").toLowerCase();
+      const tag = el.tagName;
+      if (ar === "searchbox") return "searchbox";
+      if (ar === "textbox") return "textbox";
+      if (ar === "combobox") return "combobox";
+      if (ar === "checkbox") return "checkbox";
+      if (ar === "radio") return "radio";
+      if (ar === "link" || (tag === "A" && el.hasAttribute("href"))) return "link";
+      if (ar === "button" || tag === "BUTTON") return "button";
+      if (tag === "SELECT") return "combobox";
+      if (tag === "TEXTAREA") return "textbox";
+      if (tag === "INPUT") {
+        const t = (el.type || "text").toLowerCase();
+        if (t === "checkbox") return "checkbox";
+        if (t === "radio") return "radio";
+        if (t === "search") return "searchbox";
+        if (t === "button" || t === "submit" || t === "reset") return "button";
+        return "textbox";
+      }
+      return null;
+    };
+    const classifySensitive = (el, accessibleName) => {
+      const tag = el.tagName;
+      const type = tag === "INPUT" ? (el.type || "text").toLowerCase() : "";
+      if (type === "password") return "password";
+      const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+      if (SENSITIVE_AC_RE.test(ac)) return ac.includes("password") ? "password" : (ac.includes("one-time") ? "otp" : "payment");
+      const probe = [accessibleName, el.getAttribute("name") || "", el.id || "", el.getAttribute("placeholder") || ""].join(" ");
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+        if (SENSITIVE_RE.test(probe)) {
+          if (/pass/i.test(probe)) return "password";
+          if (/otp|2fa|mfa|totp|pin|verification/i.test(probe)) return "otp";
+          if (/card|cvv|cvc|iban|payment|billing|bank|ssn|tax/i.test(probe)) return "payment";
+          return "credential_or_secret";
+        }
+      }
+      return "";
+    };
+    const nearestHeading = (el) => {
+      const allH = Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6")).filter((h) => !isHidden(h));
+      let best = "";
+      for (const h of allH) {
+        if (h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) {
+          best = (h.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 120);
+        }
+      }
+      return best;
+    };
+    const headings = [];
+    for (const h of document.querySelectorAll("h1,h2,h3,h4,h5,h6")) {
+      if (headings.length >= 25) break;
+      if (isHidden(h)) continue;
+      const t = (h.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 160);
+      if (t) headings.push({ level: Number(h.tagName.slice(1)), text: t });
+    }
+    const landmarks = [];
+    for (const lm of document.querySelectorAll("header,nav,main,aside,footer,section[aria-label],[role='banner'],[role='navigation'],[role='main'],[role='search']")) {
+      if (landmarks.length >= 16) break;
+      if (isHidden(lm)) continue;
+      const lbl = (lm.getAttribute("aria-label") || lm.getAttribute("role") || lm.tagName.toLowerCase()).trim().slice(0, 60);
+      if (lbl && !landmarks.includes(lbl)) landmarks.push(lbl);
+    }
+    const alertParts = [];
+    for (const n of document.querySelectorAll('[role="alert"],[role="status"],.alert,.error,.status,[data-page-state]')) {
+      if (isHidden(n)) continue;
+      const t = (n.innerText || n.textContent || "").replace(/\\s+/g, " ").trim();
+      if (t && alertParts.join(" ").length < 480) alertParts.push(t.slice(0, 160));
+    }
+    const visibleAlertText = (alertParts.join(" ") || (document.body?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 320)).slice(0, 500);
+
+    const selectors = 'button,[role="button"],input,textarea,select,[role="combobox"],[role="searchbox"],[role="checkbox"],[role="radio"],a[href],[role="link"]';
+    const seen = new Set();
+    const elements = [];
+    for (const el of document.querySelectorAll(selectors)) {
+      if (elements.length >= 60) break;
+      if (seen.has(el) || isHidden(el)) continue;
+      const role = classifyRole(el);
+      if (!role) continue;
+      if (role === "link" && el.tagName === "A" && !/^https?:\\/\\//i.test(el.href || "")) continue;
+      seen.add(el);
+      const rect = el.getBoundingClientRect();
+      const inViewport = rect.bottom >= 0 && rect.right >= 0 && rect.top <= window.innerHeight && rect.left <= window.innerWidth;
+      const accessibleName = getAccessibleName(el).slice(0, 160);
+      const sensReason = classifySensitive(el, accessibleName);
+      const sensitive = Boolean(sensReason);
+      const refKey = "ref_" + (++store.counter);
+      store.refs.set(refKey, el);
+
+      let valuePreview = "";
+      let hasValue = false;
+      let checked = null;
+      let selectedOption = "";
+      const options = [];
+
+      if (role === "checkbox" || role === "radio") {
+        checked = el.tagName === "INPUT" ? Boolean(el.checked) : el.getAttribute("aria-checked") === "true";
+      } else if (el.tagName === "SELECT") {
+        const selIdx = el.selectedIndex;
+        const optList = Array.from(el.options || []);
+        for (const opt of optList.slice(0, 40)) {
+          options.push({
+            value: String(opt.value || "").slice(0, 160),
+            label: String(opt.textContent || opt.label || "").trim().slice(0, 160),
+            selected: Boolean(opt.selected),
+            disabled: Boolean(opt.disabled),
+          });
+        }
+        if (selIdx >= 0 && optList[selIdx]) {
+          selectedOption = String(optList[selIdx].textContent || optList[selIdx].value || "").trim().slice(0, 160);
+        }
+      } else if (role === "textbox" || role === "searchbox") {
+        const rawVal = typeof el.value === "string" ? el.value : "";
+        hasValue = rawVal.length > 0;
+        valuePreview = sensitive ? "" : rawVal.slice(0, 160);
+      }
+
+      elements.push({
+        refKey,
+        role,
+        tag: el.tagName.toLowerCase(),
+        accessibleName,
+        enabled: !isDisabled(el),
+        inViewport,
+        sensitive,
+        sensitivityReason: sensReason,
+        checked,
+        valuePreview,
+        hasValue,
+        selectedOption,
+        options,
+        headingContext: nearestHeading(el),
+      });
+    }
+    return {
+      origin: window.location.origin === "null" ? "" : window.location.origin,
+      landmarks,
+      headings,
+      visibleAlertText,
+      elements,
+    };
+  })()`;
+}
+
 // Fixed parameterless read-only DOM inspector executed only inside the sandboxed
 // guest renderer. Excludes form inputs, passwords, hidden elements, cookies, and storage.
 const SAFE_READ_ONLY_INSPECT_SCRIPT = `(() => {
@@ -472,6 +768,663 @@ export function createGuest(
         text: typeof raw?.text === "string" ? raw.text : "",
         headings: Array.isArray(raw?.headings) ? raw.headings : [],
         links: Array.isArray(raw?.links) ? raw.links : [],
+      };
+    },
+    async inspectPageDom(expectedSession: Session, epoch: string) {
+      assertAuthorized(expectedSession);
+      const url = page.getURL();
+      const title = page.getTitle();
+      const loading = page.isLoadingMainFrame();
+      if (!url || url === "about:blank") {
+        return {
+          session: page.session,
+          title,
+          url,
+          origin: "",
+          docRevision,
+          loading,
+          epoch,
+          landmarks: [],
+          headings: [],
+          visibleAlertText: "",
+          elements: [],
+        };
+      }
+      const raw = (await page.executeJavaScriptInIsolatedWorld(
+        YASHNA_ISOLATED_WORLD_ID,
+        [{ code: buildIsolatedInspectScript(epoch) }],
+      )) as {
+        origin?: string;
+        landmarks?: string[];
+        headings?: { level: number; text: string }[];
+        visibleAlertText?: string;
+        elements?: RawInspectedElement[];
+      };
+      assertAuthorized(expectedSession);
+      return {
+        session: page.session,
+        title,
+        url,
+        origin: typeof raw?.origin === "string" ? raw.origin : "",
+        docRevision,
+        loading: page.isLoadingMainFrame(),
+        epoch,
+        landmarks: Array.isArray(raw?.landmarks) ? raw.landmarks : [],
+        headings: Array.isArray(raw?.headings) ? raw.headings : [],
+        visibleAlertText:
+          typeof raw?.visibleAlertText === "string" ? raw.visibleAlertText : "",
+        elements: Array.isArray(raw?.elements) ? raw.elements : [],
+      };
+    },
+    async performElementAction(
+      expectedSession: Session,
+      req: DomInteractionRequest,
+    ): Promise<DomInteractionResult> {
+      assertAuthorized(expectedSession);
+      const curUrl = page.getURL();
+      const startRev = docRevision;
+      const curOrigin =
+        curUrl && curUrl !== "about:blank" ? new URL(curUrl).origin : "";
+      if (req.expectedOrigin && curOrigin !== req.expectedOrigin) {
+        return {
+          ok: false,
+          errorCode: "ORIGIN_MISMATCH",
+          errorMessage: "Webpage origin changed before action execution.",
+          docRevision: startRev,
+          origin: curOrigin,
+        };
+      }
+
+      const prepCode = `(() => {
+        const req = ${JSON.stringify(req)};
+        const store = globalThis.__yashnaDomStore;
+        if (!store || store.epoch !== req.epoch) {
+          return { ok: false, errorCode: "STALE_ELEMENT", errorMessage: "Page element snapshot expired or reloaded." };
+        }
+        const el = store.refs.get(req.refKey);
+        if (!el || !el.isConnected) {
+          return { ok: false, errorCode: "STALE_ELEMENT", errorMessage: "Approved webpage element disappeared or detached." };
+        }
+        if (window.location.origin !== req.expectedOrigin && req.expectedOrigin) {
+          return { ok: false, errorCode: "ORIGIN_MISMATCH", errorMessage: "Origin mismatch inside document." };
+        }
+        const SENSITIVE_RE = /\\b(?:password|passwd|passcode|pin|otp|one.?time|2fa|mfa|totp|verification\\s*code|secret|token|api.?key|cookie|cvv|cvc|card.?number|credit.?card|debit|iban|routing|ssn|tax.?id|payment|billing|bank)\\b/i;
+        const typeAttr = (el.getAttribute("type") || "").toLowerCase();
+        const acAttr = (el.getAttribute("autocomplete") || "").toLowerCase();
+        const probe = [req.expectedName || "", el.getAttribute("aria-label") || "", el.getAttribute("name") || "", el.id || "", el.getAttribute("placeholder") || ""].join(" ");
+        if (typeAttr === "password" || /\\b(?:current-password|new-password|one-time-code|cc-)\\b/.test(acAttr) || (el.tagName !== "BUTTON" && SENSITIVE_RE.test(probe))) {
+          return { ok: false, errorCode: "SENSITIVE_FIELD_BLOCKED", errorMessage: "Interaction with sensitive credential, OTP, or payment field is blocked." };
+        }
+        if (Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true" || el.readOnly) {
+          if (req.action === "type" || req.action === "clear" || req.action === "select_option" || el.disabled || el.getAttribute("aria-disabled") === "true") {
+            return { ok: false, errorCode: "ELEMENT_DISABLED", errorMessage: "Approved element is disabled or read-only." };
+          }
+        }
+        if (req.action === "click") {
+          const btnText = (el.innerText || el.value || req.expectedName || "").trim();
+          const BLOCKED_BTN_RE = /\\b(?:submit|pay\\s*now|buy\\s*now|purchase|checkout|place\\s*order|confirm\\s*payment|send\\s*message|send\\s*email|transfer|wire|delete\\s*account|close\\s*account)\\b/i;
+          const form = el.closest("form");
+          const isPostSubmit = form && (form.getAttribute("method") || "get").toLowerCase() === "post" && (el.type || "").toLowerCase() === "submit";
+          if (BLOCKED_BTN_RE.test(btnText) || isPostSubmit) {
+            return { ok: false, errorCode: "CAPABILITY_NOT_ALLOWED", errorMessage: "Blocked submit, payment, messaging, or destructive button click." };
+          }
+        }
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          const st = getComputedStyle(cur);
+          if (cur.hasAttribute("hidden") || cur.getAttribute("aria-hidden") === "true" || st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) {
+            return { ok: false, errorCode: "STALE_ELEMENT", errorMessage: "Approved element is no longer visible." };
+          }
+          cur = cur.parentElement;
+        }
+        el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 1 || rect.height < 1 || window.innerWidth <= 0 || window.innerHeight <= 0) {
+          return { ok: false, errorCode: "ELEMENT_NOT_VISIBLE", errorMessage: "Approved element has no visible viewport bounds." };
+        }
+        const x = Math.max(1, Math.min(window.innerWidth - 2, Math.round(rect.left + rect.width / 2)));
+        const y = Math.max(1, Math.min(window.innerHeight - 2, Math.round(rect.top + rect.height / 2)));
+        const hit = document.elementFromPoint(x, y);
+        const insideEl = hit && (hit === el || el.contains(hit) || (el.labels && Array.from(el.labels).some((l) => l === hit || l.contains(hit))));
+        if (!insideEl) {
+          return { ok: false, errorCode: "ELEMENT_OBSCURED", errorMessage: "Approved element is covered by an overlapping overlay or deceptive element." };
+        }
+        const beforeText = (document.body?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 600);
+        if (req.action === "focus") {
+          el.focus({ preventScroll: true });
+          return {
+            ok: true,
+            focused: document.activeElement === el,
+            x,
+            y,
+            beforeText,
+          };
+        }
+        if (req.action === "type") {
+          el.focus({ preventScroll: true });
+          if (req.clearFirst && typeof el.value === "string" && el.value.length > 0) {
+            const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter) setter.call(el, "");
+            else el.value = "";
+            el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+          }
+          return { ok: true, x, y, beforeText };
+        }
+        if (req.action === "clear") {
+          el.focus({ preventScroll: true });
+          if (typeof el.select === "function") el.select();
+          const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+          if (setter) setter.call(el, "");
+          else el.value = "";
+          el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return { ok: true, x, y, beforeText };
+        }
+        if (req.action === "select_option") {
+          if (el.tagName !== "SELECT") {
+            return { ok: false, errorCode: "INVALID_ELEMENT_TYPE", errorMessage: "Target element is not a dropdown select." };
+          }
+          const qVal = (req.optionValue || "").toLowerCase();
+          const qLbl = (req.optionLabel || "").toLowerCase();
+          const opts = Array.from(el.options || []);
+          const targetOpt = opts.find((o) => !o.disabled && ((qVal && o.value.toLowerCase() === qVal) || (qLbl && (o.textContent || o.label || "").trim().toLowerCase() === qLbl)))
+            || opts.find((o) => !o.disabled && ((qLbl && (o.textContent || o.label || "").trim().toLowerCase().includes(qLbl)) || (qVal && o.value.toLowerCase().includes(qVal))));
+          if (!targetOpt) {
+            return { ok: false, errorCode: "OPTION_NOT_FOUND", errorMessage: "Requested dropdown option was not found or is disabled." };
+          }
+          el.focus({ preventScroll: true });
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+          if (setter) setter.call(el, targetOpt.value);
+          else el.value = targetOpt.value;
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          const chosenLbl = (el.selectedOptions?.[0]?.textContent || targetOpt.value || "").trim();
+          return {
+            ok: true,
+            x,
+            y,
+            beforeText,
+            selectedValue: String(el.value || ""),
+            selectedLabel: chosenLbl.slice(0, 160),
+          };
+        }
+        if (req.action === "toggle_checkbox") {
+          const alreadyMatches = typeof req.targetChecked === "boolean" && Boolean(el.checked) === req.targetChecked;
+          return {
+            ok: true,
+            x,
+            y,
+            beforeText,
+            beforeChecked: Boolean(el.checked),
+            skipClick: alreadyMatches,
+          };
+        }
+        return { ok: true, x, y, beforeText };
+      })()`;
+
+      const prep = (await page.executeJavaScriptInIsolatedWorld(
+        YASHNA_ISOLATED_WORLD_ID,
+        [{ code: prepCode }],
+      )) as {
+        ok: boolean;
+        errorCode?: string;
+        errorMessage?: string;
+        focused?: boolean;
+        x?: number;
+        y?: number;
+        beforeText?: string;
+        selectedValue?: string;
+        selectedLabel?: string;
+        beforeChecked?: boolean;
+        skipClick?: boolean;
+      };
+
+      if (!prep || !prep.ok) {
+        return {
+          ok: false,
+          errorCode: prep?.errorCode || "ELEMENT_UNAVAILABLE",
+          errorMessage:
+            prep?.errorMessage || "Approved element could not be prepared.",
+          docRevision,
+          origin: curOrigin,
+        };
+      }
+
+      const x = Math.round(prep.x ?? 10);
+      const y = Math.round(prep.y ?? 10);
+
+      try {
+        if (
+          req.action === "click" ||
+          (req.action === "toggle_checkbox" && !prep.skipClick)
+        ) {
+          page.focus();
+          page.sendInputEvent({ type: "mouseMove", x, y });
+          page.sendInputEvent({
+            type: "mouseDown",
+            x,
+            y,
+            button: "left",
+            clickCount: 1,
+          });
+          page.sendInputEvent({
+            type: "mouseUp",
+            x,
+            y,
+            button: "left",
+            clickCount: 1,
+          });
+          await new Promise((r) => setTimeout(r, 140));
+          const loadWaitDeadline = Date.now() + 2500;
+          while (
+            !disposed &&
+            !page.isDestroyed() &&
+            !page.isCrashed() &&
+            page.isLoadingMainFrame() &&
+            Date.now() < loadWaitDeadline
+          ) {
+            await new Promise((r) => setTimeout(r, 60));
+          }
+        } else if (req.action === "type") {
+          page.focus();
+          page.sendInputEvent({ type: "mouseMove", x, y });
+          page.sendInputEvent({
+            type: "mouseDown",
+            x,
+            y,
+            button: "left",
+            clickCount: 1,
+          });
+          page.sendInputEvent({
+            type: "mouseUp",
+            x,
+            y,
+            button: "left",
+            clickCount: 1,
+          });
+          await page.executeJavaScriptInIsolatedWorld(
+            YASHNA_ISOLATED_WORLD_ID,
+            [
+              {
+                code: `(() => {
+                  const el = globalThis.__yashnaDomStore?.refs?.get(${JSON.stringify(req.refKey)});
+                  if (el && el.isConnected) el.focus({ preventScroll: true });
+                })()`,
+              },
+            ],
+          );
+          await page.insertText(String(req.text || ""));
+          await new Promise((r) => setTimeout(r, 40));
+        } else if (req.action === "focus") {
+          page.focus();
+        }
+      } catch {
+        return {
+          ok: false,
+          uncertain: true,
+          errorCode: "UNCERTAIN_OUTCOME",
+          errorMessage:
+            "Chromium interaction interrupted after dispatch; webpage outcome is uncertain.",
+          docRevision,
+          origin: page.isDestroyed()
+            ? curOrigin
+            : new URL(page.getURL()).origin,
+        };
+      }
+
+      if (disposed || page.isDestroyed() || page.isCrashed()) {
+        return {
+          ok: false,
+          uncertain: true,
+          errorCode: "UNCERTAIN_OUTCOME",
+          errorMessage:
+            "Tab closed or renderer stopped after action dispatch; outcome is uncertain.",
+          docRevision,
+          origin: curOrigin,
+        };
+      }
+
+      const afterUrl = page.getURL();
+      if (!afterUrl || afterUrl === "about:blank") {
+        return {
+          ok: false,
+          uncertain: true,
+          errorCode: "UNCERTAIN_OUTCOME",
+          errorMessage:
+            "Webpage became blank after interaction; outcome uncertain.",
+          docRevision,
+          origin: curOrigin,
+        };
+      }
+      const afterOrigin = new URL(afterUrl).origin;
+      if (
+        req.expectedOrigin &&
+        afterOrigin !== req.expectedOrigin &&
+        req.action !== "click"
+      ) {
+        return {
+          ok: false,
+          uncertain: true,
+          errorCode: "UNCERTAIN_OUTCOME",
+          errorMessage:
+            "Unexpected cross-origin navigation occurred during interaction.",
+          docRevision,
+          origin: afterOrigin,
+        };
+      }
+
+      const verifyCode = `(() => {
+        const req = ${JSON.stringify(req)};
+        const store = globalThis.__yashnaDomStore;
+        const el = store?.refs?.get(req.refKey);
+        const bodyText = (document.body?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 600);
+        if (!el || !el.isConnected) {
+          return { connected: false, bodyText };
+        }
+        return {
+          connected: true,
+          activeMatches: document.activeElement === el,
+          value: typeof el.value === "string" ? el.value : "",
+          checked: typeof el.checked === "boolean" ? Boolean(el.checked) : null,
+          selectedValue: el.tagName === "SELECT" ? String(el.value || "") : "",
+          selectedLabel: el.tagName === "SELECT" ? String(el.selectedOptions?.[0]?.textContent || el.value || "").trim().slice(0, 160) : "",
+          bodyText,
+        };
+      })()`;
+
+      const post = (await page.executeJavaScriptInIsolatedWorld(
+        YASHNA_ISOLATED_WORLD_ID,
+        [{ code: verifyCode }],
+      )) as {
+        connected: boolean;
+        activeMatches?: boolean;
+        value?: string;
+        checked?: boolean | null;
+        selectedValue?: string;
+        selectedLabel?: string;
+        bodyText?: string;
+      };
+      assertAuthorized(expectedSession);
+
+      if (req.action === "focus") {
+        if (!post.connected || !post.activeMatches) {
+          return {
+            ok: false,
+            errorCode: "POSTCONDITION_FAILED",
+            errorMessage: "Target control did not retain focus.",
+            docRevision,
+            origin: afterOrigin,
+          };
+        }
+        return {
+          ok: true,
+          docRevision,
+          origin: afterOrigin,
+          observedDetail: `Focused '${req.expectedName || req.expectedRole}'.`,
+          postTextPreview: post.bodyText || "",
+        };
+      }
+
+      if (req.action === "type") {
+        if (!post.connected || post.value !== String(req.text || "")) {
+          return {
+            ok: false,
+            errorCode: "POSTCONDITION_FAILED",
+            errorMessage:
+              "Entered text did not match live input value after typing.",
+            docRevision,
+            origin: afterOrigin,
+          };
+        }
+        return {
+          ok: true,
+          docRevision,
+          origin: afterOrigin,
+          valuePreview: post.value.slice(0, 160),
+          observedDetail: `Verified text entered into '${req.expectedName || "input"}'.`,
+          postTextPreview: post.bodyText || "",
+        };
+      }
+
+      if (req.action === "clear") {
+        if (!post.connected || (post.value ?? "") !== "") {
+          return {
+            ok: false,
+            errorCode: "POSTCONDITION_FAILED",
+            errorMessage: "Field was not empty after clear.",
+            docRevision,
+            origin: afterOrigin,
+          };
+        }
+        return {
+          ok: true,
+          docRevision,
+          origin: afterOrigin,
+          valuePreview: "",
+          observedDetail: `Verified '${req.expectedName || "input"}' is now empty.`,
+          postTextPreview: post.bodyText || "",
+        };
+      }
+
+      if (req.action === "select_option") {
+        const expectedV = (prep.selectedValue || "").toLowerCase();
+        if (
+          !post.connected ||
+          (post.selectedValue || "").toLowerCase() !== expectedV
+        ) {
+          return {
+            ok: false,
+            errorCode: "POSTCONDITION_FAILED",
+            errorMessage: "Dropdown value did not update to selected option.",
+            docRevision,
+            origin: afterOrigin,
+          };
+        }
+        return {
+          ok: true,
+          docRevision,
+          origin: afterOrigin,
+          selectedOption: post.selectedLabel || post.selectedValue || "",
+          observedDetail: `Selected '${post.selectedLabel || post.selectedValue}' in '${req.expectedName || "dropdown"}'.`,
+          postTextPreview: post.bodyText || "",
+        };
+      }
+
+      if (req.action === "toggle_checkbox") {
+        const want =
+          typeof req.targetChecked === "boolean"
+            ? req.targetChecked
+            : !(prep.beforeChecked ?? false);
+        if (!post.connected || post.checked !== want) {
+          return {
+            ok: false,
+            errorCode: "POSTCONDITION_FAILED",
+            errorMessage:
+              "Checkbox or radio state did not match expected checked status.",
+            docRevision,
+            origin: afterOrigin,
+          };
+        }
+        return {
+          ok: true,
+          docRevision,
+          origin: afterOrigin,
+          checked: post.checked,
+          observedDetail: `${want ? "Checked" : "Unchecked"} '${req.expectedName || "control"}'.`,
+          postTextPreview: post.bodyText || "",
+        };
+      }
+
+      const domChanged =
+        docRevision !== startRev ||
+        (post.bodyText || "") !== (prep.beforeText || "");
+      return {
+        ok: true,
+        docRevision,
+        origin: afterOrigin,
+        observedDetail: domChanged
+          ? `Clicked '${req.expectedName || "button"}'; verified live webpage update.`
+          : `Clicked '${req.expectedName || "button"}' on stable live page.`,
+        postTextPreview: post.bodyText || "",
+      };
+    },
+    async scrollPageVerified(
+      expectedSession: Session,
+      direction: "down" | "up" | "top" | "bottom",
+      amountPx = 480,
+      expectedOrigin = "",
+    ): Promise<DomInteractionResult> {
+      assertAuthorized(expectedSession);
+      const url = page.getURL();
+      const origin = url && url !== "about:blank" ? new URL(url).origin : "";
+      if (expectedOrigin && origin !== expectedOrigin) {
+        return {
+          ok: false,
+          errorCode: "ORIGIN_MISMATCH",
+          errorMessage: "Page origin changed before scrolling.",
+          docRevision,
+          origin,
+        };
+      }
+      const res = (await page.executeJavaScriptInIsolatedWorld(
+        YASHNA_ISOLATED_WORLD_ID,
+        [
+          {
+            code: `(() => {
+              const dir = ${JSON.stringify(direction)};
+              const amt = ${JSON.stringify(amountPx)};
+              const beforeY = Math.round(window.scrollY || 0);
+              const maxY = Math.max(0, (document.documentElement?.scrollHeight || 0) - window.innerHeight);
+              if (dir === "top") window.scrollTo({ top: 0, behavior: "instant" });
+              else if (dir === "bottom") window.scrollTo({ top: maxY, behavior: "instant" });
+              else if (dir === "up") window.scrollBy({ top: -amt, behavior: "instant" });
+              else window.scrollBy({ top: amt, behavior: "instant" });
+              const afterY = Math.round(window.scrollY || 0);
+              const text = (document.body?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 400);
+              return { beforeY, afterY, maxY, text };
+            })()`,
+          },
+        ],
+      )) as { beforeY: number; afterY: number; maxY: number; text: string };
+      assertAuthorized(expectedSession);
+      return {
+        ok: true,
+        docRevision,
+        origin,
+        scrollY: res.afterY,
+        observedDetail: `Scrolled ${direction} (scrollY ${res.beforeY}px -> ${res.afterY}px).`,
+        postTextPreview: res.text,
+      };
+    },
+    async waitForDomConditionVerified(
+      expectedSession: Session,
+      query: string,
+      targetRole = "",
+      timeoutMs = 5000,
+      expectedOrigin = "",
+      signal?: AbortSignal,
+    ): Promise<DomWaitResult> {
+      assertAuthorized(expectedSession);
+      const url = page.getURL();
+      const origin = url && url !== "about:blank" ? new URL(url).origin : "";
+      if (expectedOrigin && origin !== expectedOrigin) {
+        return {
+          ok: false,
+          found: false,
+          waitedMs: 0,
+          epoch: "",
+          origin,
+          docRevision,
+          errorCode: "ORIGIN_MISMATCH",
+          errorMessage: "Webpage origin changed while waiting.",
+        };
+      }
+      const start = Date.now();
+      const end = start + Math.max(200, Math.min(15000, timeoutMs));
+      const checkCode = `(() => {
+        const q = ${JSON.stringify(query.trim().toLowerCase())};
+        const r = ${JSON.stringify(targetRole.trim().toLowerCase())};
+        const isVis = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            const st = getComputedStyle(cur);
+            if (cur.hasAttribute("hidden") || cur.getAttribute("aria-hidden") === "true" || st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
+            cur = cur.parentElement;
+          }
+          const rect = el.getBoundingClientRect();
+          return rect.width >= 2 && rect.height >= 2;
+        };
+        for (const el of document.querySelectorAll('button,[role="button"],a[href],input,select,textarea,[role="status"],[role="alert"]')) {
+          if (!isVis(el)) continue;
+          const lbl = (el.getAttribute("aria-label") || el.innerText || el.textContent || el.getAttribute("placeholder") || el.value || "").replace(/\\s+/g, " ").trim();
+          if (q && lbl.toLowerCase().includes(q)) {
+            if (!r || (el.getAttribute("role") || el.tagName).toLowerCase().includes(r)) {
+              return { matched: true, label: lbl.slice(0, 160), role: (el.getAttribute("role") || el.tagName).toLowerCase() };
+            }
+          }
+        }
+        const bodyTxt = (document.body?.innerText || "").replace(/\\s+/g, " ").trim();
+        if (q && bodyTxt.toLowerCase().includes(q)) {
+          return { matched: true, label: q, role: "text" };
+        }
+        return { matched: false };
+      })()`;
+
+      while (Date.now() <= end) {
+        if (signal?.aborted) {
+          return {
+            ok: false,
+            found: false,
+            waitedMs: Date.now() - start,
+            epoch: "",
+            origin,
+            docRevision,
+            errorCode: "CANCELLED",
+            errorMessage: "Wait cancelled by user.",
+          };
+        }
+        if (disposed || page.isDestroyed() || page.isCrashed()) {
+          return {
+            ok: false,
+            found: false,
+            waitedMs: Date.now() - start,
+            epoch: "",
+            origin,
+            docRevision,
+            errorCode: "TAB_UNAVAILABLE",
+            errorMessage: "Tab became unavailable while waiting.",
+          };
+        }
+        const hit = (await page.executeJavaScriptInIsolatedWorld(
+          YASHNA_ISOLATED_WORLD_ID,
+          [{ code: checkCode }],
+        )) as { matched: boolean; label?: string; role?: string };
+        if (hit?.matched) {
+          return {
+            ok: true,
+            found: true,
+            waitedMs: Date.now() - start,
+            epoch: "",
+            origin,
+            docRevision,
+            matchedLabel: hit.label || query,
+            matchedRole: hit.role || "text",
+          };
+        }
+        await new Promise((r) => setTimeout(r, 110));
+      }
+      return {
+        ok: false,
+        found: false,
+        waitedMs: Date.now() - start,
+        epoch: "",
+        origin,
+        docRevision,
+        errorCode: "WAIT_TIMEOUT",
+        errorMessage: `Timed out waiting for visible condition '${query}'.`,
       };
     },
     async navigateVerified(expectedSession: Session, value: unknown) {

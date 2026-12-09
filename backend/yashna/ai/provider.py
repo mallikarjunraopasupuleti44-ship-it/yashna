@@ -27,15 +27,38 @@ def _clean_text(raw: Any, max_len: int) -> str:
     return _STRIP_CTRL_RE.sub("", raw).strip()[:max_len]
 
 
-def _clean_step_args(raw: Any) -> dict[str, str]:
-    """Extract only bounded string parameter candidates from untrusted model JSON."""
+def _clean_step_args(raw: Any) -> dict[str, Any]:
+    """Extract only bounded primitive parameter candidates from untrusted model JSON."""
     if not isinstance(raw, dict):
         return {}
-    cleaned: dict[str, str] = {}
-    for key in ("url", "target_tab_id", "link_url", "link_text"):
+    cleaned: dict[str, Any] = {}
+    str_keys = (
+        "url",
+        "target_tab_id",
+        "link_url",
+        "link_text",
+        "element_id",
+        "expected_role",
+        "expected_name",
+        "target_origin",
+        "text",
+        "option_value",
+        "option_label",
+        "direction",
+        "query",
+        "target_role",
+    )
+    for key in str_keys:
         val = raw.get(key)
         if isinstance(val, str) and val.strip():
-            cleaned[key] = _clean_text(val, 2048 if key in {"url", "link_url"} else 256)
+            cleaned[key] = _clean_text(val, 2048 if key in {"url", "link_url"} else 500)
+    for bool_key in ("clear_first", "target_checked"):
+        if isinstance(raw.get(bool_key), bool):
+            cleaned[bool_key] = raw[bool_key]
+    for int_key in ("amount_px", "timeout_ms", "document_revision"):
+        val = raw.get(int_key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            cleaned[int_key] = min(val, 60000)
     return cleaned
 
 
@@ -59,7 +82,7 @@ class ModelPlanStepProposal(BaseModel):
     capability: str = Field(min_length=1, max_length=128)
     depends_on: list[str] = Field(default_factory=list, max_length=6)
     expected_output: str = Field(default="", max_length=64)
-    arguments: dict[str, str] = Field(default_factory=dict)
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class ModelPlanProposal(BaseModel):

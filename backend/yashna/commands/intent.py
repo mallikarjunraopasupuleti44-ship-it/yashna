@@ -262,12 +262,75 @@ _DISALLOWED_PATTERNS = (
         r"\b(?:shell|powershell|cmd|bash|terminal|subprocess|command\s+prompt)\b"
     ),
     re.compile(
-        r"\b(?:cookie|cookies|password|passwords|credential|credentials|token|tokens|hidden\s+fields?|secret|secrets|session\s+key)\b"
+        r"\b(?:cookie|cookies|password|passwords|passwd|credential|credentials|token|tokens|otp|one.?time.?code|2fa|mfa|totp|verification\s*code|cvv|cvc|credit.?card|card.?number|hidden\s+fields?|secret|secrets|session\s+key)\b"
     ),
     re.compile(
-        r"\b(?:send|submit|post|type|fill|buy|purchase|pay|transfer|delete|remove|write|download|checkout|button|form|input\s+field)\b"
+        r"\b(?:submit|buy|purchase|pay|transfer|wire|delete\s+account|remove\s+account|checkout|place\s+order|confirm\s+payment|download)\b"
+    ),
+    re.compile(
+        r"\b(?:send\s+(?:a\s+|an\s+|the\s+)?(?:message|email|whatsapp|sms|dm|chat|reply)|send\s+message|post\s+form|submit\s+.+\s+form)\b"
     ),
     re.compile(r"\b(?:private\s+tab|private\s+window|incognito)\b"),
+)
+
+_PAGE_INSPECT_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
+    r"(?:inspect|analyze|analyse|scan|understand|map|list)\s+"
+    r"(?:(?:this|the|current)\s+)?(?:web\s*page|webpage|page|controls|elements|buttons|inputs|dom|structure)"
+    r"(?:\s+please)?$|"
+    r"^(?:what\s+(?:controls|elements|buttons|inputs|fields)\s+are\s+(?:on\s+)?(?:this|the)\s+(?:page|screen))\??$"
+)
+
+_SCROLL_PATTERN = re.compile(
+    r"^(?:please\s+)?scroll\s+(?:the\s+page\s+)?(?:to\s+(?:the\s+)?)?(up|down|top|bottom)(?:\s+(?:by\s+)?(\d{2,4})\s*(?:px|pixels)?)?(?:\s+please)?$"
+)
+
+_WAIT_PATTERN = re.compile(
+    r"^(?:please\s+)?wait(?:\s+up\s+to\s+(\d{1,2})\s*(?:s|sec|seconds))?\s+(?:for|until)\s+(?:the\s+)?(.+?)(?:\s+(?:button|input|field|element|appears?|is\s+visible|to\s+appear|to\s+load))?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_FOCUS_PATTERN = re.compile(
+    r"^(?:please\s+)?focus(?:\s+on)?\s+(?:the\s+)?(.+?)(?:\s+(?:input|field|box|search\s*box|button|dropdown|menu|checkbox|control))?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_CLEAR_PATTERN = re.compile(
+    r"^(?:please\s+)?clear\s+(?:the\s+)?(.+?)(?:\s+(?:input|field|box|search\s*box|text\s*box|value))?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_TYPE_INTO_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:type|enter|input|write)\s+['\"]?(.+?)['\"]?\s+(?:into|in)\s+(?:the\s+)?(.+?)(?:\s+(?:input|field|box|search\s*box|text\s*box))?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_FILL_WITH_PATTERN = re.compile(
+    r"^(?:please\s+)?fill\s+(?:in\s+)?(?:the\s+)?(.+?)(?:\s+(?:input|field|box|search\s*box|text\s*box))?\s+with\s+['\"]?(.+?)['\"]?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_SEARCH_FOR_PATTERN = re.compile(
+    r"^(?:please\s+)?search(?:\s+for)?\s+['\"]?(.+?)['\"]?(?:\s+in\s+(?:the\s+)?search\s*(?:box|input|field)?)?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_SELECT_OPTION_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:select|choose|pick)\s+['\"]?(.+?)['\"]?\s+(?:from|in|under)\s+(?:the\s+)?(.+?)(?:\s+(?:dropdown|menu|select|list|combobox))?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_CHECKBOX_PATTERN = re.compile(
+    r"^(?:please\s+)?(check|uncheck|toggle|enable|disable)\s+(?:the\s+)?(.+?)(?:\s+(?:checkbox|check\s*box|radio(?:\s*button)?|box|option))?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_CLICK_CONTROL_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?(?:click|press|tap)(?:\s+on)?\s+"
+    r"(?:(?:the\s+)?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\s+button|"
+    r"button\s+#?(\d+)|"
+    r"(?:the\s+)?(.+?)(?:\s+(?:button|control|tab\s*button))?)(?:\s+please)?$",
+    re.IGNORECASE,
 )
 
 _AMBIGUOUS_PHRASES = frozenset(
@@ -332,6 +395,64 @@ class PendingLinkLookup:
 
 
 @dataclass(frozen=True)
+class PendingPageActionSpec:
+    capability: str
+    target_query: str = ""
+    target_roles: tuple[str, ...] = ()
+    target_index: int | None = None
+    explicit_element_id: str | None = None
+    text_value: str = ""
+    clear_first: bool = True
+    option_query: str = ""
+    target_checked: bool | None = None
+    scroll_direction: Literal["down", "up", "top", "bottom"] = "down"
+    scroll_amount_px: int = 480
+    wait_timeout_ms: int = 5000
+    display_label: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "capability": self.capability,
+            "target_query": self.target_query,
+            "target_roles": list(self.target_roles),
+            "target_index": self.target_index,
+            "explicit_element_id": self.explicit_element_id,
+            "text_value": self.text_value,
+            "clear_first": self.clear_first,
+            "option_query": self.option_query,
+            "target_checked": self.target_checked,
+            "scroll_direction": self.scroll_direction,
+            "scroll_amount_px": self.scroll_amount_px,
+            "wait_timeout_ms": self.wait_timeout_ms,
+            "display_label": self.display_label,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PendingPageActionSpec:
+        return cls(
+            capability=str(data.get("capability", "")),
+            target_query=str(data.get("target_query", "")),
+            target_roles=tuple(str(r) for r in data.get("target_roles") or ()),
+            target_index=data.get("target_index"),
+            explicit_element_id=data.get("explicit_element_id"),
+            text_value=str(data.get("text_value", "")),
+            clear_first=bool(data.get("clear_first", True)),
+            option_query=str(data.get("option_query", "")),
+            target_checked=data.get("target_checked"),
+            scroll_direction=data.get("scroll_direction", "down"),
+            scroll_amount_px=int(data.get("scroll_amount_px", 480)),
+            wait_timeout_ms=int(data.get("wait_timeout_ms", 5000)),
+            display_label=str(data.get("display_label", "")),
+        )
+
+
+@dataclass(frozen=True)
+class PendingPagePlanLookup:
+    actions: list[PendingPageActionSpec] = field(default_factory=list)
+    interpretation: str = "Inspect webpage and build action plan"
+
+
+@dataclass(frozen=True)
 class PlanResolution:
     status: Literal[
         "matched",
@@ -341,6 +462,7 @@ class PlanResolution:
         "conversation_reset",
         "cancel_active",
         "needs_link_lookup",
+        "needs_page_inspection",
     ]
     plan: ExecutionPlan | None = None
     reason: str = ""
@@ -351,6 +473,7 @@ class PlanResolution:
     open_in_new_tab: bool = False
     candidates: list[dict[str, str]] = field(default_factory=list)
     link_lookup: PendingLinkLookup | None = None
+    page_lookup: PendingPagePlanLookup | None = None
     source: Literal["deterministic", "local_model", "explicit"] = "deterministic"
     model_name: str | None = None
     model_latency_ms: int | None = None
@@ -376,6 +499,13 @@ class IntentRecognizer:
         *,
         depends_on: list[str] | None = None,
         arguments: dict[str, Any] | None = None,
+        target_element_id: str | None = None,
+        target_origin: str = "",
+        expected_doc_revision: int = 0,
+        preconditions: list[str] | None = None,
+        expected_postconditions: list[str] | None = None,
+        deadline_ms: int = 15000,
+        verification_method: str = "schema_and_metadata_recheck",
     ) -> PlanStep:
         tool = self._registry.get(capability)
         return PlanStep(
@@ -383,10 +513,17 @@ class IntentRecognizer:
             capability=capability,
             depends_on=depends_on or [],
             authorized_tab_id=authorized_tab_id,
+            target_element_id=target_element_id,
+            target_origin=target_origin,
+            expected_doc_revision=expected_doc_revision,
             execution_scope="normal",
             expected_output=tool.output_model.__name__,
             requires_approval=tool.requires_approval,
             arguments=arguments or {},
+            preconditions=preconditions or [],
+            expected_postconditions=expected_postconditions or [],
+            deadline_ms=deadline_ms,
+            verification_method=verification_method,
         )
 
     def _plan(
@@ -416,20 +553,12 @@ class IntentRecognizer:
         ):
             return "Unsafe URL scheme or embedded URL credentials are not allowed."
 
-        has_click_verb = bool(re.search(r"\b(?:click|press|tap)\b", cleaned))
-        has_link_word = bool(re.search(r"\blink\b", cleaned))
-        if has_click_verb and not has_link_word:
-            return (
-                "Arbitrary DOM clicks are disabled. Only explicit proposals for visible HTTP(S) webpage links "
-                "are permitted in Milestone 3."
-            )
-
         for pattern in _DISALLOWED_PATTERNS:
             if pattern.search(cleaned):
                 return (
-                    "This action is not permitted in Phase 3 Milestone 3. "
-                    "Only read-only inspection and user-approved navigation, reload, history, tab switching, "
-                    "and visible link proposals on authorized normal tabs are enabled."
+                    "This action is not permitted by safety policy. "
+                    "Sensitive form submissions, payments, external sends, passwords, OTPs, cookies, "
+                    "scripts, shell commands, and private-window AI actions remain disabled."
                 )
         return None
 
@@ -864,7 +993,322 @@ class IntentRecognizer:
                 phrase,
             )
 
+        page_cmd = self._resolve_page_command(
+            command_id, raw_instruction, cleaned, authorized_tab_id
+        )
+        if page_cmd is not None:
+            return page_cmd
+
         return None
+
+    @staticmethod
+    def _split_clauses_outside_quotes(raw_text: str) -> list[str]:
+        parts: list[str] = []
+        buf: list[str] = []
+        quote: str | None = None
+        i = 0
+        text = raw_text.strip()
+        delims = (", then ", " and then ", ", and ", "; ", " then ", " and ")
+        while i < len(text):
+            ch = text[i]
+            if quote is None and ch in {"'", '"'}:
+                quote = ch
+                buf.append(ch)
+                i += 1
+                continue
+            if quote is not None:
+                buf.append(ch)
+                if ch == quote:
+                    quote = None
+                i += 1
+                continue
+            lower_rest = text[i:].lower()
+            matched = next((d for d in delims if lower_rest.startswith(d)), None)
+            if (
+                matched is None
+                and text[i] == ","
+                and i + 1 < len(text)
+                and text[i + 1] == " "
+            ):
+                matched = ", "
+            if matched is not None:
+                chunk = "".join(buf).strip()
+                if chunk:
+                    parts.append(chunk)
+                buf.clear()
+                i += len(matched)
+                continue
+            buf.append(ch)
+            i += 1
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+        return parts
+
+    @staticmethod
+    def _parse_page_clause(raw_clause: str) -> PendingPageActionSpec | None:
+        raw_clean = raw_clause.strip().rstrip("?.!;:")
+        norm = normalize_instruction(raw_clean)
+        if not norm:
+            return None
+
+        if _PAGE_INSPECT_PATTERN.fullmatch(norm):
+            return PendingPageActionSpec(
+                capability="page.inspect",
+                display_label="Inspect visible webpage elements and structure",
+            )
+
+        scroll_m = _SCROLL_PATTERN.fullmatch(norm)
+        if scroll_m:
+            direction_raw, px_raw = scroll_m.groups()
+            direction: Literal["down", "up", "top", "bottom"] = direction_raw.lower()  # type: ignore[assignment]
+            amount = max(80, min(2400, int(px_raw))) if px_raw else 480
+            return PendingPageActionSpec(
+                capability="page.scroll",
+                scroll_direction=direction,
+                scroll_amount_px=amount,
+                display_label=f"Scroll page {direction}",
+            )
+
+        wait_m = _WAIT_PATTERN.fullmatch(raw_clean)
+        if wait_m:
+            secs_raw, target = wait_m.groups()
+            timeout_ms = (
+                max(500, min(15000, int(secs_raw) * 1000)) if secs_raw else 5000
+            )
+            cleaned_target = target.strip().strip("'\"")
+            if cleaned_target:
+                return PendingPageActionSpec(
+                    capability="page.wait_for",
+                    target_query=cleaned_target,
+                    wait_timeout_ms=timeout_ms,
+                    display_label=f"Wait for '{cleaned_target}'",
+                )
+
+        type_m = _TYPE_INTO_PATTERN.fullmatch(raw_clean)
+        if type_m:
+            text_val, target = type_m.groups()
+            cleaned_text = text_val.strip().strip("'\"")
+            cleaned_target = target.strip().strip("'\"")
+            if cleaned_text and cleaned_target:
+                return PendingPageActionSpec(
+                    capability="page.type",
+                    target_query=cleaned_target,
+                    target_roles=("searchbox", "textbox"),
+                    text_value=cleaned_text,
+                    display_label=f"Type into '{cleaned_target}'",
+                )
+
+        fill_m = _FILL_WITH_PATTERN.fullmatch(raw_clean)
+        if fill_m:
+            target, text_val = fill_m.groups()
+            cleaned_text = text_val.strip().strip("'\"")
+            cleaned_target = target.strip().strip("'\"")
+            if cleaned_text and cleaned_target:
+                return PendingPageActionSpec(
+                    capability="page.type",
+                    target_query=cleaned_target,
+                    target_roles=("searchbox", "textbox"),
+                    text_value=cleaned_text,
+                    display_label=f"Fill '{cleaned_target}'",
+                )
+
+        search_m = _SEARCH_FOR_PATTERN.fullmatch(raw_clean)
+        if search_m:
+            cleaned_text = search_m.group(1).strip().strip("'\"")
+            if cleaned_text:
+                return PendingPageActionSpec(
+                    capability="page.type",
+                    target_query="search",
+                    target_roles=("searchbox", "textbox"),
+                    text_value=cleaned_text,
+                    display_label=f"Search for '{cleaned_text}'",
+                )
+
+        clear_m = _CLEAR_PATTERN.fullmatch(raw_clean)
+        if clear_m:
+            target = clear_m.group(1).strip().strip("'\"")
+            if target and target.lower() not in {
+                "conversation",
+                "context",
+                "chat",
+                "session",
+                "history",
+            }:
+                return PendingPageActionSpec(
+                    capability="page.clear",
+                    target_query=target,
+                    target_roles=("searchbox", "textbox"),
+                    display_label=f"Clear '{target}'",
+                )
+
+        focus_m = _FOCUS_PATTERN.fullmatch(raw_clean)
+        if focus_m:
+            target = focus_m.group(1).strip().strip("'\"")
+            if target:
+                return PendingPageActionSpec(
+                    capability="page.focus",
+                    target_query=target,
+                    target_roles=(
+                        "searchbox",
+                        "textbox",
+                        "button",
+                        "combobox",
+                        "checkbox",
+                        "radio",
+                        "link",
+                    ),
+                    display_label=f"Focus '{target}'",
+                )
+
+        select_m = _SELECT_OPTION_PATTERN.fullmatch(raw_clean)
+        if select_m:
+            opt_val, target = select_m.groups()
+            cleaned_opt = opt_val.strip().strip("'\"")
+            cleaned_target = target.strip().strip("'\"")
+            if cleaned_opt and cleaned_target:
+                return PendingPageActionSpec(
+                    capability="page.select_option",
+                    target_query=cleaned_target,
+                    target_roles=("combobox",),
+                    option_query=cleaned_opt,
+                    display_label=f"Select '{cleaned_opt}' in '{cleaned_target}'",
+                )
+
+        chk_m = _CHECKBOX_PATTERN.fullmatch(raw_clean)
+        if chk_m:
+            verb_raw, target = chk_m.groups()
+            verb = verb_raw.lower()
+            cleaned_target = target.strip().strip("'\"")
+            if cleaned_target and cleaned_target.lower() not in {
+                "this",
+                "it",
+                "that",
+                "title",
+                "url",
+                "metadata",
+            }:
+                target_checked = (
+                    True
+                    if verb in {"check", "enable"}
+                    else (False if verb in {"uncheck", "disable"} else None)
+                )
+                return PendingPageActionSpec(
+                    capability="page.toggle_checkbox",
+                    target_query=cleaned_target,
+                    target_roles=("checkbox", "radio"),
+                    target_checked=target_checked,
+                    display_label=f"{verb.capitalize()} '{cleaned_target}'",
+                )
+
+        click_m = _CLICK_CONTROL_PATTERN.fullmatch(raw_clean)
+        if click_m:
+            ord_w, num_w, label_w = click_m.groups()
+            if ord_w:
+                idx = _ORDINAL_WORDS.get(ord_w.lower())
+                if idx is not None:
+                    return PendingPageActionSpec(
+                        capability="page.click",
+                        target_roles=("button",),
+                        target_index=idx,
+                        display_label=f"Click button #{idx + 1}",
+                    )
+            elif num_w:
+                idx = max(0, int(num_w) - 1)
+                return PendingPageActionSpec(
+                    capability="page.click",
+                    target_roles=("button",),
+                    target_index=idx,
+                    display_label=f"Click button #{idx + 1}",
+                )
+            elif label_w:
+                target = label_w.strip().strip("'\"")
+                if target and target.lower() not in {"it", "this", "that"}:
+                    return PendingPageActionSpec(
+                        capability="page.click",
+                        target_query=target,
+                        target_roles=("button", "link", "checkbox", "radio"),
+                        display_label=f"Click '{target}'",
+                    )
+
+        return None
+
+    def _resolve_page_command(
+        self,
+        command_id: str,
+        raw_instruction: str,
+        cleaned: str,
+        authorized_tab_id: str,
+    ) -> PlanResolution | None:
+        if _PAGE_INSPECT_PATTERN.fullmatch(cleaned):
+            return PlanResolution(
+                status="matched",
+                plan=self._plan(
+                    command_id,
+                    authorized_tab_id,
+                    "Inspect visible webpage controls and document structure",
+                    [
+                        self._step(
+                            "s1",
+                            "page.inspect",
+                            authorized_tab_id,
+                            verification_method="dom_snapshot_schema",
+                        )
+                    ],
+                ),
+                source="deterministic",
+            )
+
+        clauses = self._split_clauses_outside_quotes(raw_instruction)
+        if not clauses:
+            return None
+        parsed: list[PendingPageActionSpec] = []
+        for clause in clauses:
+            spec = self._parse_page_clause(clause)
+            if spec is None:
+                return None
+            parsed.append(spec)
+        if not parsed or len(parsed) > 5:
+            return None
+
+        if len(parsed) == 1 and parsed[0].capability == "page.wait_for":
+            spec = parsed[0]
+            return PlanResolution(
+                status="matched",
+                plan=self._plan(
+                    command_id,
+                    authorized_tab_id,
+                    spec.display_label or f"Wait for '{spec.target_query}'",
+                    [
+                        self._step(
+                            "s1",
+                            "page.wait_for",
+                            authorized_tab_id,
+                            arguments={
+                                "query": spec.target_query,
+                                "timeout_ms": spec.wait_timeout_ms,
+                            },
+                            expected_postconditions=[
+                                f"visible_match:{spec.target_query}"
+                            ],
+                            deadline_ms=spec.wait_timeout_ms + 2000,
+                            verification_method="element_visibility_poll",
+                        )
+                    ],
+                ),
+                source="deterministic",
+            )
+
+        return PlanResolution(
+            status="needs_page_inspection",
+            page_lookup=PendingPagePlanLookup(
+                actions=parsed,
+                interpretation=" -> ".join(
+                    a.display_label or a.capability for a in parsed
+                )[:240],
+            ),
+            source="deterministic",
+        )
 
     def _resolve_pending_clarification(
         self,
@@ -888,6 +1332,7 @@ class IntentRecognizer:
         if standalone is not None and standalone.status in {
             "matched",
             "needs_link_lookup",
+            "needs_page_inspection",
         }:
             return standalone
 
@@ -946,7 +1391,10 @@ class IntentRecognizer:
                 open_in_new_tab=pending.open_in_new_tab,
             )
 
-        if kind in {"ambiguous_tab", "ambiguous_link"} and pending.candidates:
+        if (
+            kind in {"ambiguous_tab", "ambiguous_link", "ambiguous_element"}
+            and pending.candidates
+        ):
             idx = _ORDINAL_WORDS.get(cleaned)
             if idx is None:
                 m_num = re.search(r"\b(\d+)\b", cleaned)
@@ -973,6 +1421,44 @@ class IntentRecognizer:
                     clarification_kind=kind,
                     intended_capability=pending.intended_capability,
                     candidates=pending.candidates,
+                )
+
+            if kind == "ambiguous_element":
+                actions = [
+                    PendingPageActionSpec.from_dict(d)
+                    for d in pending.pending_page_actions
+                ]
+                target_idx = pending.ambiguous_action_index
+                if 0 <= target_idx < len(actions):
+                    cur = actions[target_idx]
+                    chosen_label = chosen.get("label", cur.target_query)
+                    chosen_role = chosen.get("role", "")
+                    actions[target_idx] = PendingPageActionSpec(
+                        capability=cur.capability,
+                        target_query=chosen_label,
+                        target_roles=(chosen_role,)
+                        if chosen_role
+                        else cur.target_roles,
+                        target_index=None,
+                        explicit_element_id=None,
+                        text_value=cur.text_value,
+                        clear_first=cur.clear_first,
+                        option_query=cur.option_query,
+                        target_checked=cur.target_checked,
+                        scroll_direction=cur.scroll_direction,
+                        scroll_amount_px=cur.scroll_amount_px,
+                        wait_timeout_ms=cur.wait_timeout_ms,
+                        display_label=cur.display_label or chosen_label,
+                    )
+                return PlanResolution(
+                    status="needs_page_inspection",
+                    page_lookup=PendingPagePlanLookup(
+                        actions=actions,
+                        interpretation=" -> ".join(
+                            a.display_label or a.capability for a in actions
+                        )[:240],
+                    ),
+                    source="deterministic",
                 )
 
             if kind == "ambiguous_tab":
@@ -1266,7 +1752,12 @@ class IntentRecognizer:
         return IntentResolution(
             status="unsupported"
             if res.status
-            in {"conversation_reset", "cancel_active", "needs_link_lookup"}
+            in {
+                "conversation_reset",
+                "cancel_active",
+                "needs_link_lookup",
+                "needs_page_inspection",
+            }
             else res.status,
             capability=cap,
             reason=res.reason,

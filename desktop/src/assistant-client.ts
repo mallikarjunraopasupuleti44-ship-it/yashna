@@ -13,6 +13,7 @@ const TERMINAL = new Set([
   "REJECTED",
   "TIMED_OUT",
   "CANCELLED",
+  "UNCERTAIN",
 ]);
 
 interface CoordinatorState extends AssistantCommandResult {
@@ -26,6 +27,7 @@ export interface BrokerExecutor {
   ): BrokerActionResult | Promise<BrokerActionResult>;
   authorizeApproval?(proposal: ActionProposalSnapshot): void;
   revokeApproval?(proposalId: string): void;
+  revokeAllApprovals?(): void;
 }
 
 export class AssistantClient {
@@ -369,6 +371,38 @@ export class AssistantClient {
     );
     if (!resp.ok) throw Error("Could not cancel command.");
     return stripInternal((await resp.json()) as CoordinatorState);
+  }
+
+  async emergencyStop(): Promise<{
+    stopped_command_ids: string[];
+    uncertain_command_ids: string[];
+  }> {
+    this.broker?.revokeAllApprovals?.();
+    for (const proposal of this.pendingProposals.values()) {
+      this.broker?.revokeApproval?.(proposal.proposal_id);
+    }
+    this.pendingProposals.clear();
+    for (const ctrl of this.activeControllers.values()) {
+      ctrl.abort();
+    }
+    this.activeControllers.clear();
+    if (!this.channel) throw Error("Backend channel is unavailable.");
+    const resp = await this.channel.request("/v1/emergency-stop", {
+      method: "POST",
+    });
+    if (!resp.ok) throw Error("Could not execute emergency stop.");
+    const data = (await resp.json()) as {
+      stopped_command_ids?: string[];
+      uncertain_command_ids?: string[];
+    };
+    return {
+      stopped_command_ids: Array.isArray(data.stopped_command_ids)
+        ? data.stopped_command_ids
+        : [],
+      uncertain_command_ids: Array.isArray(data.uncertain_command_ids)
+        ? data.uncertain_command_ids
+        : [],
+    };
   }
 
   dispose() {

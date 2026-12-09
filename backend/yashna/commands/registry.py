@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .models import (
     ConversationActionOutput,
     EffectClass,
+    PageActionOutput,
+    PageStructureOutput,
+    PageWaitOutput,
     TabHeadingsLinksOutput,
     TabMetadataOutput,
     TabNavigationOutput,
@@ -19,11 +23,167 @@ from .models import (
     TabTitleOutput,
     TabUrlOutput,
     sanitize_http_url,
+    sanitize_untrusted_text,
     sanitize_untrusted_title,
     validate_navigation_http_url,
 )
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_OPAQUE_ELEMENT_ID_RE = re.compile(r"^el_[A-Za-z0-9_-]{2,64}$")
+_SENSITIVE_FIELD_NAME_RE = re.compile(
+    r"\b(?:password|passwd|passcode|pin|otp|one.?time|2fa|mfa|totp|verification\s*code|secret|token|api.?key|cookie|cvv|cvc|card.?number|credit.?card|debit|iban|routing|ssn|tax.?id|payment|billing|bank)\b",
+    re.IGNORECASE,
+)
+_BLOCKED_ACTION_LABEL_RE = re.compile(
+    r"\b(?:submit|pay\s*now|buy\s*now|purchase|checkout|place\s*order|confirm\s*payment|send\s*message|send\s*email|transfer|wire|delete\s*account|close\s*account)\b",
+    re.IGNORECASE,
+)
+
+
+def _validate_opaque_element_id(value: str) -> str:
+    if not _OPAQUE_ELEMENT_ID_RE.fullmatch(value):
+        raise ValueError(
+            "Element ID must be an opaque bound identifier (no CSS/XPath selectors)"
+        )
+    return value
+
+
+def _validate_target_origin(value: str) -> str:
+    if not value:
+        return ""
+    cleaned = sanitize_http_url(value, allow_blank=True)
+    if not cleaned:
+        return ""
+    return "/".join(cleaned.split("/")[:3])
+
+
+class _ElementTargetMixin(BaseModel):
+    """Shared strict binding fields for opaque DOM element actions."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    element_id: str = Field(min_length=5, max_length=68)
+    expected_role: Literal[
+        "button",
+        "link",
+        "textbox",
+        "searchbox",
+        "combobox",
+        "checkbox",
+        "radio",
+    ]
+    expected_name: str = Field(default="", max_length=160)
+    target_origin: str = Field(default="", max_length=256)
+    document_revision: int = Field(default=0, ge=0)
+
+    @field_validator("element_id")
+    @classmethod
+    def _v_el_id(cls, value: str) -> str:
+        return _validate_opaque_element_id(value)
+
+    @field_validator("expected_name", mode="before")
+    @classmethod
+    def _v_name(cls, value: str) -> str:
+        cleaned = sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+        if _SENSITIVE_FIELD_NAME_RE.search(cleaned):
+            raise ValueError("Sensitive credential/OTP/payment control is blocked")
+        return cleaned
+
+    @field_validator("target_origin", mode="before")
+    @classmethod
+    def _v_origin(cls, value: str) -> str:
+        return _validate_target_origin(value if isinstance(value, str) else "")
+
+
+class PageClickArgs(_ElementTargetMixin):
+    """Click a bound, visible, non-sensitive, non-submit element."""
+
+    @field_validator("expected_name")
+    @classmethod
+    def _v_safe_button(cls, value: str) -> str:
+        if _BLOCKED_ACTION_LABEL_RE.search(value):
+            raise ValueError(
+                "Sensitive submit/payment/messaging/destructive click is blocked"
+            )
+        return value
+
+
+class PageFocusArgs(_ElementTargetMixin):
+    """Focus a bound visible non-sensitive control."""
+
+
+class PageTypeArgs(_ElementTargetMixin):
+    """Enter bounded user-approved text into a non-sensitive input or search box."""
+
+    text: str = Field(min_length=1, max_length=500)
+    clear_first: bool = True
+
+    @field_validator("text")
+    @classmethod
+    def _v_text(cls, value: str) -> str:
+        cleaned = sanitize_untrusted_text(value, 500)
+        if not cleaned:
+            raise ValueError("Input text must not be empty")
+        return cleaned
+
+
+class PageClearArgs(_ElementTargetMixin):
+    """Clear a non-sensitive input/search field."""
+
+
+class PageSelectOptionArgs(_ElementTargetMixin):
+    """Select an option on an approved visible dropdown menu."""
+
+    option_value: str = Field(default="", max_length=160)
+    option_label: str = Field(default="", max_length=160)
+
+    @field_validator("option_value", "option_label", mode="before")
+    @classmethod
+    def _v_opt(cls, value: str) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+
+
+class PageToggleCheckboxArgs(_ElementTargetMixin):
+    """Toggle or explicitly set/unset an approved checkbox or radio button."""
+
+    target_checked: bool | None = None
+
+
+class PageScrollArgs(BaseModel):
+    """Scroll viewport of an authorized normal tab safely."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    direction: Literal["down", "up", "top", "bottom"] = "down"
+    amount_px: int = Field(default=480, ge=80, le=2400)
+    target_origin: str = Field(default="", max_length=256)
+    document_revision: int = Field(default=0, ge=0)
+
+    @field_validator("target_origin", mode="before")
+    @classmethod
+    def _v_scroll_origin(cls, value: str) -> str:
+        return _validate_target_origin(value if isinstance(value, str) else "")
+
+
+class PageWaitArgs(BaseModel):
+    """Bounded polling for a visible element or text condition inside the authorized page."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    query: str = Field(min_length=1, max_length=160)
+    target_role: str = Field(default="", max_length=32)
+    timeout_ms: int = Field(default=5000, ge=200, le=15000)
+    target_origin: str = Field(default="", max_length=256)
+
+    @field_validator("query", "target_role", mode="before")
+    @classmethod
+    def _v_wait_q(cls, value: str) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+
+    @field_validator("target_origin", mode="before")
+    @classmethod
+    def _v_wait_origin(cls, value: str) -> str:
+        return _validate_target_origin(value if isinstance(value, str) else "")
 
 
 class CapabilityNotAllowedError(Exception):
@@ -298,6 +458,123 @@ class ToolRegistry:
                     output_model=TabNavigationOutput,
                     requires_approval=True,
                 ),
+                ToolDefinition(
+                    name="page.inspect",
+                    description="Inspect visible accessible buttons, links, inputs, search boxes, dropdowns, checkboxes, radios, and document structure on an authorized normal tab.",
+                    effect_class=EffectClass.READ_ONLY,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=8000,
+                    max_deadline_ms=20000,
+                    input_model=ReadOnlyTabArgs,
+                    output_model=PageStructureOutput,
+                    requires_approval=False,
+                ),
+                ToolDefinition(
+                    name="page.wait_for",
+                    description="Poll with bounded timeout for a visible element or text condition inside an authorized normal tab.",
+                    effect_class=EffectClass.READ_ONLY,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=8000,
+                    max_deadline_ms=20000,
+                    input_model=PageWaitArgs,
+                    output_model=PageWaitOutput,
+                    requires_approval=False,
+                ),
+                ToolDefinition(
+                    name="page.click",
+                    description="Click an explicitly approved, visible, non-sensitive, non-submit webpage control bound by opaque element ID.",
+                    effect_class=EffectClass.USER_ACTION,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=15000,
+                    max_deadline_ms=45000,
+                    input_model=PageClickArgs,
+                    output_model=PageActionOutput,
+                    requires_approval=True,
+                ),
+                ToolDefinition(
+                    name="page.focus",
+                    description="Focus an explicitly approved visible non-sensitive control bound by opaque element ID.",
+                    effect_class=EffectClass.USER_ACTION,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=10000,
+                    max_deadline_ms=30000,
+                    input_model=PageFocusArgs,
+                    output_model=PageActionOutput,
+                    requires_approval=True,
+                ),
+                ToolDefinition(
+                    name="page.type",
+                    description="Enter user-approved text into a non-sensitive visible input or search box.",
+                    effect_class=EffectClass.USER_ACTION,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=15000,
+                    max_deadline_ms=45000,
+                    input_model=PageTypeArgs,
+                    output_model=PageActionOutput,
+                    requires_approval=True,
+                ),
+                ToolDefinition(
+                    name="page.clear",
+                    description="Clear a non-sensitive visible input or search box.",
+                    effect_class=EffectClass.USER_ACTION,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=10000,
+                    max_deadline_ms=30000,
+                    input_model=PageClearArgs,
+                    output_model=PageActionOutput,
+                    requires_approval=True,
+                ),
+                ToolDefinition(
+                    name="page.select_option",
+                    description="Select an approved option in a visible non-sensitive dropdown menu.",
+                    effect_class=EffectClass.USER_ACTION,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=15000,
+                    max_deadline_ms=45000,
+                    input_model=PageSelectOptionArgs,
+                    output_model=PageActionOutput,
+                    requires_approval=True,
+                ),
+                ToolDefinition(
+                    name="page.toggle_checkbox",
+                    description="Toggle or set an approved visible checkbox or radio control.",
+                    effect_class=EffectClass.USER_ACTION,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=15000,
+                    max_deadline_ms=45000,
+                    input_model=PageToggleCheckboxArgs,
+                    output_model=PageActionOutput,
+                    requires_approval=True,
+                ),
+                ToolDefinition(
+                    name="page.scroll",
+                    description="Scroll the viewport within the authorized normal webpage.",
+                    effect_class=EffectClass.USER_ACTION,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=10000,
+                    max_deadline_ms=30000,
+                    input_model=PageScrollArgs,
+                    output_model=PageActionOutput,
+                    requires_approval=True,
+                ),
             ):
                 self.register(tool)
 
@@ -348,6 +625,14 @@ __all__ = [
     "ConversationActionOutput",
     "HistoryNavArgs",
     "NavigateArgs",
+    "PageClearArgs",
+    "PageClickArgs",
+    "PageFocusArgs",
+    "PageScrollArgs",
+    "PageSelectOptionArgs",
+    "PageToggleCheckboxArgs",
+    "PageTypeArgs",
+    "PageWaitArgs",
     "ReadOnlyTabArgs",
     "ReadTitleArgs",
     "SwitchTabArgs",

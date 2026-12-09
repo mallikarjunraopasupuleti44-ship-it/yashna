@@ -296,3 +296,17 @@ nav {
 .private aside {
   border-left: 2px solid #ba80cd;
 }
+.assistant-emergency {
+  border-color: #b45353;
+  color: #ffd7d7;
+}
+.assistant-uncertain {
+  color: #fbd38d;
+  border-left: 2px solid #d69e2e;
+  padding-left: 8px;
+}
+.assistant-metrics,
+.assistant-steps-detail {
+  font-size: 0.85em;
+  color: #bdc7d2;
+}

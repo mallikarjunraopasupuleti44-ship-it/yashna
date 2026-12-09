@@ -407,6 +407,21 @@ def create_app(
     ) -> dict[str, Any]:
         return active_coordinator.reset_conversation(session_id, conversation_id)
 
+    @app.post("/v1/emergency-stop")
+    async def emergency_stop(
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        res = await active_coordinator.emergency_stop(session_id)
+        await active_wake.reset_listening()
+        await active_tts.cancel(None)
+        return res
+
+    @app.get("/v1/adapters")
+    async def list_adapters(
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return {"adapters": active_coordinator.adapters.list_adapters()}
+
     @app.post("/v1/commands", response_model=CommandResult)
     async def submit_command(
         submission: CommandSubmission,

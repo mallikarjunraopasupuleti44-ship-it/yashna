@@ -16,6 +16,7 @@ export type AssistantTaskState =
   | "AWAITING_APPROVAL"
   | "EXECUTING"
   | "COMPLETED"
+  | "UNCERTAIN"
   | "FAILED"
   | "REJECTED"
   | "TIMED_OUT"
@@ -23,6 +24,35 @@ export type AssistantTaskState =
 export interface AssistantCommandError {
   code: string;
   message: string;
+}
+export interface ActionVerificationSnapshot {
+  method: string;
+  preconditions_met: boolean;
+  postconditions_met: boolean;
+  verified: boolean;
+  uncertain: boolean;
+  detail: string;
+  verify_latency_ms: number;
+}
+export interface ExecutionMetricsSnapshot {
+  inspect_latency_ms: number;
+  resolution_latency_ms: number;
+  planning_latency_ms: number;
+  execution_latency_ms: number;
+  verification_latency_ms: number;
+  total_latency_ms: number;
+}
+export interface ApprovedActionStepSnapshot {
+  step_id: string;
+  action_id: string;
+  capability: string;
+  action_label: string;
+  target_element_id?: string | null;
+  target_origin?: string;
+  expected_doc_revision?: number;
+  parameters: Record<string, unknown>;
+  expected_effect: string;
+  verification_method?: string;
 }
 export interface AssistantTitleOutput {
   tab_id: string;
@@ -33,11 +63,20 @@ export interface AssistantTitleOutput {
 }
 export interface AssistantPlanStepResult {
   step_id: string;
+  action_id?: string;
   capability: string;
   depends_on: string[];
+  target_element_id?: string | null;
+  target_origin?: string;
+  expected_doc_revision?: number;
+  preconditions?: string[];
+  expected_postconditions?: string[];
+  verification_method?: string;
   expected_output: string;
   requires_approval?: boolean;
   state: AssistantTaskState;
+  outcome_status?: "pending" | "verified" | "failed" | "uncertain";
+  verification?: ActionVerificationSnapshot | null;
   duration_ms?: number | null;
   output?: Record<string, unknown> | null;
   error?: AssistantCommandError | null;
@@ -55,6 +94,7 @@ export interface ActionProposalSnapshot {
   destination_tab_id?: string | null;
   expected_effect: string;
   parameters: Record<string, unknown>;
+  approved_steps?: ApprovedActionStepSnapshot[];
   document_revision: number;
   page_url: string;
   session_id: string;
@@ -88,6 +128,14 @@ export interface AssistantCommandResult {
   command_id: string;
   conversation_id?: string | null;
   state: AssistantTaskState;
+  outcome_status?:
+    | "pending"
+    | "verified"
+    | "failed"
+    | "uncertain"
+    | "rejected"
+    | "cancelled"
+    | "timed_out";
   capability: string | null;
   intent_source?: "deterministic" | "local_model" | "explicit" | null;
   interpretation?: string | null;
@@ -100,6 +148,7 @@ export interface AssistantCommandResult {
   output?: AssistantTitleOutput | Record<string, unknown> | null;
   error?: AssistantCommandError | null;
   clarification?: string | null;
+  metrics?: ExecutionMetricsSnapshot | null;
   started_at: string;
   finished_at?: string | null;
   duration_ms?: number | null;
@@ -263,6 +312,10 @@ export interface Bridge {
     proposalId: string,
   ): Promise<AssistantCommandResult>;
   cancelAssistant?(commandId: string): Promise<AssistantCommandResult>;
+  emergencyStopAssistant?(): Promise<{
+    stopped_command_ids: string[];
+    uncertain_command_ids: string[];
+  }>;
   resetAssistant?(): Promise<void>;
   voiceStatus?(): Promise<VoiceStatus | null>;
   updateVoiceSettings?(

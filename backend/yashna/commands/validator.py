@@ -43,23 +43,27 @@ def compute_proposal_digest(
     page_url: str,
     session_id: str,
     expires_at: str,
+    approved_steps: list[dict[str, Any]] | None = None,
 ) -> str:
     """Compute canonical SHA-256 binding digest for a single-use action proposal."""
+    data: dict[str, Any] = {
+        "proposal_id": proposal_id,
+        "command_id": command_id,
+        "step_id": step_id,
+        "capability": capability,
+        "target_tab_id": target_tab_id,
+        "destination_tab_id": destination_tab_id,
+        "destination": destination,
+        "parameters": parameters,
+        "document_revision": document_revision,
+        "page_url": page_url,
+        "session_id": session_id,
+        "expires_at": expires_at,
+    }
+    if approved_steps:
+        data["approved_steps"] = approved_steps
     payload = json.dumps(
-        {
-            "proposal_id": proposal_id,
-            "command_id": command_id,
-            "step_id": step_id,
-            "capability": capability,
-            "target_tab_id": target_tab_id,
-            "destination_tab_id": destination_tab_id,
-            "destination": destination,
-            "parameters": parameters,
-            "document_revision": document_revision,
-            "page_url": page_url,
-            "session_id": session_id,
-            "expires_at": expires_at,
-        },
+        data,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
@@ -68,6 +72,11 @@ def compute_proposal_digest(
 
 
 def verify_proposal_digest(proposal: ActionProposal) -> bool:
+    steps_payload = (
+        [s.model_dump() for s in proposal.approved_steps]
+        if proposal.approved_steps
+        else None
+    )
     expected = compute_proposal_digest(
         proposal_id=proposal.proposal_id,
         command_id=proposal.command_id,
@@ -81,6 +90,7 @@ def verify_proposal_digest(proposal: ActionProposal) -> bool:
         page_url=proposal.page_url,
         session_id=proposal.session_id,
         expires_at=proposal.expires_at,
+        approved_steps=steps_payload,
     )
     return hmac.compare_digest(expected, proposal.binding_digest)
 
@@ -253,7 +263,8 @@ class CommandValidator:
         seen_ids: set[str] = set()
         step_by_id = {}
         tools: list[ToolDefinition] = []
-        action_step_count = 0
+        bound_origins: set[str] = set()
+        nav_action_count = 0
 
         for step in plan.steps:
             if step.step_id in seen_ids:
@@ -289,16 +300,22 @@ class CommandValidator:
                     "Capability is not allowed in normal scope.",
                 )
             if tool.requires_approval:
-                action_step_count += 1
                 if not step.requires_approval or not plan.requires_approval:
                     raise CommandValidationError(
                         "APPROVAL_REQUIRED",
                         f"Capability '{step.capability}' requires explicit user approval.",
                     )
-                if action_step_count > 1:
+                if not step.capability.startswith("page."):
+                    nav_action_count += 1
+                    if nav_action_count > 1:
+                        raise CommandValidationError(
+                            "INVALID_PLAN",
+                            "At most one tab-navigation action step is allowed per plan.",
+                        )
+                if not step.verification_method.strip():
                     raise CommandValidationError(
                         "INVALID_PLAN",
-                        "At most one user-approved action step is allowed per plan.",
+                        f"Action step '{step.step_id}' must declare a verification method.",
                     )
 
             if step.expected_output != tool.output_model.__name__:
@@ -308,14 +325,46 @@ class CommandValidator:
                 )
             try:
                 validated_args = tool.input_model.model_validate(step.arguments)
-            except ValidationError:
+            except ValidationError as exc:
+                msg = str(exc)
+                if "Sensitive" in msg or "Submit" in msg.title():
+                    raise CommandValidationError(
+                        "CAPABILITY_NOT_ALLOWED",
+                        "Sensitive credential, OTP, payment, or form-submission interaction is blocked.",
+                    ) from None
                 raise CommandValidationError(
                     "INVALID_ARGUMENTS",
                     f"Invalid arguments for capability '{step.capability}'.",
                 ) from None
 
+            args_dump = validated_args.model_dump()
+            if (
+                step.target_element_id is not None
+                and "element_id" in args_dump
+                and step.target_element_id != args_dump["element_id"]
+            ):
+                raise CommandValidationError(
+                    "INVALID_PLAN",
+                    "Step target_element_id does not match step arguments.",
+                )
+            if step.target_origin:
+                bound_origins.add(step.target_origin)
+            arg_origin = args_dump.get("target_origin")
+            if isinstance(arg_origin, str) and arg_origin:
+                if step.target_origin and arg_origin != step.target_origin:
+                    raise CommandValidationError(
+                        "ORIGIN_MISMATCH",
+                        "Action step origin does not match bound page origin.",
+                    )
+                bound_origins.add(arg_origin)
+            if len(bound_origins) > 1:
+                raise CommandValidationError(
+                    "ORIGIN_MISMATCH",
+                    "Multi-step webpage interaction plan cannot span multiple origins without separate authorization.",
+                )
+
             if step.capability == "tab.switch" and known_normal_tabs is not None:
-                target_id = validated_args.model_dump().get("target_tab_id")
+                target_id = args_dump.get("target_tab_id")
                 if target_id not in known_normal_tabs:
                     raise CommandValidationError(
                         "UNAUTHORIZED_TAB",

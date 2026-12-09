@@ -326,6 +326,15 @@ def test_desktop_channel_authentication_and_no_secret_logs(caplog):
         assert payload["authenticated"] is True
         assert payload["session_id"] == session_id
         assert payload["capabilities"] == [
+            "page.clear",
+            "page.click",
+            "page.focus",
+            "page.inspect",
+            "page.scroll",
+            "page.select_option",
+            "page.toggle_checkbox",
+            "page.type",
+            "page.wait_for",
             "tab.activate_link",
             "tab.go_back",
             "tab.go_forward",
@@ -349,6 +358,15 @@ def test_desktop_channel_authentication_and_no_secret_logs(caplog):
 def test_tool_registry_blocks_writes_and_private_scope():
     registry = ToolRegistry()
     assert registry.list_names() == [
+        "page.clear",
+        "page.click",
+        "page.focus",
+        "page.inspect",
+        "page.scroll",
+        "page.select_option",
+        "page.toggle_checkbox",
+        "page.type",
+        "page.wait_for",
         "tab.activate_link",
         "tab.go_back",
         "tab.go_forward",

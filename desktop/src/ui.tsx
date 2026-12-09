@@ -47,6 +47,7 @@ const TERMINAL_STATES = new Set([
   "REJECTED",
   "TIMED_OUT",
   "CANCELLED",
+  "UNCERTAIN",
 ]);
 function Shell() {
   const [state, set] = useState<Snapshot>({
@@ -587,6 +588,7 @@ function AssistantSidebar({
         case "REJECTED":
         case "TIMED_OUT":
         case "CANCELLED":
+        case "UNCERTAIN":
           if (submitting) return "Thinking";
           if (
             displayed.clarification ||
@@ -1368,6 +1370,53 @@ function AssistantSidebar({
               Reset
             </button>
           )}
+          {window.yashna.emergencyStopAssistant && (
+            <button
+              type="button"
+              className="assistant-emergency"
+              disabled={!assistantReady}
+              onClick={async () => {
+                setAssistantError("");
+                try {
+                  await stopAllVoiceHardware?.(true);
+                  const stopped =
+                    await window.yashna.emergencyStopAssistant?.();
+                  if (stopped) {
+                    setLocalResult((prev) =>
+                      prev && !TERMINAL_STATES.has(prev.state)
+                        ? {
+                            ...prev,
+                            state: "CANCELLED",
+                            outcome_status: "cancelled",
+                            proposal: null,
+                            error: {
+                              code: "CANCELLED",
+                              message: "Halted by emergency stop.",
+                            },
+                          }
+                        : prev,
+                    );
+                    if (
+                      stopped.stopped_command_ids.length > 0 ||
+                      stopped.uncertain_command_ids.length > 0
+                    ) {
+                      setAssistantError(
+                        `Emergency stop halted ${stopped.stopped_command_ids.length} active command(s).`,
+                      );
+                    }
+                  }
+                } catch (err) {
+                  setAssistantError(
+                    err instanceof Error
+                      ? err.message
+                      : "Emergency stop failed.",
+                  );
+                }
+              }}
+            >
+              Emergency stop
+            </button>
+          )}
         </div>
       </form>
       {assistantError && (
@@ -1384,6 +1433,22 @@ function AssistantSidebar({
               ? ` · ${displayed.duration_ms} ms`
               : ""}
           </p>
+          {displayed.state === "UNCERTAIN" && (
+            <p className="assistant-uncertain" role="status">
+              Outcome uncertain — stopped safely without retrying side-effecting
+              operations.
+            </p>
+          )}
+          {displayed.metrics && (
+            <p className="assistant-metrics">
+              Timing (ms): inspect {displayed.metrics.inspect_latency_ms} ·
+              resolve {displayed.metrics.resolution_latency_ms} · plan{" "}
+              {displayed.metrics.planning_latency_ms} · exec{" "}
+              {displayed.metrics.execution_latency_ms} · verify{" "}
+              {displayed.metrics.verification_latency_ms} · total{" "}
+              {displayed.metrics.total_latency_ms}
+            </p>
+          )}
           {displayed.intent_source && (
             <p className="assistant-source">
               {usesModel
@@ -1415,6 +1480,20 @@ function AssistantSidebar({
                 <strong>Expected effect:</strong>{" "}
                 {displayed.proposal.expected_effect}
               </p>
+              {Array.isArray(displayed.proposal.approved_steps) &&
+                displayed.proposal.approved_steps.length > 0 && (
+                  <ol className="assistant-steps-detail">
+                    {displayed.proposal.approved_steps.map((s) => (
+                      <li key={s.step_id}>
+                        <code>{s.capability}</code>
+                        {s.target_element_id ? ` [${s.target_element_id}]` : ""}
+                        {s.verification_method
+                          ? ` · verify: ${s.verification_method}`
+                          : ""}
+                      </li>
+                    ))}
+                  </ol>
+                )}
               <p className="assistant-proposal-meta">
                 Single-use · rev {displayed.proposal.document_revision}
               </p>
@@ -1610,6 +1689,85 @@ function AssistantOutputView({ output }: { output: Record<string, unknown> }) {
                   )}
               </div>
             )}
+            {"elements" in item && Array.isArray(item.elements) && (
+              <div>
+                <p>
+                  Inspected elements ({item.elements.length}, rev{" "}
+                  {String(item.document_revision ?? item.doc_revision ?? 0)},
+                  untrusted):
+                </p>
+                <ul>
+                  {(
+                    item.elements as {
+                      element_id?: string;
+                      role?: string;
+                      accessible_name?: string;
+                      enabled?: boolean;
+                      sensitive?: boolean;
+                    }[]
+                  )
+                    .slice(0, 12)
+                    .map((el, i) => (
+                      <li key={i}>
+                        <code>{el.element_id}</code> · {el.role}:{" "}
+                        {el.accessible_name || "(unlabeled)"}
+                        {!el.enabled ? " [disabled]" : ""}
+                        {el.sensitive ? " [sensitive-blocked]" : ""}
+                      </li>
+                    ))}
+                </ul>
+              </div>
+            )}
+            {"waited_ms" in item && "found" in item && (
+              <p>
+                Wait condition ({String(item.query || "condition")}):{" "}
+                <span>
+                  {item.found ? "Satisfied" : "Not met"} (
+                  {String(item.waited_ms ?? 0)} ms
+                  {item.matched_label ? ` · ${String(item.matched_label)}` : ""}
+                  )
+                </span>
+              </p>
+            )}
+            {"verified" in item &&
+              "element_role" in item &&
+              "action" in item && (
+                <div>
+                  <p>
+                    Verified ({String(item.action)}):{" "}
+                    <span>{String(item.element_name || "viewport")}</span>
+                  </p>
+                  {typeof item.value_preview === "string" &&
+                    item.value_preview.length > 0 && (
+                      <p>
+                        Value: <span>{item.value_preview}</span>
+                      </p>
+                    )}
+                  {typeof item.checked === "boolean" && (
+                    <p>
+                      Checked: <span>{item.checked ? "yes" : "no"}</span>
+                    </p>
+                  )}
+                  {typeof item.selected_option === "string" &&
+                    item.selected_option.length > 0 && (
+                      <p>
+                        Selected: <span>{item.selected_option}</span>
+                      </p>
+                    )}
+                  {typeof item.observed_detail === "string" &&
+                    item.observed_detail.length > 0 && (
+                      <p>
+                        Outcome: <span>{item.observed_detail}</span>
+                      </p>
+                    )}
+                  {typeof item.post_text_preview === "string" &&
+                    item.post_text_preview.length > 0 && (
+                      <p>
+                        Page state: <span>{item.post_text_preview}</span>
+                      </p>
+                    )}
+                </div>
+              )}
           </div>
         );
       })}

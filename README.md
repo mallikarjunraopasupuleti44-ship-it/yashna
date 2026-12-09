@@ -1,6 +1,6 @@
 # YASHNA
 
-Yashna is a personal, Windows-first Chromium browser project. The desktop shell combines independent Chromium tabs with a local FastAPI command service. Voice and broader automation are later milestones.
+Yashna is a personal, Windows-first Chromium browser project combining independent Chromium tabs, a local FastAPI command coordinator, offline voice controls (`Faster-Whisper`, `Sherpa-ONNX`, `Silero VAD`, `Piper TTS`), local Ollama planning, and capability-scoped webpage interaction. Memory/learning and background scheduling are later milestones.
 
 ## Launch the desktop on Windows
 
@@ -87,7 +87,15 @@ In a normal browser window, the right-hand **Assistant** sidebar connects over a
   - `tab.switch` — switch focus between authorized normal tabs (`Switch to tab 2`)
   - `tab.activate_link` — propose opening a verified visible HTTP(S) webpage link (`Open the Docs link`)
 
-The sidebar supports multi-turn clarification (for example refining a vague request across turns before providing a destination URL), **Approve** / **Reject** action confirmation, **Cancel**, and **Reset** for temporary in-memory conversation context. Arbitrary DOM clicks, form submissions, messaging, purchases, script execution, shell commands, password/cookie inspection, and private windows remain rejected. Private windows omit the Assistant controls and have no AI channel access.
+The sidebar supports multi-turn clarification (for example refining a vague request or disambiguating webpage controls across turns), **Approve** / **Reject** action confirmation, **Cancel**, **Emergency stop**, and **Reset** for temporary in-memory conversation context. Sensitive password/OTP/payment inputs, form submissions, external messaging, purchases, script execution, shell commands, password/cookie inspection, and private windows remain rejected. Private windows omit the Assistant controls and have no AI channel access.
+
+## Universal webpage interaction (Phase 5, milestone 1)
+
+Normal windows support structured DOM inspection and approval-gated interaction inside authorized HTTP(S) tabs via Isolated World (`YASHNA_ISOLATED_WORLD_ID`) and native Chromium input events:
+
+- **Webpage understanding (`page.inspect`) & dynamic wait (`page.wait_for`)**: Inspects visible buttons, links, textboxes, searchboxes, dropdowns (`combobox`), checkboxes, radio buttons, headings, landmarks, and enabled/disabled states bound to opaque single-session `el_*` element IDs (redacting/blocking password, OTP, payment, token, and hidden fields before serialization). Supports bounded polling (`page.wait_for`) for dynamically rendered elements or visible text (`200–15000 ms`, cancellable).
+- **Approval-gated DOM interactions**: `page.click`, `page.focus`, `page.type`, `page.clear`, `page.select_option`, `page.toggle_checkbox`, and `page.scroll` execute sequential `Understand → Inspect → Plan → Validate → Obtain authorization → Execute → Verify → Report` pipelines (`ActionProposal.approved_steps`) with anti-clickjacking `elementFromPoint` hit-testing, origin/docRevision/epoch binding, per-step postcondition checks, `TaskState.UNCERTAIN` non-retry halts when postconditions cannot be verified, and one-click **Emergency stop** (`POST /v1/emergency-stop`).
+- **Modular website adapters (`backend/yashna/adapters/`)**: Versioned `AdapterRegistry` routing `GenericWebAdapter`, `LocalAcceptancePortalAdapter`, and read-only/scaffold `WhatsAppWebAdapter`, `GmailWebAdapter`, and `CollegePortalAdapter` with login-expiry/CAPTCHA blocking and layout-change detection (live external messaging/submissions remain disabled).
 
 ## Voice commands (Phase 4, milestones 1–2)
 

@@ -44,6 +44,7 @@ def format_spoken_command_response(result: dict[str, Any]) -> str:
     if state == "AWAITING_APPROVAL":
         prop = result.get("proposal")
         if isinstance(prop, dict):
+            steps = prop.get("approved_steps")
             label = sanitize_transcript_text(
                 str(prop.get("action_label") or "action"), 80
             )
@@ -53,11 +54,24 @@ def format_spoken_command_response(result: dict[str, Any]) -> str:
                 if dest.startswith("http")
                 else sanitize_transcript_text(dest, 80)
             )
+            if isinstance(steps, list) and len(steps) > 1:
+                return (
+                    f"Ready to perform {len(steps)} actions on {host}. "
+                    "Please review and click Approve in the panel to proceed, or Reject to cancel."
+                )
             return (
                 f"Ready to {label.lower()} targeting {host}. "
                 "Please click Approve in the assistant panel to proceed, or Reject to cancel."
             )
         return "Action confirmation required. Click Approve or Reject in the panel."
+
+    if state == "UNCERTAIN":
+        err = result.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return sanitize_transcript_text(
+                f"Outcome uncertain and stopped safely. {err['message']}", 240
+            )
+        return "Action outcome is uncertain and was stopped safely. Please inspect the page before retrying."
 
     if state == "CANCELLED":
         return "Okay, the task was cancelled."
@@ -87,6 +101,38 @@ def format_spoken_command_response(result: dict[str, Any]) -> str:
 
         if "summary" in item and isinstance(item["summary"], str):
             return f"Here is the summary. {_truncate_sentences(item['summary'], 320)}"
+
+        if (
+            item.get("verified") is True
+            and "elements" not in item
+            and "query" not in item
+            and "sanitized_final_url" not in item
+            and "target_tab_id" not in item
+        ):
+            act = str(item.get("action") or "action")
+            el_name = sanitize_transcript_text(str(item.get("element_name") or ""), 80)
+            detail = sanitize_transcript_text(
+                str(item.get("observed_detail") or ""), 140
+            )
+            if detail:
+                return detail if detail.endswith(".") else f"{detail}."
+            if el_name:
+                return f"Completed {act} on {el_name}."
+            return f"Completed {act}."
+
+        if "elements" in item and isinstance(item["elements"], list):
+            el_cnt = len(item["elements"])
+            h_cnt = len(item.get("headings") or [])
+            page_state = sanitize_transcript_text(
+                str(item.get("page_state") or "page"), 60
+            )
+            return f"Inspected {page_state}: found {el_cnt} visible controls and {h_cnt} headings."
+
+        if "found" in item and "waited_ms" in item:
+            label = sanitize_transcript_text(
+                str(item.get("matched_label") or item.get("query") or "condition"), 80
+            )
+            return f"Verified '{label}' appeared after {int(item.get('waited_ms') or 0)} milliseconds."
 
         if item.get("verified") is True:
             if "target_tab_id" in item:

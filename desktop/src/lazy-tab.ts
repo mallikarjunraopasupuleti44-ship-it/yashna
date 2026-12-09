@@ -1,5 +1,11 @@
 import type { TabState } from "./contract";
-import type { VerifiedNavigationResult } from "./guest";
+import type {
+  DomInspectResult,
+  DomInteractionRequest,
+  DomInteractionResult,
+  DomWaitResult,
+  VerifiedNavigationResult,
+} from "./guest";
 import { restoreAddress } from "./workspace.ts";
 export interface TabMetadataSnapshot<TSession> {
   session: TSession;
@@ -33,6 +39,28 @@ interface LiveTab<TSession = unknown> {
   readPageSnapshot?(
     expectedSession: TSession,
   ): Promise<TabPageSnapshot<TSession>>;
+  inspectPageDom?(
+    expectedSession: TSession,
+    epoch: string,
+  ): Promise<DomInspectResult<TSession>>;
+  performElementAction?(
+    expectedSession: TSession,
+    req: DomInteractionRequest,
+  ): Promise<DomInteractionResult>;
+  scrollPageVerified?(
+    expectedSession: TSession,
+    direction: "down" | "up" | "top" | "bottom",
+    amountPx?: number,
+    expectedOrigin?: string,
+  ): Promise<DomInteractionResult>;
+  waitForDomConditionVerified?(
+    expectedSession: TSession,
+    query: string,
+    targetRole?: string,
+    timeoutMs?: number,
+    expectedOrigin?: string,
+    signal?: AbortSignal,
+  ): Promise<DomWaitResult>;
   navigateVerified?(
     expectedSession: TSession,
     url: unknown,
@@ -124,6 +152,57 @@ export function lazyTab<TSession = unknown>(
       if (typeof tab.readPageSnapshot !== "function")
         throw Error("Tab content inspection unavailable");
       return tab.readPageSnapshot(expectedSession);
+    },
+    async inspectPageDom(expectedSession: TSession, epoch: string) {
+      const tab = requireLive();
+      if (typeof tab.inspectPageDom !== "function")
+        throw Error("Structured DOM inspection unavailable");
+      return tab.inspectPageDom(expectedSession, epoch);
+    },
+    async performElementAction(
+      expectedSession: TSession,
+      req: DomInteractionRequest,
+    ) {
+      const tab = requireLive();
+      if (typeof tab.performElementAction !== "function")
+        throw Error("Element interaction unavailable");
+      return tab.performElementAction(expectedSession, req);
+    },
+    async scrollPageVerified(
+      expectedSession: TSession,
+      direction: "down" | "up" | "top" | "bottom",
+      amountPx = 480,
+      expectedOrigin = "",
+    ) {
+      const tab = requireLive();
+      if (typeof tab.scrollPageVerified !== "function")
+        throw Error("Page scroll unavailable");
+      return tab.scrollPageVerified(
+        expectedSession,
+        direction,
+        amountPx,
+        expectedOrigin,
+      );
+    },
+    async waitForDomConditionVerified(
+      expectedSession: TSession,
+      query: string,
+      targetRole = "",
+      timeoutMs = 5000,
+      expectedOrigin = "",
+      signal?: AbortSignal,
+    ) {
+      const tab = requireLive();
+      if (typeof tab.waitForDomConditionVerified !== "function")
+        throw Error("Condition wait unavailable");
+      return tab.waitForDomConditionVerified(
+        expectedSession,
+        query,
+        targetRole,
+        timeoutMs,
+        expectedOrigin,
+        signal,
+      );
     },
     async navigateVerified(expectedSession: TSession, url: unknown) {
       const tab = requireLive();

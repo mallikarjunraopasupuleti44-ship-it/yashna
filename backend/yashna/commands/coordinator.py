@@ -14,20 +14,29 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from yashna.adapters import AdapterRegistry
 from yashna.ai.provider import DisabledLocalModelProvider, LocalModelProvider
 
 from .conversation import ConversationSession, ConversationStore, PendingClarification
-from .intent import IntentRecognizer, PlanResolution
+from .intent import (
+    IntentRecognizer,
+    PendingPageActionSpec,
+    PlanResolution,
+)
 from .models import (
     TERMINAL_TASK_STATES,
     ActionProposal,
+    ActionVerificationReport,
+    ApprovedActionStepSummary,
     BrokerActionRequest,
     BrokerActionResult,
     CommandError,
     CommandResult,
     CommandSubmission,
     ConversationActionOutput,
+    ExecutionMetrics,
     ExecutionPlan,
+    PageStructureOutput,
     PlanStep,
     PlanStepResult,
     TabSummaryOutput,
@@ -36,7 +45,7 @@ from .models import (
     sanitize_http_url,
     utc_iso_now,
 )
-from .registry import ToolDefinition, ToolRegistry
+from .registry import _BLOCKED_ACTION_LABEL_RE, ToolDefinition, ToolRegistry
 from .validator import (
     CommandValidationError,
     CommandValidator,
@@ -190,14 +199,65 @@ def _describe_proposal(
             target_id,
             f"Switch focus to normal tab '{dest_label}'",
         )
-    link_url = str(args["link_url"])
-    link_text = str(args.get("link_text") or "")
-    label = f"'{link_text}' -> {link_url}" if link_text else link_url
+    if cap == "tab.activate_link":
+        link_url = str(args["link_url"])
+        link_text = str(args.get("link_text") or "")
+        label = f"'{link_text}' -> {link_url}" if link_text else link_url
+        return (
+            "Open visible link",
+            link_url,
+            None,
+            f"Navigate the active normal tab via visible link {label}",
+        )
+    origin = str(args.get("target_origin") or page_url or "authorized tab")
+    el_name = str(args.get("expected_name") or args.get("element_id") or "control")
+    if cap == "page.click":
+        return (
+            "Click webpage control",
+            origin,
+            None,
+            f"Click visible control '{el_name}' on {origin}",
+        )
+    if cap == "page.focus":
+        return (
+            "Focus webpage control",
+            origin,
+            None,
+            f"Focus visible control '{el_name}' on {origin}",
+        )
+    if cap == "page.type":
+        preview = str(args.get("text") or "")[:40]
+        return (
+            "Enter text",
+            origin,
+            None,
+            f"Type '{preview}' into non-sensitive field '{el_name}'",
+        )
+    if cap == "page.clear":
+        return (
+            "Clear input field",
+            origin,
+            None,
+            f"Clear text in non-sensitive field '{el_name}'",
+        )
+    if cap == "page.select_option":
+        opt = str(args.get("option_label") or args.get("option_value") or "")
+        return (
+            "Select dropdown option",
+            origin,
+            None,
+            f"Select option '{opt}' in '{el_name}'",
+        )
+    if cap == "page.toggle_checkbox":
+        tgt = args.get("target_checked")
+        verb = "Check" if tgt is True else ("Uncheck" if tgt is False else "Toggle")
+        return (f"{verb} control", origin, None, f"{verb} visible control '{el_name}'")
+    direction = str(args.get("direction") or "down")
     return (
-        "Open visible link",
-        link_url,
+        "Scroll webpage",
+        origin,
         None,
-        f"Navigate the active normal tab via visible link {label}",
+        f"Scroll webpage viewport {direction} on {origin}",
     )
 
 
@@ -209,6 +269,22 @@ class _ApprovalEntry:
     consumed: bool = False
     decision_event: asyncio.Event = field(default_factory=asyncio.Event)
     decision: Literal["approve", "reject"] | None = None
+
+
+def _outcome_status_for_state(state: TaskState) -> str:
+    if state == TaskState.COMPLETED:
+        return "verified"
+    if state == TaskState.UNCERTAIN:
+        return "uncertain"
+    if state == TaskState.FAILED:
+        return "failed"
+    if state == TaskState.REJECTED:
+        return "rejected"
+    if state == TaskState.CANCELLED:
+        return "cancelled"
+    if state == TaskState.TIMED_OUT:
+        return "timed_out"
+    return "pending"
 
 
 @dataclass
@@ -234,6 +310,12 @@ class _CommandRecord:
     clarification: str | None = None
     finished_at: str | None = None
     duration_ms: int | None = None
+    inspect_ms: int = 0
+    resolution_ms: int = 0
+    planning_ms: int = 0
+    exec_ms: int = 0
+    verify_ms: int = 0
+    dispatched_side_effect: bool = False
     history: list[TaskTransition] = field(default_factory=list)
     pending_action: BrokerActionRequest | None = None
     task: asyncio.Task[None] | None = None
@@ -241,10 +323,34 @@ class _CommandRecord:
     subscribers: list[asyncio.Queue[CommandResult | None]] = field(default_factory=list)
 
     def snapshot(self) -> CommandResult:
+        metrics = (
+            ExecutionMetrics(
+                inspect_latency_ms=self.inspect_ms,
+                resolution_latency_ms=self.resolution_ms,
+                planning_latency_ms=self.planning_ms,
+                execution_latency_ms=self.exec_ms,
+                verification_latency_ms=self.verify_ms,
+                total_latency_ms=self.duration_ms
+                if self.duration_ms is not None
+                else max(0, int((time.monotonic() - self.started_mono) * 1000)),
+            )
+            if any(
+                (
+                    self.inspect_ms,
+                    self.resolution_ms,
+                    self.planning_ms,
+                    self.exec_ms,
+                    self.verify_ms,
+                    self.duration_ms is not None,
+                )
+            )
+            else None
+        )
         return CommandResult(
             command_id=self.command_id,
             conversation_id=self.conversation_id,
             state=self.state,
+            outcome_status=_outcome_status_for_state(self.state),  # type: ignore[arg-type]
             capability=self.capability,
             intent_source=self.intent_source,  # type: ignore[arg-type]
             interpretation=self.interpretation,
@@ -258,6 +364,7 @@ class _CommandRecord:
             output=self.output,
             error=self.error,
             clarification=self.clarification,
+            metrics=metrics,
             started_at=self.started_at,
             finished_at=self.finished_at,
             duration_ms=self.duration_ms,
@@ -277,6 +384,7 @@ class CommandCoordinator:
         dispatcher: ActionDispatcher | None = None,
         local_model: LocalModelProvider | None = None,
         conversations: ConversationStore | None = None,
+        adapters: AdapterRegistry | None = None,
         max_retained_commands: int = 200,
     ) -> None:
         self.registry = registry or ToolRegistry()
@@ -287,6 +395,7 @@ class CommandCoordinator:
         self.validator = validator or CommandValidator(self.registry)
         self.dispatcher: ActionDispatcher = dispatcher or HttpBrokerDispatcher()
         self.conversations = conversations or ConversationStore()
+        self.adapters = adapters or AdapterRegistry()
         self._records: dict[str, _CommandRecord] = {}
         self._approvals: dict[str, _ApprovalEntry] = {}
         self._max_retained = max(10, max_retained_commands)
@@ -341,6 +450,9 @@ class CommandCoordinator:
         duration_ms: int | None = None,
         output: dict[str, Any] | None = None,
         error: CommandError | None = None,
+        outcome_status: Literal["pending", "verified", "failed", "uncertain"]
+        | None = None,
+        verification: ActionVerificationReport | None = None,
         pending_action: BrokerActionRequest | None = None,
         emit: bool = True,
     ) -> None:
@@ -353,6 +465,12 @@ class CommandCoordinator:
                 else current.duration_ms,
                 "output": output if output is not None else current.output,
                 "error": error if error is not None else current.error,
+                "outcome_status": outcome_status
+                if outcome_status is not None
+                else current.outcome_status,
+                "verification": verification
+                if verification is not None
+                else current.verification,
             }
         )
         record.pending_action = pending_action
@@ -571,6 +689,39 @@ class CommandCoordinator:
         conv = self.conversations.reset(session_id, conversation_id)
         return conv.summary()
 
+    async def emergency_stop(self, session_id: str | None = None) -> dict[str, Any]:
+        """Immediately halt all queued/running commands and revoke unconsumed approvals."""
+        stopped_ids: list[str] = []
+        uncertain_ids: list[str] = []
+        for cid, rec in list(self._records.items()):
+            if session_id and rec.session_id and rec.session_id != session_id:
+                continue
+            if rec.state not in TERMINAL_TASK_STATES:
+                res = await self.cancel(cid)
+                stopped_ids.append(cid)
+                if (
+                    res.state == TaskState.UNCERTAIN
+                    or res.outcome_status == "uncertain"
+                ):
+                    uncertain_ids.append(cid)
+        for entry in self._approvals.values():
+            if (
+                not session_id or entry.session_id == session_id
+            ) and not entry.consumed:
+                entry.consumed = True
+                entry.decision = "reject"
+                entry.proposal = entry.proposal.model_copy(
+                    update={"status": "rejected"}
+                )
+                entry.decision_event.set()
+        if session_id:
+            conv = self.conversations.get_or_create(session_id)
+            conv.pending_clarification = None
+        return {
+            "stopped_command_ids": stopped_ids,
+            "uncertain_command_ids": uncertain_ids,
+        }
+
     async def cancel(self, command_id: str) -> CommandResult:
         record = self._records.get(command_id)
         if record is None:
@@ -677,7 +828,12 @@ class CommandCoordinator:
         except asyncio.CancelledError:
             await self.dispatcher.cancel(record.command_id)
             if record.state not in TERMINAL_TASK_STATES:
-                err = CommandError(code="CANCELLED", message="Command was cancelled.")
+                msg = (
+                    "Command cancelled after side-effecting action was dispatched; verify webpage state."
+                    if record.dispatched_side_effect
+                    else "Command was cancelled."
+                )
+                err = CommandError(code="CANCELLED", message=msg)
                 self._mark_incomplete_steps(record, TaskState.CANCELLED, err)
                 self._transition(
                     record, TaskState.CANCELLED, "Command cancelled", error=err
@@ -693,17 +849,30 @@ class CommandCoordinator:
                     )
                     record.proposal = entry.proposal
             if record.state not in TERMINAL_TASK_STATES:
-                err = CommandError(
-                    code="TIMED_OUT",
-                    message="Command timed out before completing.",
-                )
-                self._mark_incomplete_steps(record, TaskState.TIMED_OUT, err)
-                self._transition(
-                    record,
-                    TaskState.TIMED_OUT,
-                    "Command exceeded deadline",
-                    error=err,
-                )
+                if record.dispatched_side_effect:
+                    err = CommandError(
+                        code="UNCERTAIN_OUTCOME",
+                        message="Action timed out after dispatch; outcome is uncertain and was not retried.",
+                    )
+                    self._mark_incomplete_steps(record, TaskState.UNCERTAIN, err)
+                    self._transition(
+                        record,
+                        TaskState.UNCERTAIN,
+                        "Dispatched action timed out; uncertain outcome",
+                        error=err,
+                    )
+                else:
+                    err = CommandError(
+                        code="TIMED_OUT",
+                        message="Command timed out before completing.",
+                    )
+                    self._mark_incomplete_steps(record, TaskState.TIMED_OUT, err)
+                    self._transition(
+                        record,
+                        TaskState.TIMED_OUT,
+                        "Command exceeded deadline",
+                        error=err,
+                    )
         except (
             CommandValidationError,
             ValidationError,
@@ -915,6 +1084,381 @@ class CommandCoordinator:
             source="deterministic",
         )
 
+    async def _resolve_page_inspection(
+        self,
+        record: _CommandRecord,
+        submission: CommandSubmission,
+        resolution: PlanResolution,
+        conv: ConversationSession,
+        session_id: str,
+        remaining_ms: int,
+    ) -> PlanResolution:
+        lookup = resolution.page_lookup
+        assert lookup is not None
+        actions: list[PendingPageActionSpec] = list(lookup.actions)
+        if not actions:
+            return PlanResolution(
+                status="unsupported", reason="No webpage actions requested."
+            )
+
+        pre_steps: list[PlanStep] = []
+        # If workflow explicitly opens with "Wait for X" followed by interactions, run read-only wait first.
+        if len(actions) > 1 and actions[0].capability == "page.wait_for":
+            wait_spec = actions.pop(0)
+            wait_req = BrokerActionRequest(
+                action_id=str(uuid4()),
+                command_id=record.command_id,
+                step_id="pre_wait",
+                capability="page.wait_for",
+                tab_id=submission.authorized_tab_id,
+                authorized_tab_id=submission.authorized_tab_id,
+                execution_scope="normal",
+                session_id=session_id,
+                deadline_ms=max(
+                    200, min(remaining_ms, wait_spec.wait_timeout_ms + 1000)
+                ),
+                arguments={
+                    "query": wait_spec.target_query,
+                    "timeout_ms": wait_spec.wait_timeout_ms,
+                },
+            )
+            record.pending_action = wait_req
+            self._emit(record)
+            try:
+                wait_res = await self.dispatcher.dispatch(
+                    wait_req, timeout_seconds=wait_req.deadline_ms / 1000.0
+                )
+            finally:
+                record.pending_action = None
+            if not wait_res.ok:
+                return PlanResolution(
+                    status="unsupported",
+                    reason=wait_res.error_message
+                    or f"Timed out waiting for '{wait_spec.target_query}'.",
+                )
+
+        t_insp = time.perf_counter()
+        insp_res = await self._dispatch_read_preflight(
+            record,
+            "page.inspect",
+            submission.authorized_tab_id,
+            session_id,
+            remaining_ms,
+        )
+        record.inspect_ms += max(0, int((time.perf_counter() - t_insp) * 1000))
+        if not insp_res.ok:
+            return PlanResolution(
+                status="unsupported",
+                reason=insp_res.error_message
+                or "Could not inspect authorized webpage structure.",
+            )
+
+        try:
+            snapshot = PageStructureOutput.model_validate(insp_res.data or {})
+        except ValidationError:
+            return PlanResolution(
+                status="unsupported",
+                reason="Inspected webpage structure failed schema validation.",
+            )
+
+        conv.last_url = snapshot.sanitized_url or conv.last_url
+        conv.last_title = snapshot.title or conv.last_title
+        adapter = self.adapters.resolve(snapshot.origin, snapshot.title)
+        ident = adapter.detect_page_state(snapshot)
+        if ident.login_state in {"expired", "challenge_required"}:
+            return PlanResolution(
+                status="disallowed",
+                reason=ident.blocked_reason
+                or "Webpage requires manual sign-in or challenge verification.",
+            )
+
+        t_res = time.perf_counter()
+        resolved_steps: list[PlanStep] = list(pre_steps)
+        last_step_id: str | None = None
+
+        for a_idx, spec in enumerate(actions):
+            step_id = f"s{len(resolved_steps) + 1}"
+            deps = [last_step_id] if last_step_id else []
+            if spec.capability == "page.inspect":
+                step = self.recognizer._step(
+                    step_id,
+                    "page.inspect",
+                    submission.authorized_tab_id,
+                    depends_on=deps,
+                    target_origin=snapshot.origin,
+                    expected_doc_revision=snapshot.document_revision,
+                    preconditions=["normal_scope", f"origin:{snapshot.origin}"],
+                    expected_postconditions=["elements_extracted"],
+                    verification_method="dom_snapshot_schema",
+                )
+                resolved_steps.append(step)
+                last_step_id = step_id
+                continue
+
+            if spec.capability not in adapter.supported_capabilities:
+                record.resolution_ms += max(
+                    0, int((time.perf_counter() - t_res) * 1000)
+                )
+                return PlanResolution(
+                    status="disallowed",
+                    reason=(
+                        f"Adapter '{adapter.adapter_id}' v{adapter.adapter_version} does not permit "
+                        f"'{spec.capability}' on {snapshot.origin or 'this site'}."
+                    ),
+                )
+
+            if spec.capability == "page.scroll":
+                step = self.recognizer._step(
+                    step_id,
+                    "page.scroll",
+                    submission.authorized_tab_id,
+                    depends_on=deps,
+                    arguments={
+                        "direction": spec.scroll_direction,
+                        "amount_px": spec.scroll_amount_px,
+                        "target_origin": snapshot.origin,
+                        "document_revision": snapshot.document_revision,
+                    },
+                    target_origin=snapshot.origin,
+                    expected_doc_revision=snapshot.document_revision,
+                    preconditions=[f"origin:{snapshot.origin}"],
+                    expected_postconditions=[f"scroll:{spec.scroll_direction}"],
+                    verification_method="scroll_position_recheck",
+                )
+                resolved_steps.append(step)
+                last_step_id = step_id
+                continue
+
+            if spec.capability == "page.wait_for":
+                step = self.recognizer._step(
+                    step_id,
+                    "page.wait_for",
+                    submission.authorized_tab_id,
+                    depends_on=deps,
+                    arguments={
+                        "query": spec.target_query,
+                        "timeout_ms": spec.wait_timeout_ms,
+                        "target_origin": snapshot.origin,
+                    },
+                    target_origin=snapshot.origin,
+                    expected_doc_revision=snapshot.document_revision,
+                    preconditions=[f"origin:{snapshot.origin}"],
+                    expected_postconditions=[f"visible_match:{spec.target_query}"],
+                    deadline_ms=spec.wait_timeout_ms + 2000,
+                    verification_method="element_visibility_poll",
+                )
+                resolved_steps.append(step)
+                last_step_id = step_id
+                continue
+
+            el = None
+            if spec.explicit_element_id:
+                el = next(
+                    (
+                        item
+                        for item in snapshot.elements
+                        if item.element_id == spec.explicit_element_id
+                    ),
+                    None,
+                )
+                if el is None:
+                    record.resolution_ms += max(
+                        0, int((time.perf_counter() - t_res) * 1000)
+                    )
+                    return PlanResolution(
+                        status="unsupported",
+                        reason="Previously selected webpage control is no longer visible; please inspect again.",
+                    )
+            else:
+                match = adapter.resolve_element(
+                    snapshot,
+                    query=spec.target_query,
+                    preferred_roles=spec.target_roles,
+                    index=spec.target_index,
+                )
+                if match.status == "ambiguous":
+                    record.resolution_ms += max(
+                        0, int((time.perf_counter() - t_res) * 1000)
+                    )
+                    opts = ", ".join(
+                        f"{i}. {c['label']} ({c['role']})"
+                        for i, c in enumerate(match.candidates[:8], start=1)
+                    )
+                    return PlanResolution(
+                        status="ambiguous",
+                        reason=match.reason or "Multiple matching elements found.",
+                        clarification=f"{match.reason} Choose an option: {opts}",
+                        clarification_kind="ambiguous_element",
+                        intended_capability=spec.capability,
+                        candidates=match.candidates,
+                        raw_steps=[a.to_dict() for a in actions]
+                        + [{"__ambiguous_idx": a_idx}],
+                    )
+                if match.status == "sensitive":
+                    record.resolution_ms += max(
+                        0, int((time.perf_counter() - t_res) * 1000)
+                    )
+                    return PlanResolution(
+                        status="disallowed",
+                        reason=match.reason
+                        or "Sensitive credential, OTP, or payment inputs cannot be automated.",
+                    )
+                if match.status in {"disabled", "missing", "layout_changed"}:
+                    record.resolution_ms += max(
+                        0, int((time.perf_counter() - t_res) * 1000)
+                    )
+                    return PlanResolution(
+                        status="unsupported",
+                        reason=match.reason
+                        or f"Control '{spec.target_query}' is unavailable.",
+                    )
+                el = match.element
+
+            assert el is not None
+            if el.sensitive:
+                record.resolution_ms += max(
+                    0, int((time.perf_counter() - t_res) * 1000)
+                )
+                return PlanResolution(
+                    status="disallowed",
+                    reason=f"Blocked interaction with sensitive '{el.accessible_name or el.role}' field.",
+                )
+            if not el.enabled:
+                record.resolution_ms += max(
+                    0, int((time.perf_counter() - t_res) * 1000)
+                )
+                return PlanResolution(
+                    status="unsupported",
+                    reason=f"Control '{el.accessible_name or el.role}' is currently disabled.",
+                )
+            if spec.capability == "page.click" and _BLOCKED_ACTION_LABEL_RE.search(
+                el.accessible_name
+            ):
+                record.resolution_ms += max(
+                    0, int((time.perf_counter() - t_res) * 1000)
+                )
+                return PlanResolution(
+                    status="disallowed",
+                    reason=(
+                        f"Control '{el.accessible_name}' is a blocked submit/payment/messaging/destructive action."
+                    ),
+                )
+
+            base_args: dict[str, Any] = {
+                "element_id": el.element_id,
+                "expected_role": el.role,
+                "expected_name": el.accessible_name,
+                "target_origin": snapshot.origin,
+                "document_revision": snapshot.document_revision,
+            }
+            pre = [
+                f"origin:{snapshot.origin}",
+                f"doc_revision:{snapshot.document_revision}",
+                f"element_visible:{el.element_id}",
+                f"element_enabled:{el.element_id}",
+                "non_sensitive:true",
+            ]
+            if spec.capability == "page.type":
+                args = {
+                    **base_args,
+                    "text": spec.text_value,
+                    "clear_first": spec.clear_first,
+                }
+                post = [f"value_equals:{spec.text_value[:60]}"]
+                v_method = "dom_value_recheck"
+            elif spec.capability == "page.clear":
+                args = base_args
+                post = ["value_equals:"]
+                v_method = "dom_value_empty_recheck"
+            elif spec.capability == "page.focus":
+                args = base_args
+                post = [f"active_element:{el.element_id}"]
+                v_method = "active_element_recheck"
+            elif spec.capability == "page.select_option":
+                q_opt = spec.option_query.strip().lower()
+                opt_match = next(
+                    (
+                        o
+                        for o in el.options
+                        if not o.disabled
+                        and (o.label.lower() == q_opt or o.value.lower() == q_opt)
+                    ),
+                    None,
+                )
+                if opt_match is None:
+                    matches = [
+                        o
+                        for o in el.options
+                        if not o.disabled
+                        and (q_opt in o.label.lower() or q_opt in o.value.lower())
+                    ]
+                    if len(matches) == 1:
+                        opt_match = matches[0]
+                if opt_match is None:
+                    record.resolution_ms += max(
+                        0, int((time.perf_counter() - t_res) * 1000)
+                    )
+                    avail = ", ".join(o.label or o.value for o in el.options[:8])
+                    return PlanResolution(
+                        status="unsupported",
+                        reason=(
+                            f"Option '{spec.option_query}' was not found in '{el.accessible_name}'. "
+                            + (f"Available: {avail}" if avail else "")
+                        ),
+                    )
+                args = {
+                    **base_args,
+                    "option_value": opt_match.value,
+                    "option_label": opt_match.label,
+                }
+                post = [f"selected_option:{opt_match.value or opt_match.label}"]
+                v_method = "selected_option_recheck"
+            elif spec.capability == "page.toggle_checkbox":
+                expected_state = (
+                    (not bool(el.checked))
+                    if spec.target_checked is None
+                    else bool(spec.target_checked)
+                )
+                args = {**base_args, "target_checked": expected_state}
+                post = [f"checked:{str(expected_state).lower()}"]
+                v_method = "checked_state_recheck"
+            else:
+                args = base_args
+                post = ["dom_effect_or_navigation"]
+                v_method = "post_click_effect_check"
+
+            step = self.recognizer._step(
+                step_id,
+                spec.capability,
+                submission.authorized_tab_id,
+                depends_on=deps,
+                arguments=args,
+                target_element_id=el.element_id,
+                target_origin=snapshot.origin,
+                expected_doc_revision=snapshot.document_revision,
+                preconditions=pre,
+                expected_postconditions=post,
+                verification_method=v_method,
+            )
+            resolved_steps.append(step)
+            last_step_id = step_id
+
+        record.resolution_ms += max(0, int((time.perf_counter() - t_res) * 1000))
+        return PlanResolution(
+            status="matched",
+            plan=ExecutionPlan(
+                command_id=record.command_id,
+                authorized_tab_id=submission.authorized_tab_id,
+                execution_scope="normal",
+                interpretation=lookup.interpretation
+                or f"Execute {len(resolved_steps)} verified webpage step(s)",
+                source="deterministic",
+                requires_approval=any(s.requires_approval for s in resolved_steps),
+                steps=resolved_steps,
+            ),
+            source="deterministic",
+        )
+
     async def _execute_pipeline(
         self,
         record: _CommandRecord,
@@ -947,6 +1491,7 @@ class CommandCoordinator:
 
         # 2. Intent recognition & multi-step plan construction.
         self._transition(record, TaskState.ROUTING, "Resolving intent and plan")
+        t_plan = time.perf_counter()
         remaining_ms = max(
             100,
             submission.deadline_ms
@@ -966,6 +1511,11 @@ class CommandCoordinator:
             resolution = await self._resolve_link_lookup(
                 record, submission, resolution, conv, session_id, remaining_ms
             )
+        elif resolution.status == "needs_page_inspection":
+            resolution = await self._resolve_page_inspection(
+                record, submission, resolution, conv, session_id, remaining_ms
+            )
+        record.planning_ms = max(0, int((time.perf_counter() - t_plan) * 1000))
 
         record.intent_source = resolution.source
         record.model_name = resolution.model_name
@@ -1030,6 +1580,19 @@ class CommandCoordinator:
                 "unsupported": "UNSUPPORTED_INTENT",
             }[resolution.status]
             if resolution.status == "ambiguous":
+                pending_actions_raw = [
+                    item
+                    for item in resolution.raw_steps
+                    if isinstance(item, dict) and "__ambiguous_idx" not in item
+                ]
+                ambiguous_idx = next(
+                    (
+                        int(item["__ambiguous_idx"])
+                        for item in resolution.raw_steps
+                        if isinstance(item, dict) and "__ambiguous_idx" in item
+                    ),
+                    0,
+                )
                 conv.pending_clarification = PendingClarification(
                     command_id=record.command_id,
                     original_instruction=submission.instruction,
@@ -1046,6 +1609,8 @@ class CommandCoordinator:
                         else 0
                     ),
                     page_url=conv.last_url,
+                    pending_page_actions=pending_actions_raw,
+                    ambiguous_action_index=ambiguous_idx,
                 )
             elif resolution.status == "disallowed":
                 conv.pending_clarification = None
@@ -1099,11 +1664,19 @@ class CommandCoordinator:
         record.steps = [
             PlanStepResult(
                 step_id=s.step_id,
+                action_id=s.action_id,
                 capability=s.capability,
                 depends_on=list(s.depends_on),
+                target_element_id=s.target_element_id,
+                target_origin=s.target_origin,
+                expected_doc_revision=s.expected_doc_revision,
+                preconditions=list(s.preconditions),
+                expected_postconditions=list(s.expected_postconditions),
+                verification_method=s.verification_method,
                 expected_output=s.expected_output,
                 requires_approval=s.requires_approval,
                 state=TaskState.PENDING,
+                outcome_status="pending",
             )
             for s in plan.steps
         ]
@@ -1136,6 +1709,13 @@ class CommandCoordinator:
         # 4. Execute validated steps sequentially, gating user-action steps on single-use approval.
         self._transition(record, TaskState.EXECUTING, "Executing validated plan")
         step_outputs: dict[str, dict[str, Any]] = {}
+        approval_steps = [s for s in plan.steps if s.requires_approval]
+        shared_approval_token: dict[str, Any] | None = None
+        final_approval_step_id = approval_steps[-1].step_id if approval_steps else None
+        active_origin = next(
+            (s.target_origin for s in plan.steps if s.target_origin), ""
+        )
+        active_adapter = self.adapters.resolve(active_origin, conv.last_title)
 
         for idx, (step, tool) in enumerate(zip(plan.steps, tools, strict=True)):
             try:
@@ -1165,44 +1745,62 @@ class CommandCoordinator:
             if remaining_ms < 50:
                 raise TimeoutError
 
-            approval_token: dict[str, Any] | None = None
+            step_approval_token: dict[str, Any] | None = None
             if tool.requires_approval:
-                gate_err, approval_token = await self._request_and_revalidate_approval(
-                    record=record,
-                    idx=idx,
-                    step=step,
-                    submission=submission,
-                    conv=conv,
-                    session_id=session_id,
-                    remaining_ms=remaining_ms,
-                    initial_meta=preflight_meta,
-                )
-                if gate_err is not None:
-                    term_state = (
-                        TaskState.TIMED_OUT
-                        if gate_err.code == "APPROVAL_EXPIRED"
-                        else TaskState.REJECTED
+                if shared_approval_token is None:
+                    (
+                        gate_err,
+                        shared_approval_token,
+                    ) = await self._request_and_revalidate_approval(
+                        record=record,
+                        idx=idx,
+                        step=step,
+                        all_approval_steps=approval_steps,
+                        submission=submission,
+                        conv=conv,
+                        session_id=session_id,
+                        remaining_ms=remaining_ms,
+                        initial_meta=preflight_meta,
                     )
-                    step_state = term_state
-                    self._update_step(
-                        record, idx, step_state, error=gate_err, emit=False
-                    )
-                    self._mark_incomplete_steps(record, step_state, gate_err)
-                    conv.add_turn(
-                        "assistant",
-                        gate_err.message,
-                        command_id=record.command_id,
-                        capability=step.capability,
-                        tab_id=submission.authorized_tab_id,
-                        state=term_state.value,
-                    )
-                    self._transition(
-                        record,
-                        term_state,
-                        "Approval gate closed action",
-                        error=gate_err,
-                    )
-                    return
+                    if gate_err is not None:
+                        term_state = (
+                            TaskState.TIMED_OUT
+                            if gate_err.code == "APPROVAL_EXPIRED"
+                            else TaskState.REJECTED
+                        )
+                        step_state = term_state
+                        self._update_step(
+                            record,
+                            idx,
+                            step_state,
+                            error=gate_err,
+                            outcome_status="failed",
+                            emit=False,
+                        )
+                        self._mark_incomplete_steps(record, step_state, gate_err)
+                        conv.add_turn(
+                            "assistant",
+                            gate_err.message,
+                            command_id=record.command_id,
+                            capability=step.capability,
+                            tab_id=submission.authorized_tab_id,
+                            state=term_state.value,
+                        )
+                        self._transition(
+                            record,
+                            term_state,
+                            "Approval gate closed action",
+                            error=gate_err,
+                        )
+                        return
+                step_approval_token = {
+                    **shared_approval_token,
+                    "step_id": step.step_id,
+                    "action_id": step.action_id,
+                    "target_element_id": step.target_element_id,
+                    "target_origin": step.target_origin,
+                    "expected_doc_revision": step.expected_doc_revision,
+                }
 
             remaining_ms = submission.deadline_ms - int(
                 (time.monotonic() - record.started_mono) * 1000
@@ -1211,43 +1809,65 @@ class CommandCoordinator:
                 raise TimeoutError
 
             step_start = time.monotonic()
+            step_verif: ActionVerificationReport | None = None
             if tool.requires_broker:
                 action = self._build_action(
                     command_id=plan.command_id,
                     step=step,
                     session_id=session_id,
                     remaining_ms=remaining_ms,
-                    approval_token=approval_token,
+                    approval_token=step_approval_token,
                 )
+                if tool.requires_approval:
+                    record.dispatched_side_effect = True
                 self._update_step(
                     record, idx, TaskState.EXECUTING, pending_action=action
                 )
                 broker_result = await self.dispatcher.dispatch(
                     action, timeout_seconds=remaining_ms / 1000.0
                 )
+                record.dispatched_side_effect = False
                 step_dur = max(0, int((time.monotonic() - step_start) * 1000))
+                record.exec_ms += step_dur
                 if not broker_result.ok:
+                    is_uncertain = broker_result.error_code == "UNCERTAIN_OUTCOME"
+                    term_st = TaskState.UNCERTAIN if is_uncertain else TaskState.FAILED
                     err = CommandError(
                         code=broker_result.error_code or "BROKER_ERROR",
                         message=broker_result.error_message
                         or "Browser tab action could not be completed.",
                     )
-                    self._update_step(
-                        record, idx, TaskState.FAILED, duration_ms=step_dur, error=err
+                    step_verif = ActionVerificationReport(
+                        method=step.verification_method,
+                        preconditions_met=not is_uncertain,
+                        postconditions_met=False,
+                        verified=False,
+                        uncertain=is_uncertain,
+                        detail=err.message,
+                        verify_latency_ms=0,
                     )
-                    self._mark_incomplete_steps(record, TaskState.FAILED, err)
+                    self._update_step(
+                        record,
+                        idx,
+                        term_st,
+                        duration_ms=step_dur,
+                        error=err,
+                        outcome_status="uncertain" if is_uncertain else "failed",
+                        verification=step_verif,
+                    )
+                    self._mark_incomplete_steps(record, term_st, err)
                     conv.add_turn(
                         "assistant",
                         err.message,
                         command_id=record.command_id,
                         capability=step.capability,
                         tab_id=submission.authorized_tab_id,
-                        state=TaskState.FAILED.value,
+                        state=term_st.value,
                     )
                     self._transition(
                         record,
-                        TaskState.FAILED,
-                        f"Step {step.step_id} failed",
+                        term_st,
+                        f"Step {step.step_id} {'uncertain' if is_uncertain else 'failed'}",
                         error=err,
                     )
                     return
@@ -1262,7 +1882,12 @@ class CommandCoordinator:
                         message="Tab action output failed schema validation.",
                     )
                     self._update_step(
-                        record, idx, TaskState.FAILED, duration_ms=step_dur, error=err
+                        record,
+                        idx,
+                        TaskState.FAILED,
+                        duration_ms=step_dur,
+                        error=err,
+                        outcome_status="failed",
                     )
                     self._mark_incomplete_steps(record, TaskState.FAILED, err)
                     self._transition(
@@ -1270,7 +1895,67 @@ class CommandCoordinator:
                     )
                     return
 
-                if record.proposal is not None and tool.requires_approval:
+                t_ver = time.perf_counter()
+                v_res = active_adapter.verify_action(
+                    step.capability,
+                    broker_data=validated,
+                    before_doc_revision=step.expected_doc_revision,
+                )
+                ver_ms = max(0, int((time.perf_counter() - t_ver) * 1000))
+                record.verify_ms += ver_ms
+                step_verif = ActionVerificationReport(
+                    method=step.verification_method,
+                    preconditions_met=True,
+                    postconditions_met=v_res.verified,
+                    verified=v_res.verified,
+                    uncertain=v_res.uncertain,
+                    detail=v_res.observed_detail[:256],
+                    verify_latency_ms=ver_ms,
+                )
+                if v_res.uncertain or not v_res.verified:
+                    term_st = (
+                        TaskState.UNCERTAIN if v_res.uncertain else TaskState.FAILED
+                    )
+                    err = CommandError(
+                        code="UNCERTAIN_OUTCOME"
+                        if v_res.uncertain
+                        else "POSTCONDITION_FAILED",
+                        message=v_res.observed_detail
+                        or "Expected webpage outcome could not be verified.",
+                    )
+                    self._update_step(
+                        record,
+                        idx,
+                        term_st,
+                        duration_ms=step_dur,
+                        output=validated,
+                        error=err,
+                        outcome_status="uncertain" if v_res.uncertain else "failed",
+                        verification=step_verif,
+                    )
+                    self._mark_incomplete_steps(record, term_st, err)
+                    conv.add_turn(
+                        "assistant",
+                        err.message,
+                        command_id=record.command_id,
+                        capability=step.capability,
+                        tab_id=submission.authorized_tab_id,
+                        state=term_st.value,
+                    )
+                    self._transition(
+                        record,
+                        term_st,
+                        f"Verification stopped step {step.step_id}",
+                        error=err,
+                        output=validated,
+                    )
+                    return
+
+                if (
+                    record.proposal is not None
+                    and tool.requires_approval
+                    and step.step_id == final_approval_step_id
+                ):
                     entry = self._approvals.get(record.proposal.proposal_id)
                     if entry is not None:
                         entry.proposal = entry.proposal.model_copy(
@@ -1314,6 +1999,17 @@ class CommandCoordinator:
                 TaskState.COMPLETED,
                 duration_ms=step_dur,
                 output=validated,
+                outcome_status="verified",
+                verification=step_verif
+                or ActionVerificationReport(
+                    method=step.verification_method,
+                    preconditions_met=True,
+                    postconditions_met=True,
+                    verified=True,
+                    uncertain=False,
+                    detail=f"Completed {step.capability}.",
+                    verify_latency_ms=0,
+                ),
                 pending_action=None,
             )
 
@@ -1454,6 +2150,7 @@ class CommandCoordinator:
         record: _CommandRecord,
         idx: int,
         step: PlanStep,
+        all_approval_steps: list[PlanStep] | None = None,
         submission: CommandSubmission,
         conv: ConversationSession,
         session_id: str,
@@ -1484,12 +2181,46 @@ class CommandCoordinator:
         page_url = str(meta.get("sanitized_url", ""))
         tab_title = str(meta.get("title", ""))
 
+        action_steps = all_approval_steps if all_approval_steps else [step]
         action_label, destination, dest_tab_id, expected_effect = _describe_proposal(
             step,
             tab_title=tab_title,
             page_url=page_url,
             browser_context=submission.browser_context,
         )
+        approved_steps_list: list[ApprovedActionStepSummary] = []
+        if len(action_steps) > 1 or any(
+            s.capability.startswith("page.") for s in action_steps
+        ):
+            step_descriptions: list[str] = []
+            for s in action_steps:
+                s_lbl, _, _, s_eff = _describe_proposal(
+                    s,
+                    tab_title=tab_title,
+                    page_url=page_url,
+                    browser_context=submission.browser_context,
+                )
+                approved_steps_list.append(
+                    ApprovedActionStepSummary(
+                        step_id=s.step_id,
+                        action_id=s.action_id,
+                        capability=s.capability,
+                        action_label=s_lbl,
+                        target_element_id=s.target_element_id,
+                        target_origin=s.target_origin,
+                        expected_doc_revision=s.expected_doc_revision,
+                        parameters=dict(s.arguments),
+                        expected_effect=s_eff,
+                        verification_method=s.verification_method,
+                    )
+                )
+                step_descriptions.append(s_eff)
+            if len(approved_steps_list) > 1:
+                action_label = (
+                    f"Execute {len(approved_steps_list)} verified webpage actions"
+                )
+                expected_effect = " -> ".join(step_descriptions)[:250]
+
         proposal_id = str(uuid4())
         ttl_ms = max(100, min(remaining_ms, submission.approval_ttl_ms))
         created_at = utc_iso_now()
@@ -1507,6 +2238,11 @@ class CommandCoordinator:
             page_url=page_url,
             session_id=session_id,
             expires_at=expires_at,
+            approved_steps=(
+                [s.model_dump() for s in approved_steps_list]
+                if approved_steps_list
+                else None
+            ),
         )
         proposal = ActionProposal(
             proposal_id=proposal_id,
@@ -1521,6 +2257,7 @@ class CommandCoordinator:
             destination_tab_id=dest_tab_id,
             expected_effect=expected_effect,
             parameters=dict(step.arguments),
+            approved_steps=approved_steps_list,
             document_revision=doc_rev,
             page_url=page_url,
             session_id=session_id,

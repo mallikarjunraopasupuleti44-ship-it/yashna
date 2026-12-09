@@ -354,6 +354,26 @@ else
         return res;
       },
     );
+    win.webContents.ipc.handle("assistant-emergency-stop", async (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("AI access is disabled for this session.");
+      const res = await assistant.emergencyStop();
+      if (
+        assistantState &&
+        res.stopped_command_ids.includes(assistantState.command_id)
+      ) {
+        assistantState = {
+          ...assistantState,
+          state: "CANCELLED",
+          outcome_status: "cancelled",
+          proposal: null,
+          error: { code: "CANCELLED", message: "Halted by emergency stop." },
+        };
+      }
+      publish();
+      return res;
+    });
     win.webContents.ipc.handle("assistant-reset", async (e) => {
       trusted(e);
       if (!privacy.permits(profile, "ai", true))

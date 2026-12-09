@@ -1399,3 +1399,616 @@ test("Assistant sidebar UI renders ActionProposal Approve/Reject and Reset contr
     window.close();
   }
 });
+
+test("ActionBroker Phase 5 opaque element bindings, multi-step single-use grants, sensitive blocks, stale refs, uncertain outcomes and emergency stop", async () => {
+  const normal = { isPersistent: () => true };
+  const policy = new PrivacyPolicy(normal);
+  let docRevision = 4;
+  let pageUrl = "http://127.0.0.1:41999/portal";
+  let epoch = "ep-init-1";
+  let performResult = (req) => ({
+    ok: true,
+    docRevision,
+    origin: "http://127.0.0.1:41999",
+    valuePreview: req.text ?? "",
+    observedDetail: `Performed ${req.action}`,
+    postTextPreview: "Updated state",
+  });
+
+  const tabs = new TabManager(
+    (id) => ({
+      state: {
+        id,
+        title: "Local Portal",
+        url: pageUrl,
+        loading: false,
+        back: false,
+        forward: false,
+        error: "",
+      },
+      show() {},
+      dispose() {},
+      readTitle(expected) {
+        if (expected !== normal) throw Error("Session mismatch");
+        return { session: normal, title: "Local Portal" };
+      },
+      readMetadata(expected) {
+        if (expected !== normal) throw Error("Session mismatch");
+        return {
+          session: normal,
+          title: "Local Portal",
+          url: pageUrl,
+          loading: false,
+          canGoBack: false,
+          canGoForward: false,
+          hasError: false,
+          docRevision,
+          backUrl: "",
+          backTitle: "",
+          forwardUrl: "",
+          forwardTitle: "",
+        };
+      },
+      async inspectPageDom(expected, reqEpoch) {
+        if (expected !== normal) throw Error("Session mismatch");
+        epoch = reqEpoch;
+        return {
+          session: normal,
+          title: "Local Portal",
+          url: pageUrl,
+          origin: "http://127.0.0.1:41999",
+          docRevision,
+          loading: false,
+          epoch,
+          landmarks: ["main"],
+          headings: [{ level: 1, text: "Portal" }],
+          visibleAlertText: "",
+          elements: [
+            {
+              refKey: "ref-search-internal-1",
+              role: "searchbox",
+              tag: "input",
+              accessibleName: "Search Catalog",
+              enabled: true,
+              inViewport: true,
+              sensitive: false,
+              sensitivityReason: "",
+              checked: null,
+              valuePreview: "",
+              hasValue: false,
+              selectedOption: "",
+              options: [],
+              headingContext: "Catalog",
+            },
+            {
+              refKey: "ref-apply-internal-2",
+              role: "button",
+              tag: "button",
+              accessibleName: "Apply",
+              enabled: true,
+              inViewport: true,
+              sensitive: false,
+              sensitivityReason: "",
+              checked: null,
+              valuePreview: "",
+              hasValue: false,
+              selectedOption: "",
+              options: [],
+              headingContext: "Catalog",
+            },
+            {
+              refKey: "ref-pass-internal-3",
+              role: "textbox",
+              tag: "input",
+              accessibleName: "Password",
+              enabled: true,
+              inViewport: true,
+              sensitive: true,
+              sensitivityReason: "password_input",
+              checked: null,
+              valuePreview: "should-never-leak",
+              hasValue: true,
+              selectedOption: "",
+              options: [],
+              headingContext: "Login",
+            },
+            {
+              refKey: "ref-submit-internal-4",
+              role: "button",
+              tag: "button",
+              accessibleName: "Submit",
+              enabled: true,
+              inViewport: true,
+              sensitive: false,
+              sensitivityReason: "",
+              checked: null,
+              valuePreview: "",
+              hasValue: false,
+              selectedOption: "",
+              options: [],
+              headingContext: "Login",
+            },
+          ],
+        };
+      },
+      async performElementAction(expected, req) {
+        if (expected !== normal) throw Error("Session mismatch");
+        return performResult(req);
+      },
+      async scrollPageVerified(expected, direction, amountPx, expectedOrigin) {
+        if (expected !== normal) throw Error("Session mismatch");
+        return {
+          ok: true,
+          docRevision,
+          origin: expectedOrigin || "http://127.0.0.1:41999",
+          scrollY: amountPx,
+          observedDetail: `Scrolled ${direction}`,
+          postTextPreview: "Viewport scrolled",
+        };
+      },
+    }),
+    () => {},
+  );
+  tabs.create();
+  const tabId = tabs.active;
+  const broker = new ActionBroker({
+    privacy: policy,
+    normalSession: normal,
+    tabs,
+    sessionId: "session-p5",
+    isClosing: () => false,
+  });
+
+  // 1. Inspect DOM -> produces opaque el_* IDs and scrubs sensitive value previews
+  const cmdId = randomUUID();
+  const inspected = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      capability: "page.inspect",
+      tab_id: tabId,
+      authorized_tab_id: tabId,
+      session_id: "session-p5",
+    }),
+  );
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.data.document_revision, 4);
+  const elements = inspected.data.elements;
+  const searchEl = elements.find((e) => e.accessible_name === "Search Catalog");
+  const applyEl = elements.find((e) => e.accessible_name === "Apply");
+  const passEl = elements.find((e) => e.accessible_name === "Password");
+  const submitEl = elements.find((e) => e.accessible_name === "Submit");
+  assert.match(searchEl.element_id, /^el_/);
+  assert.equal(
+    JSON.stringify(inspected.data).includes("ref-search-internal-1"),
+    false,
+  );
+  assert.equal(passEl.sensitive, true);
+  assert.equal(passEl.value_preview, "");
+  assert.equal(passEl.has_value, false);
+
+  // 2. Multi-step approved_steps proposal executes ordered type -> click & rejects per-step replay
+  const propId = randomUUID();
+  const typeArgs = {
+    element_id: searchEl.element_id,
+    text: "laptop",
+    clear_first: true,
+  };
+  const clickArgs = { element_id: applyEl.element_id };
+  broker.authorizeApproval({
+    proposal_id: propId,
+    command_id: cmdId,
+    step_id: "s2",
+    capability: "page.click",
+    action_label: "Type then Click",
+    target_tab_id: tabId,
+    target_tab_title: "Local Portal",
+    target_scope: "normal",
+    destination: "http://127.0.0.1:41999",
+    expected_effect: "Search laptop and click Apply",
+    parameters: clickArgs,
+    approved_steps: [
+      {
+        step_id: "s1",
+        action_id: "a1",
+        capability: "page.type",
+        action_label: "Type into search",
+        target_element_id: searchEl.element_id,
+        target_origin: "http://127.0.0.1:41999",
+        expected_doc_revision: docRevision,
+        parameters: typeArgs,
+        expected_effect: "Enter laptop",
+        verification_method: "dom_value_recheck",
+      },
+      {
+        step_id: "s2",
+        action_id: "a2",
+        capability: "page.click",
+        action_label: "Click Apply",
+        target_element_id: applyEl.element_id,
+        target_origin: "http://127.0.0.1:41999",
+        expected_doc_revision: docRevision,
+        parameters: clickArgs,
+        expected_effect: "Apply filter",
+        verification_method: "post_click_effect_check",
+      },
+    ],
+    document_revision: docRevision,
+    page_url: pageUrl,
+    session_id: "session-p5",
+    binding_digest: "p".repeat(64),
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 10000).toISOString(),
+    single_use: true,
+    status: "approved",
+  });
+
+  const step1Res = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      step_id: "s1",
+      capability: "page.type",
+      tab_id: tabId,
+      authorized_tab_id: tabId,
+      session_id: "session-p5",
+      arguments: typeArgs,
+      approval_token: {
+        proposal_id: propId,
+        binding_digest: "p".repeat(64),
+        step_id: "s1",
+        action_id: "a1",
+      },
+    }),
+  );
+  assert.equal(step1Res.ok, true);
+  assert.equal(step1Res.data.verified, true);
+  assert.equal(step1Res.data.value_preview, "laptop");
+
+  // Replaying step 1 is denied
+  const step1Replay = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      step_id: "s1",
+      capability: "page.type",
+      tab_id: tabId,
+      authorized_tab_id: tabId,
+      session_id: "session-p5",
+      arguments: typeArgs,
+      approval_token: {
+        proposal_id: propId,
+        binding_digest: "p".repeat(64),
+        step_id: "s1",
+        action_id: "a1",
+      },
+    }),
+  );
+  assert.equal(step1Replay.ok, false);
+  assert.equal(step1Replay.error_code, "APPROVAL_REPLAYED");
+
+  // Step 2 completes cleanly
+  const step2Res = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      step_id: "s2",
+      capability: "page.click",
+      tab_id: tabId,
+      authorized_tab_id: tabId,
+      session_id: "session-p5",
+      arguments: clickArgs,
+      approval_token: {
+        proposal_id: propId,
+        binding_digest: "p".repeat(64),
+        step_id: "s2",
+        action_id: "a2",
+      },
+    }),
+  );
+  assert.equal(step2Res.ok, true);
+
+  // 3. Reject raw CSS selector, sensitive Password field, and Submit button in broker main process
+  for (const [cap, args, expectedCode] of [
+    ["page.click", { element_id: "#search-input" }, "INVALID_ACTION"],
+    [
+      "page.type",
+      { element_id: passEl.element_id, text: "abc" },
+      "SENSITIVE_FIELD_DENIED",
+    ],
+    [
+      "page.click",
+      { element_id: submitEl.element_id },
+      "CAPABILITY_NOT_ALLOWED",
+    ],
+  ]) {
+    const pid = randomUUID();
+    broker.authorizeApproval({
+      proposal_id: pid,
+      command_id: cmdId,
+      step_id: "s1",
+      capability: cap,
+      action_label: "Blocked test",
+      target_tab_id: tabId,
+      target_tab_title: "Local Portal",
+      target_scope: "normal",
+      destination: "http://127.0.0.1:41999",
+      expected_effect: "Should fail",
+      parameters: args,
+      document_revision: docRevision,
+      page_url: pageUrl,
+      session_id: "session-p5",
+      binding_digest: "q".repeat(64),
+      created_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 10000).toISOString(),
+      single_use: true,
+      status: "approved",
+    });
+    const blockedRes = await broker.execute(
+      makeAction({
+        command_id: cmdId,
+        capability: cap,
+        tab_id: tabId,
+        authorized_tab_id: tabId,
+        session_id: "session-p5",
+        arguments: args,
+        approval_token: { proposal_id: pid, binding_digest: "q".repeat(64) },
+      }),
+    );
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.error_code, expectedCode);
+  }
+
+  // 4. Uncertain outcome maps cleanly to UNCERTAIN_OUTCOME
+  const uncPid = randomUUID();
+  performResult = () => ({
+    ok: false,
+    uncertain: true,
+    errorCode: "POSTCONDITION_NOT_MET",
+    errorMessage: "Target element vanished right after click.",
+    docRevision,
+    origin: "http://127.0.0.1:41999",
+  });
+  broker.authorizeApproval({
+    proposal_id: uncPid,
+    command_id: cmdId,
+    step_id: "s1",
+    capability: "page.click",
+    action_label: "Click Apply",
+    target_tab_id: tabId,
+    target_tab_title: "Local Portal",
+    target_scope: "normal",
+    destination: "http://127.0.0.1:41999",
+    expected_effect: "Click Apply",
+    parameters: clickArgs,
+    document_revision: docRevision,
+    page_url: pageUrl,
+    session_id: "session-p5",
+    binding_digest: "u".repeat(64),
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 10000).toISOString(),
+    single_use: true,
+    status: "approved",
+  });
+  const uncRes = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      capability: "page.click",
+      tab_id: tabId,
+      authorized_tab_id: tabId,
+      session_id: "session-p5",
+      arguments: clickArgs,
+      approval_token: { proposal_id: uncPid, binding_digest: "u".repeat(64) },
+    }),
+  );
+  assert.equal(uncRes.ok, false);
+  assert.equal(uncRes.error_code, "UNCERTAIN_OUTCOME");
+
+  // 5. RevokeAllApprovals stops subsequent execution
+  const revPid = randomUUID();
+  broker.authorizeApproval({
+    proposal_id: revPid,
+    command_id: cmdId,
+    step_id: "s1",
+    capability: "page.scroll",
+    action_label: "Scroll down",
+    target_tab_id: tabId,
+    target_tab_title: "Local Portal",
+    target_scope: "normal",
+    destination: "http://127.0.0.1:41999",
+    expected_effect: "Scroll down",
+    parameters: { direction: "down", amount_px: 480 },
+    document_revision: docRevision,
+    page_url: pageUrl,
+    session_id: "session-p5",
+    binding_digest: "r".repeat(64),
+    created_at: new Date().toISOString(),
+    expires_at: new Date(Date.now() + 10000).toISOString(),
+    single_use: true,
+    status: "approved",
+  });
+  broker.revokeAllApprovals();
+  const revokedRes = await broker.execute(
+    makeAction({
+      command_id: cmdId,
+      capability: "page.scroll",
+      tab_id: tabId,
+      authorized_tab_id: tabId,
+      session_id: "session-p5",
+      arguments: { direction: "down", amount_px: 480 },
+      approval_token: { proposal_id: revPid, binding_digest: "r".repeat(64) },
+    }),
+  );
+  assert.equal(revokedRes.ok, false);
+  assert.equal(revokedRes.error_code, "APPROVAL_REPLAYED");
+});
+
+test("Assistant sidebar UI renders multi-step approved_steps, Emergency stop button and UNCERTAIN outcome warning", async () => {
+  const dom = new JSDOM(
+    '<!doctype html><html><body><div id="root"></div></body></html>',
+    { url: "https://shell.local/", runScripts: "outside-only" },
+  );
+  const { window } = dom;
+  const doc = window.document;
+  for (const k of ["window", "document", "HTMLElement", "Node", "Event"])
+    globalThis[k] = window[k];
+  Object.defineProperty(globalThis, "navigator", {
+    value: window.navigator,
+    configurable: true,
+  });
+
+  let emergencyCalls = 0;
+  let changed = () => {};
+  const state = {
+    id: "tab-normal",
+    title: "Portal",
+    url: "http://127.0.0.1:41999/",
+    loading: false,
+    back: false,
+    forward: false,
+    error: "",
+  };
+  const waitFor = async (fn) => {
+    for (let i = 0; i < 60; i++) {
+      const v = fn();
+      if (v) return v;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    throw Error("Timed out waiting in UI test");
+  };
+
+  window.yashna = {
+    showDownloads: async () => {},
+    openPrivate: async () => {},
+    showLibrary: async () => {},
+    tab: async () => {},
+    navigate: async () => {},
+    action: async () => {},
+    state: async () => ({
+      tabs: [state],
+      active: state.id,
+      backend: "Online",
+      assistantReady: true,
+    }),
+    listen: (fn) => {
+      changed = fn;
+      return () => {};
+    },
+    runAssistant: async () => ({}),
+    approveAssistant: async () => ({}),
+    rejectAssistant: async () => ({}),
+    cancelAssistant: async () => ({}),
+    emergencyStopAssistant: async () => {
+      emergencyCalls += 1;
+      return {
+        stopped_command_ids: ["cmd-multi"],
+        uncertain_command_ids: [],
+      };
+    },
+    resetAssistant: async () => {},
+  };
+
+  try {
+    window.eval(await readFile("dist/ui.js", "utf8"));
+    const emergencyBtn = await waitFor(() =>
+      [...doc.querySelectorAll("button")].find(
+        (b) => b.textContent === "Emergency stop",
+      ),
+    );
+    changed({
+      tabs: [state],
+      active: state.id,
+      backend: "Online",
+      assistantReady: true,
+      assistant: {
+        command_id: "cmd-multi",
+        state: "AWAITING_APPROVAL",
+        capability: "page.click",
+        authorized_tab_id: state.id,
+        execution_scope: "normal",
+        proposal: {
+          proposal_id: "prop-multi",
+          command_id: "cmd-multi",
+          step_id: "s2",
+          capability: "page.click",
+          action_label: "Type then Click",
+          target_tab_id: state.id,
+          target_tab_title: "Portal",
+          target_scope: "normal",
+          destination: "http://127.0.0.1:41999",
+          expected_effect: "Type laptop and click Apply",
+          parameters: { element_id: "el_apply01" },
+          approved_steps: [
+            {
+              step_id: "s1",
+              action_id: "a1",
+              capability: "page.type",
+              action_label: "Type",
+              target_element_id: "el_search01",
+              parameters: { element_id: "el_search01", text: "laptop" },
+              expected_effect: "Type laptop",
+              verification_method: "dom_value_recheck",
+            },
+            {
+              step_id: "s2",
+              action_id: "a2",
+              capability: "page.click",
+              action_label: "Click",
+              target_element_id: "el_apply01",
+              parameters: { element_id: "el_apply01" },
+              expected_effect: "Click Apply",
+              verification_method: "post_click_effect_check",
+            },
+          ],
+          document_revision: 1,
+          page_url: "http://127.0.0.1:41999/",
+          session_id: "session-1",
+          binding_digest: "z".repeat(64),
+          created_at: "2026-12-09T00:00:00Z",
+          expires_at: "2026-12-09T00:01:00Z",
+          single_use: true,
+          status: "pending",
+        },
+        started_at: "2026-12-09T00:00:00Z",
+      },
+    });
+    const detail = await waitFor(() =>
+      doc.querySelector(".assistant-steps-detail"),
+    );
+    assert.match(detail.textContent, /page\.type \[el_search01\]/);
+    assert.match(detail.textContent, /page\.click \[el_apply01\]/);
+
+    emergencyBtn.click();
+    await waitFor(() => emergencyCalls === 1);
+
+    changed({
+      tabs: [state],
+      active: state.id,
+      backend: "Online",
+      assistantReady: true,
+      assistant: {
+        command_id: "cmd-uncertain",
+        state: "UNCERTAIN",
+        outcome_status: "uncertain",
+        capability: "page.click",
+        authorized_tab_id: state.id,
+        execution_scope: "normal",
+        metrics: {
+          inspect_latency_ms: 8,
+          resolution_latency_ms: 2,
+          planning_latency_ms: 1,
+          execution_latency_ms: 21,
+          verification_latency_ms: 5,
+          total_latency_ms: 39,
+        },
+        started_at: "2026-12-09T00:00:00Z",
+      },
+    });
+    const uncBanner = await waitFor(() =>
+      doc.querySelector(".assistant-uncertain"),
+    );
+    assert.match(uncBanner.textContent, /Outcome uncertain/i);
+    assert.match(
+      doc.querySelector(".assistant-metrics").textContent,
+      /inspect 8 .* total 39/,
+    );
+  } finally {
+    window.close();
+  }
+});

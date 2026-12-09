@@ -15,6 +15,7 @@ const api: Bridge = {
     ipcRenderer.invoke("assistant-reject", commandId, proposalId),
   cancelAssistant: (commandId) =>
     ipcRenderer.invoke("assistant-cancel", commandId),
+  emergencyStopAssistant: () => ipcRenderer.invoke("assistant-emergency-stop"),
   resetAssistant: () => ipcRenderer.invoke("assistant-reset"),
   voiceStatus: () => ipcRenderer.invoke("voice-status"),
   updateVoiceSettings: (update) => ipcRenderer.invoke("voice-settings", update),
