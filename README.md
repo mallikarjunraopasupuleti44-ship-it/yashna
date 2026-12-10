@@ -1,6 +1,6 @@
 # YASHNA
 
-Yashna is a personal, Windows-first Chromium browser project combining independent Chromium tabs, a local FastAPI command coordinator, offline voice controls (`Faster-Whisper`, `Sherpa-ONNX`, `Silero VAD`, `Piper TTS`), local Ollama planning, and capability-scoped webpage interaction. Memory/learning and background scheduling are later milestones.
+Yashna is a personal, Windows-first Chromium browser project combining independent Chromium tabs, a local FastAPI command coordinator, offline voice controls (`Faster-Whisper`, `Sherpa-ONNX`, `Silero VAD`, `Piper TTS`), local Ollama planning, capability-scoped webpage interaction, background task scheduling, opt-in WhatsApp fixture/messaging safety flows, and opt-in encrypted personal memory. Consent-backed behavioral observation and routine learning are later milestones.
 
 ## Launch the desktop on Windows
 
@@ -138,6 +138,9 @@ Normal windows include offline local English speech recognition (`Faster-Whisper
 | YASHNA_TTS_MUTED | false | false, true |
 | YASHNA_TTS_TIMEOUT_MS | 15000 | 1000–45000 |
 | YASHNA_PIPER_DIR | `~/.cache/yashna/models/piper` | Local Piper `.onnx` + `.onnx.json` cache directory |
+| YASHNA_MEMORY_ENABLED | false | false, true (opt-in explicit personal memory) |
+| YASHNA_MEMORY_RETENTION_DAYS | 90 | 1–3650 |
+| YASHNA_MEMORY_MAX_CONTEXT_ITEMS | 3 | 1–5 |
 
 Set variables in the launching shell, for example `$env:YASHNA_PORT = "8770"`. The launcher binds IPv4 loopback. An occupied port causes startup to fail. Health reports that this process can serve an HTTP request. Future components will have independent readiness checks.
 
@@ -152,7 +155,13 @@ Set variables in the launching shell, for example `$env:YASHNA_PORT = "8770"`. T
 
 - **Opt-In by Default (`YASHNA_WHATSAPP_ENABLED=false`)**: Disabled out of the box and excluded completely from Private windows. Disabling integration revokes all pending `MessageProposal` grants and active dispatch locks immediately.
 - **Recipient Disambiguation & Single-Use `MessageProposal`**: Deterministic routing handles phrases such as `"Message Sathwika saying hi"`, `"Send hello to Ananya on WhatsApp"`, `"Open WhatsApp"`, and `"Is WhatsApp logged in?"`, preserving exact user message wording, running against an authorized background normal-profile tab without stealing foreground focus, asking clarification on duplicate individual names, rejecting group/broadcast targets, protecting existing unsent drafts unless explicitly confirmed, and requiring single-use SHA-256-bound user approval (`Approve & Send`) before clicking Send once and checking outgoing `.message-out` DOM evidence (`PREPARED → AWAITING_APPROVAL → AUTHORIZED → DISPATCHING → VERIFYING → SENT`, or strict non-retry `UNCERTAIN` on failure).
-- **Controlled Local Fixture vs Live Compatibility**: End-to-end Chromium interactions are verified against a dedicated local acceptance fixture (`createWhatsAppFixtureServer()`, explicitly badged `LOCAL TEST FIXTURE`). Live `https://web.whatsapp.com` compatibility inspection verified origin detection and read-only session probing (`Is WhatsApp logged in?` completed in `30 ms`) without UA spoofing or auto-sending, and observed WhatsApp Web returning its browser compatibility gate (`"WhatsApp works with Google Chrome 100+"`) to Electron 45's default user agent (`YASHNA/0.2.0 Chrome/156.0.8078.129 Electron/45.6.1`).
+- **Controlled Local Fixture vs Live Compatibility**: End-to-end Chromium interactions are verified against a dedicated local acceptance fixture (`createWhatsAppFixtureServer()`, explicitly badged `LOCAL TEST FIXTURE`). Live `https://web.whatsapp.com` compatibility inspection verified origin detection and read-only session probing (`Is WhatsApp logged in?` completed in `30 ms`) without UA spoofing or auto-sending, and observed WhatsApp Web returning its browser compatibility gate (`"WhatsApp works with Google Chrome 100+"`) to Electron 45's default user agent (`YASHNA/0.2.0 Chrome/156.0.8078.129 Electron/45.6.1`). Live WhatsApp Web messaging remains recorded as an open compatibility issue.
+
+## Persistent personal memory & consent management (Phase 6, milestone 1)
+
+- **Opt-In Encrypted Storage (`memory.sqlite`)**: Explicit personal memory is **disabled by default** (`enabled: false`, `YASHNA_MEMORY_ENABLED=false`) and stored in a dedicated OS-key-protected AES-256-GCM SQLite database (`memory.sqlite`) under Electron's per-user `userData` directory—completely separate from `browser.sqlite`, `tasks.sqlite`, Chrome cookies, recordings, and model weights.
+- **Consent Controls & Memory Center UI**: Normal windows include **Memory Center** with explicit opt-in consent, **Pause memory** / **Resume memory** / **Disable memory** controls (which immediately halt new captures and retrieval while preserving existing encrypted rows on disk), explicit **Clear all memories** permanent erasure, retention policy selection (`1–3650` days, default `90`), search, category filter, manual Add/Edit/Delete, and unencrypted plaintext JSON export with mandatory warning disclosure. Future Phase 6 M2–M4 scopes (**Behavioral observation**, **Routine learning**, and **Proactive suggestions**) remain locked off.
+- **Voice & Text Commands + Conflict Resolution**: Supports deterministic commands (`"Remember that I prefer short answers"`, `"Remember that this website is my college portal"`, `"Remember that I prefer C++"`, `"What do you remember about me?"`, `"Update my preference to Python"`, `"Forget Python"`, `"Clear all saved memories"`, `"Disable memory"`, `"Pause memory"`) with conflict detection (`rev N -> rev N+1`), single-use `Confirm personal memory` authorization cards, sensitive secret/password/OTP/cookie rejection, and bounded personalized command retrieval (e.g., `"Open my college portal"` still requires clicking **Approve** before navigating). Private browsing windows exclude Memory Center and fail closed across every layer.
 
 ## Validate
 

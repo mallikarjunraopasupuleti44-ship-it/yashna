@@ -57,6 +57,17 @@ const api: Bridge = {
     ipcRenderer.invoke("whatsapp-configure", enabled),
   openWhatsApp: () => ipcRenderer.invoke("whatsapp-open"),
   clearWhatsAppContext: () => ipcRenderer.invoke("whatsapp-reset-context"),
+  memoryState: () => ipcRenderer.invoke("memory-state"),
+  memoryConfigureConsent: (patch) =>
+    ipcRenderer.invoke("memory-configure-consent", patch),
+  memorySearch: (query, category) =>
+    ipcRenderer.invoke("memory-search", query, category),
+  memoryCreate: (input) => ipcRenderer.invoke("memory-create", input),
+  memoryUpdate: (input) => ipcRenderer.invoke("memory-update", input),
+  memoryDelete: (memoryId) => ipcRenderer.invoke("memory-delete", memoryId),
+  memoryClearAll: (confirmClearAll) =>
+    ipcRenderer.invoke("memory-clear-all", confirmClearAll),
+  memoryExport: (options) => ipcRenderer.invoke("memory-export", options),
   state: () => ipcRenderer.invoke("state"),
   listen: (handler) => {
     const listener = (_event: unknown, state: Snapshot) => handler(state);

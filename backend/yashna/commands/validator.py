@@ -366,16 +366,19 @@ class CommandValidator:
                     "SCOPE_DENIED",
                     "Capability is not allowed in normal scope.",
                 )
-            if tool.effect_class == EffectClass.EXTERNAL_MESSAGE:
+            if tool.effect_class in {
+                EffectClass.EXTERNAL_MESSAGE,
+                EffectClass.MEMORY_WRITE,
+            }:
                 if not step.requires_approval or not plan.requires_approval:
                     raise CommandValidationError(
                         "APPROVAL_REQUIRED",
-                        "External WhatsApp messaging requires explicit user authorization.",
+                        "External messaging and personal memory changes require explicit user confirmation.",
                     )
                 if len(plan.steps) > 1:
                     raise CommandValidationError(
                         "INVALID_PLAN",
-                        "External messaging actions must be authorized individually without bundled writes.",
+                        "Personal memory writes and external messages must be authorized individually.",
                     )
             if tool.requires_approval:
                 if not step.requires_approval or not plan.requires_approval:

@@ -142,6 +142,79 @@ export interface MessageProposalSnapshot {
   binding_digest: string;
   status: "pending" | "approved" | "rejected" | "expired" | "consumed";
 }
+export type MemoryCategory =
+  "preference" | "instruction" | "site_alias" | "fact" | "correction";
+export type MemorySource =
+  | "explicit_user_command"
+  | "voice_command"
+  | "ui_memory_center"
+  | "imported_future_inferred";
+export interface MemoryConsentSnapshot {
+  explicit_memory_enabled: boolean;
+  paused: boolean;
+  behavioral_observation_enabled: boolean;
+  routine_learning_enabled: boolean;
+  proactive_suggestions_enabled: boolean;
+  retention_days: number;
+  consent_generation: number;
+  updated_at: string;
+  disclosure: string;
+}
+export interface MemoryRecordSnapshot {
+  memory_id: string;
+  category: MemoryCategory;
+  key: string;
+  summary: string;
+  value: string;
+  metadata: Record<string, unknown>;
+  source: MemorySource;
+  confirmed: boolean;
+  confidence: number;
+  provenance: string;
+  retention_days: number;
+  revision: number;
+  active: boolean;
+  status: "active" | "inactive" | "expired" | "deleted";
+  created_at: string;
+  updated_at: string;
+  expires_at?: string | null;
+}
+export interface MemoryProposalSnapshot {
+  proposal_id: string;
+  command_id: string;
+  session_id: string;
+  operation: "create" | "update" | "delete" | "clear";
+  memory_id: string;
+  category: MemoryCategory;
+  key: string;
+  summary: string;
+  value: string;
+  metadata: Record<string, unknown>;
+  expected_revision?: number | null;
+  consent_generation: number;
+  source: MemorySource;
+  provenance: string;
+  conflict_detected: boolean;
+  conflicting_summary?: string | null;
+  created_at: string;
+  expires_at: string;
+  single_use: true;
+  binding_digest: string;
+  status: "pending" | "approved" | "rejected" | "expired" | "consumed";
+}
+export interface MemoryContextUsedItem {
+  memory_id: string;
+  category: string;
+  provenance: string;
+  summary: string;
+}
+export interface MemoryExportPayload {
+  exported_at: string;
+  encrypted: false;
+  disclosure: string;
+  count: number;
+  records: MemoryRecordSnapshot[];
+}
 export interface WhatsAppSettingsSnapshot {
   enabled: boolean;
   allow_local_fixture?: boolean;
@@ -214,6 +287,8 @@ export interface AssistantCommandResult {
   steps?: AssistantPlanStepResult[];
   proposal?: ActionProposalSnapshot | null;
   message_proposal?: MessageProposalSnapshot | null;
+  memory_proposal?: MemoryProposalSnapshot | null;
+  memory_context_used?: MemoryContextUsedItem[];
   dispatch_stage?: MessageDispatchStage | null;
   messaging_intent?: Record<string, unknown> | null;
   output?: AssistantTitleOutput | Record<string, unknown> | null;
@@ -450,6 +525,9 @@ export interface Snapshot {
   voiceReady?: boolean;
   voiceStatus?: VoiceStatus | null;
   whatsapp?: WhatsAppSettingsSnapshot | null;
+  memoryConsent?: MemoryConsentSnapshot | null;
+  memoryRecords?: MemoryRecordSnapshot[];
+  memoryStoredCount?: number;
   storageProblem?: boolean;
   workspaceIssue?: boolean;
 }
@@ -542,6 +620,53 @@ export interface Bridge {
   ): Promise<WhatsAppSettingsSnapshot | null>;
   openWhatsApp?(): Promise<{ ok: boolean; tab_id?: string }>;
   clearWhatsAppContext?(): Promise<void>;
+  memoryState?(): Promise<{
+    consent: MemoryConsentSnapshot;
+    records: MemoryRecordSnapshot[];
+    storedCount: number;
+  }>;
+  memoryConfigureConsent?(patch: {
+    explicit_memory_enabled?: boolean;
+    paused?: boolean;
+    retention_days?: number;
+    behavioral_observation_enabled?: boolean;
+    routine_learning_enabled?: boolean;
+    proactive_suggestions_enabled?: boolean;
+  }): Promise<MemoryConsentSnapshot>;
+  memorySearch?(
+    query?: string,
+    category?: MemoryCategory | "all",
+  ): Promise<{
+    allowed: boolean;
+    blocked_reason?: string;
+    items: MemoryRecordSnapshot[];
+    storedCount: number;
+  }>;
+  memoryCreate?(input: {
+    summary: string;
+    value?: string;
+    category: MemoryCategory;
+    key?: string;
+    site_url?: string;
+  }): Promise<MemoryRecordSnapshot>;
+  memoryUpdate?(input: {
+    memory_id: string;
+    expected_revision: number;
+    summary?: string;
+    value?: string;
+    category?: MemoryCategory;
+    key?: string;
+    site_url?: string;
+  }): Promise<MemoryRecordSnapshot>;
+  memoryDelete?(memoryId: string): Promise<{ deleted: boolean }>;
+  memoryClearAll?(confirmClearAll: boolean): Promise<{
+    clearedCount: number;
+    consent: MemoryConsentSnapshot;
+  }>;
+  memoryExport?(options: {
+    memoryIds?: string[];
+    acknowledgePlaintextExport: boolean;
+  }): Promise<MemoryExportPayload & { savedPath?: string | null }>;
   state(): Promise<Snapshot>;
   listen(handler: (state: Snapshot) => void): () => void;
 }

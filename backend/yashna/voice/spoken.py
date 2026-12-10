@@ -44,6 +44,17 @@ def format_spoken_command_response(result: dict[str, Any]) -> str:
     if state == "AWAITING_APPROVAL":
         if isinstance(result.get("message_proposal"), dict):
             return "Please confirm the recipient and message."
+        if isinstance(result.get("memory_proposal"), dict):
+            mp = result["memory_proposal"]
+            op = str(mp.get("operation") or "create")
+            summary = sanitize_transcript_text(str(mp.get("summary") or ""), 140)
+            if op == "clear":
+                return "Please confirm if you want to permanently clear all saved memories."
+            if op == "delete":
+                return f"Please confirm removing the saved memory: {summary}."
+            if op == "update":
+                return f"Please confirm updating your saved memory to: {summary}."
+            return f"You asked me to remember: {summary}. Please confirm in the panel to save it."
         prop = result.get("proposal")
         if isinstance(prop, dict):
             steps = prop.get("approved_steps")
@@ -108,8 +119,30 @@ def format_spoken_command_response(result: dict[str, Any]) -> str:
             "list_tasks",
             "pause",
             "resume",
+            "memory_consent",
         } and item.get("message"):
             return sanitize_transcript_text(str(item["message"]), 200)
+
+        if item.get("source") == "personal_memory":
+            op = str(item.get("operation") or "")
+            if op == "create":
+                return "I've saved your preference."
+            if op == "update":
+                return "I've updated your saved memory."
+            if op == "delete":
+                return "I've removed that saved memory."
+            if op == "clear":
+                return "I've cleared all saved personal memories."
+            if "records" in item or "items" in item:
+                cnt = int(
+                    item.get("total_count")
+                    or item.get("total_matches")
+                    or len(item.get("records") or item.get("items") or [])
+                )
+                if cnt == 0:
+                    return "I don't have any matching saved memories yet."
+                msg = sanitize_transcript_text(str(item.get("summary") or ""), 240)
+                return msg or f"Found {cnt} saved memory item{'s' if cnt != 1 else ''}."
 
         if item.get("verified_recipient_name") and item.get("message_observed"):
             recipient = sanitize_transcript_text(

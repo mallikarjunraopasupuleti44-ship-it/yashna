@@ -3,9 +3,11 @@ import type { PrivacyPolicy } from "./privacy.ts";
 import type {
   ActionProposalSnapshot,
   ApprovedActionStepSnapshot,
+  MemoryProposalSnapshot,
   MessageProposalSnapshot,
   TabState,
 } from "./contract";
+import type { MemoryStoreRepository } from "./memory-store";
 import type {
   DomInspectResult,
   DomInteractionRequest,
@@ -116,6 +118,12 @@ export interface BrokerActionRequest {
     conversation_revision?: string;
     environment_mode?: string;
     emergency_generation?: number;
+    memory_proposal_id?: string;
+    memory_digest?: string;
+    memory_operation?: string;
+    memory_id?: string;
+    consent_generation?: number;
+    expected_revision?: number | null;
   } | null;
 }
 
@@ -142,6 +150,15 @@ interface MessageApprovalGrant {
   emergencyGeneration: number;
 }
 
+interface MemoryApprovalGrant {
+  memoryProposalId: string;
+  memoryDigest: string;
+  operation: "create" | "update" | "delete" | "clear";
+  memoryId: string;
+  consentGeneration: number;
+  expectedRevision: number | null;
+}
+
 interface SingleUseApprovalGrant {
   proposalId: string;
   commandId: string;
@@ -160,6 +177,7 @@ interface SingleUseApprovalGrant {
   approvedSteps: Map<string, ApprovedActionStepSnapshot>;
   usedSteps: Set<string>;
   messageGrant?: MessageApprovalGrant;
+  memoryGrant?: MemoryApprovalGrant;
 }
 
 interface BoundElementEntry {
@@ -207,6 +225,13 @@ const READ_ONLY_CAPABILITIES = new Set([
 
 const EXTERNAL_MESSAGE_CAPABILITIES = new Set(["whatsapp.send_message"]);
 
+const MEMORY_WRITE_CAPABILITIES = new Set([
+  "memory.create",
+  "memory.update",
+  "memory.delete",
+  "memory.clear",
+]);
+
 const USER_ACTION_CAPABILITIES = new Set([
   "tab.navigate",
   "tab.open_new",
@@ -223,6 +248,7 @@ const USER_ACTION_CAPABILITIES = new Set([
   "page.toggle_checkbox",
   "page.scroll",
   ...EXTERNAL_MESSAGE_CAPABILITIES,
+  ...MEMORY_WRITE_CAPABILITIES,
 ]);
 
 const PAGE_ELEMENT_CAPABILITIES = new Set([
@@ -338,6 +364,31 @@ function computeMessageProposalDigest(mp: MessageProposalSnapshot): string {
   return createHash("sha256").update(asciiJson, "utf8").digest("hex");
 }
 
+function computeMemoryProposalDigest(mp: MemoryProposalSnapshot): string {
+  const payload = {
+    category: mp.category,
+    command_id: mp.command_id,
+    consent_generation: mp.consent_generation,
+    expected_revision: mp.expected_revision ?? null,
+    expires_at: mp.expires_at,
+    key: mp.key,
+    memory_id: mp.memory_id,
+    operation: mp.operation,
+    proposal_id: mp.proposal_id,
+    session_id: mp.session_id,
+    summary: mp.summary,
+    value: mp.value,
+  };
+  const keys = Object.keys(payload).sort();
+  const ordered: Record<string, unknown> = {};
+  for (const k of keys) ordered[k] = payload[k as keyof typeof payload];
+  const asciiJson = JSON.stringify(ordered).replace(
+    /[\u007f-\uffff]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+  return createHash("sha256").update(asciiJson, "utf8").digest("hex");
+}
+
 function isAuthorizedWhatsAppOrigin(origin: string, title = ""): boolean {
   if (origin === "https://web.whatsapp.com") return true;
   if (
@@ -363,6 +414,8 @@ export class ActionBroker<TSession extends SessionIdentity> {
   private readonly activeMessageDispatches = new Set<string>();
   private readonly recentMessageDispatches = new Map<string, number>();
   private readonly tabWriteQueues = new Map<string, Promise<void>>();
+  private readonly memoryStore: MemoryStoreRepository | null;
+  private readonly onMemoryChanged?: () => void;
   private readonly taskOwnedTabs = new Map<
     string,
     { taskId: string; sessionId: string; createdAtMs: number }
@@ -391,6 +444,14 @@ export class ActionBroker<TSession extends SessionIdentity> {
       }
     }
     this.activeMessageDispatches.clear();
+  }
+
+  revokeMemoryApprovals() {
+    for (const grant of this.grants.values()) {
+      if (grant.capability.startsWith("memory.") || grant.memoryGrant) {
+        grant.used = true;
+      }
+    }
   }
 
   listTaskOwnedTabs() {
@@ -639,6 +700,8 @@ export class ActionBroker<TSession extends SessionIdentity> {
     tabs: BrokerTabRegistry<TSession>;
     sessionId: string;
     isClosing: () => boolean;
+    memoryStore?: MemoryStoreRepository | null;
+    onMemoryChanged?: () => void;
   }) {
     if (!options.privacy.permits(options.normalSession, "ai", true))
       throw Error(
@@ -649,12 +712,15 @@ export class ActionBroker<TSession extends SessionIdentity> {
     this.tabs = options.tabs;
     this.sessionId = options.sessionId;
     this.isClosing = options.isClosing;
+    this.memoryStore = options.memoryStore ?? null;
+    this.onMemoryChanged = options.onMemoryChanged;
   }
 
   /** Register a single-use approval grant from trusted main-process UI confirmation only. */
   authorizeApproval(
     proposal: ActionProposalSnapshot,
     messageProposal?: MessageProposalSnapshot | null,
+    memoryProposal?: MemoryProposalSnapshot | null,
   ) {
     if (
       !proposal ||
@@ -710,6 +776,39 @@ export class ActionBroker<TSession extends SessionIdentity> {
       };
     }
 
+    let memoryGrant: MemoryApprovalGrant | undefined;
+    if (MEMORY_WRITE_CAPABILITIES.has(proposal.capability)) {
+      if (
+        !memoryProposal ||
+        memoryProposal.proposal_id !== proposal.proposal_id ||
+        memoryProposal.command_id !== proposal.command_id ||
+        memoryProposal.session_id !== this.sessionId ||
+        computeMemoryProposalDigest(memoryProposal) !==
+          memoryProposal.binding_digest
+      ) {
+        throw Error("Invalid personal memory proposal binding.");
+      }
+      if (this.memoryStore) {
+        const consent = this.memoryStore.getConsent();
+        if (!consent.explicit_memory_enabled || consent.paused) {
+          throw Error("Personal memory is disabled or paused.");
+        }
+        if (consent.consent_generation !== memoryProposal.consent_generation) {
+          throw Error(
+            "Memory consent generation changed; proposal invalidated.",
+          );
+        }
+      }
+      memoryGrant = {
+        memoryProposalId: memoryProposal.proposal_id,
+        memoryDigest: memoryProposal.binding_digest,
+        operation: memoryProposal.operation,
+        memoryId: memoryProposal.memory_id || "",
+        consentGeneration: memoryProposal.consent_generation,
+        expectedRevision: memoryProposal.expected_revision ?? null,
+      };
+    }
+
     const approvedStepsMap = new Map<string, ApprovedActionStepSnapshot>();
     const rawSteps = Array.isArray(proposal.approved_steps)
       ? proposal.approved_steps
@@ -745,6 +844,7 @@ export class ActionBroker<TSession extends SessionIdentity> {
       approvedSteps: approvedStepsMap,
       usedSteps: new Set<string>(),
       messageGrant,
+      memoryGrant,
     });
 
     while (this.grants.size > 100) {
@@ -1029,6 +1129,194 @@ export class ActionBroker<TSession extends SessionIdentity> {
             );
           }
         }
+        if (MEMORY_WRITE_CAPABILITIES.has(action.capability)) {
+          const mm = grant.memoryGrant;
+          const expectedOp = action.capability.split(".")[1];
+          if (
+            !mm ||
+            mm.memoryProposalId !== token.memory_proposal_id ||
+            mm.memoryDigest !== token.memory_digest ||
+            mm.operation !== expectedOp ||
+            (expectedOp !== "create" &&
+              expectedOp !== "clear" &&
+              mm.memoryId !== String(action.arguments?.memory_id || "")) ||
+            (typeof token.consent_generation === "number" &&
+              mm.consentGeneration !== token.consent_generation)
+          ) {
+            return fail(
+              "APPROVAL_INVALIDATED",
+              "Personal memory operation parameters do not match user confirmation.",
+            );
+          }
+        }
+      }
+    }
+
+    if (MEMORY_WRITE_CAPABILITIES.has(action.capability)) {
+      if (!this.memoryStore) {
+        return fail(
+          "MEMORY_STORAGE_UNAVAILABLE",
+          "Encrypted personal memory repository is unavailable.",
+        );
+      }
+      const consent = this.memoryStore.getConsent();
+      if (!consent.explicit_memory_enabled) {
+        return fail(
+          "MEMORY_DISABLED",
+          "Personal memory is currently disabled.",
+        );
+      }
+      if (consent.paused) {
+        return fail("MEMORY_PAUSED", "Personal memory is currently paused.");
+      }
+      const mg = grant?.memoryGrant;
+      if (mg && mg.consentGeneration !== consent.consent_generation) {
+        return fail(
+          "CONSENT_REVOKED",
+          "Memory consent changed before execution; approval invalidated.",
+        );
+      }
+      try {
+        const args = action.arguments || {};
+        const op = action.capability.split(".")[1];
+        if (op === "create") {
+          const rec = this.memoryStore.createRecord({
+            executionScope: action.execution_scope,
+            expectedConsentGeneration: mg?.consentGeneration,
+            category: String(args.category || "preference") as
+              | "preference"
+              | "instruction"
+              | "site_alias"
+              | "fact"
+              | "correction",
+            key: String(args.key || ""),
+            summary: String(args.summary || ""),
+            value: String(args.value || args.summary || ""),
+            site_url: args.site_url ? String(args.site_url) : undefined,
+            source: String(args.source || "explicit_user_command") as
+              | "explicit_user_command"
+              | "voice_command"
+              | "ui_memory_center"
+              | "imported_future_inferred",
+            provenance: String(args.provenance || "Explicit user confirmation"),
+            retention_days:
+              typeof args.retention_days === "number"
+                ? args.retention_days
+                : consent.retention_days,
+          });
+          this.onMemoryChanged?.();
+          return {
+            action_id: actionId,
+            ok: true,
+            data: {
+              ok: true,
+              operation: "create",
+              memory_id: rec.memory_id,
+              revision: rec.revision,
+              consent_generation: consent.consent_generation,
+              affected_count: 1,
+              summary: `I've saved your preference: ${rec.summary}`,
+              record: rec as unknown as Record<string, unknown>,
+              persisted_in_electron: true,
+            },
+          };
+        }
+        if (op === "update") {
+          const rec = this.memoryStore.updateRecord({
+            executionScope: action.execution_scope,
+            expectedConsentGeneration: mg?.consentGeneration,
+            memory_id: String(args.memory_id || ""),
+            expected_revision: Number(args.expected_revision || 1),
+            category: args.category
+              ? (String(args.category) as
+                  | "preference"
+                  | "instruction"
+                  | "site_alias"
+                  | "fact"
+                  | "correction")
+              : undefined,
+            key: args.key ? String(args.key) : undefined,
+            summary: args.summary ? String(args.summary) : undefined,
+            value: args.value ? String(args.value) : undefined,
+            site_url: args.site_url ? String(args.site_url) : undefined,
+            source: args.source
+              ? (String(args.source) as
+                  | "explicit_user_command"
+                  | "voice_command"
+                  | "ui_memory_center"
+                  | "imported_future_inferred")
+              : undefined,
+          });
+          this.onMemoryChanged?.();
+          return {
+            action_id: actionId,
+            ok: true,
+            data: {
+              ok: true,
+              operation: "update",
+              memory_id: rec.memory_id,
+              revision: rec.revision,
+              consent_generation: consent.consent_generation,
+              affected_count: 1,
+              summary: `Updated saved memory to: ${rec.summary}`,
+              record: rec as unknown as Record<string, unknown>,
+              persisted_in_electron: true,
+            },
+          };
+        }
+        if (op === "delete") {
+          const memId = String(args.memory_id || "");
+          const removed = this.memoryStore.deleteRecord(memId, {
+            executionScope: action.execution_scope,
+            expectedRevision:
+              typeof args.expected_revision === "number"
+                ? args.expected_revision
+                : undefined,
+          });
+          if (!removed) {
+            return fail("MEMORY_NOT_FOUND", "Target memory record not found.");
+          }
+          this.onMemoryChanged?.();
+          return {
+            action_id: actionId,
+            ok: true,
+            data: {
+              ok: true,
+              operation: "delete",
+              memory_id: memId,
+              consent_generation: consent.consent_generation,
+              affected_count: 1,
+              summary: "Deleted the selected saved memory.",
+              persisted_in_electron: true,
+            },
+          };
+        }
+        const cleared = this.memoryStore.clearAll(action.execution_scope);
+        this.onMemoryChanged?.();
+        return {
+          action_id: actionId,
+          ok: true,
+          data: {
+            ok: true,
+            operation: "clear",
+            consent_generation: cleared.consent.consent_generation,
+            affected_count: cleared.clearedCount,
+            summary: `Cleared ${cleared.clearedCount} saved personal memory item(s).`,
+            persisted_in_electron: true,
+          },
+        };
+      } catch (err) {
+        const errCode =
+          err instanceof Error &&
+          typeof (err as { code?: unknown }).code === "string"
+            ? String((err as { code?: unknown }).code)
+            : "MEMORY_OPERATION_FAILED";
+        return fail(
+          errCode,
+          err instanceof Error
+            ? err.message
+            : "Personal memory operation failed.",
+        );
       }
     }
 

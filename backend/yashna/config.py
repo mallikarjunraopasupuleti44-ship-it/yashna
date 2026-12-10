@@ -300,3 +300,26 @@ class WhatsAppSettings:
             send_verify_timeout_ms=verify_ms,
             default_background=bg,
         )
+
+
+@dataclass(frozen=True)
+class MemorySettings:
+    """Opt-in runtime configuration for Phase 6 personal memory (disabled by default)."""
+
+    enabled: bool = False
+    retention_days: int = 90
+    max_context_items: int = 3
+
+    @classmethod
+    def from_env(cls) -> "MemorySettings":
+        raw_enabled = os.getenv("YASHNA_MEMORY_ENABLED", "false").strip().lower()
+        if raw_enabled not in {"false", "true", "0", "1", "yes", "no"}:
+            raise ValueError("YASHNA_MEMORY_ENABLED must be true or false")
+        enabled = raw_enabled in {"true", "1", "yes"}
+        retention_days = _parse_int_env("YASHNA_MEMORY_RETENTION_DAYS", 90, 1, 3650)
+        max_ctx = _parse_int_env("YASHNA_MEMORY_MAX_CONTEXT_ITEMS", 3, 1, 5)
+        return cls(
+            enabled=enabled,
+            retention_days=retention_days,
+            max_context_items=max_ctx,
+        )

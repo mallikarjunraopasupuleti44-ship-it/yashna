@@ -21,6 +21,10 @@ ClarificationKind = Literal[
     "missing_messaging_app",
     "confirm_replace_draft",
     "whatsapp_not_logged_in",
+    "memory_disabled",
+    "memory_ambiguous_match",
+    "memory_conflict_confirm",
+    "memory_missing_detail",
     "general",
 ]
 
@@ -54,6 +58,7 @@ class PendingClarification:
     pending_page_actions: list[dict[str, Any]] = field(default_factory=list)
     ambiguous_action_index: int = 0
     pending_messaging: dict[str, Any] = field(default_factory=dict)
+    pending_memory: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

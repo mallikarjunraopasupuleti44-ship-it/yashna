@@ -11,6 +11,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ..memory.models import MemoryProposal
+
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _CAPABILITY_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
 _DISALLOWED_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -89,6 +91,7 @@ class EffectClass(StrEnum):
     READ_ONLY = "read_only"
     USER_ACTION = "user_action"
     EXTERNAL_MESSAGE = "external_message"
+    MEMORY_WRITE = "memory_write"
     WRITE = "write"
 
 
@@ -1082,7 +1085,9 @@ class ConversationActionOutput(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    action: Literal["reset", "cancel", "list_tasks", "pause", "resume"] = "reset"
+    action: Literal[
+        "reset", "cancel", "list_tasks", "pause", "resume", "memory_consent"
+    ] = "reset"
     conversation_id: str
     message: str
     cancelled_command_ids: list[str] = Field(default_factory=list)
@@ -1136,6 +1141,54 @@ class PlanStepResult(BaseModel):
     error: CommandError | None = None
 
 
+class MemoryListOutput(BaseModel):
+    """Privacy-safe list of active confirmed personal memories."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    allowed: bool = True
+    consent_generation: int = 0
+    total_count: int = 0
+    records: list[dict[str, Any]] = Field(default_factory=list)
+    summary: str = ""
+    untrusted: Literal[True] = True
+    source: Literal["personal_memory"] = "personal_memory"
+
+
+class MemorySearchOutput(BaseModel):
+    """Deterministic retrieval output over active authorized personal memory."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    allowed: bool = True
+    consent_generation: int = 0
+    query: str = ""
+    total_matches: int = 0
+    items: list[dict[str, Any]] = Field(default_factory=list)
+    summary: str = ""
+    untrusted: Literal[True] = True
+    source: Literal["personal_memory"] = "personal_memory"
+
+
+class MemoryOperationOutput(BaseModel):
+    """Structured result for proposing, creating, updating, deleting, or clearing personal memory."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ok: bool = True
+    operation: str = "propose"
+    memory_id: str | None = None
+    revision: int | None = None
+    consent_generation: int = 0
+    affected_count: int = 0
+    summary: str = ""
+    record: dict[str, Any] | None = None
+    candidate: dict[str, Any] | None = None
+    persisted_in_electron: bool = False
+    untrusted: Literal[True] = True
+    source: Literal["personal_memory"] = "personal_memory"
+
+
 class CommandResult(BaseModel):
     """Structured command snapshot, multi-step plan progress, and terminal outcome."""
 
@@ -1180,6 +1233,8 @@ class CommandResult(BaseModel):
     steps: list[PlanStepResult] = Field(default_factory=list)
     proposal: ActionProposal | None = None
     message_proposal: MessageProposal | None = None
+    memory_proposal: MemoryProposal | None = None
+    memory_context_used: list[dict[str, Any]] = Field(default_factory=list)
     dispatch_stage: MessageDispatchStage | None = None
     messaging_intent: MessagingIntent | None = None
     output: dict[str, Any] | None = None

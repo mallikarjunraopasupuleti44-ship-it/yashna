@@ -447,3 +447,120 @@ nav {
   word-break: break-word;
   font-size: 12px;
 }
+.memory-center {
+  border-top: 1px solid #39414c;
+  margin-top: 12px;
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.memory-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.memory-counts,
+.memory-disclosure,
+.memory-categories-summary {
+  font-size: 0.8em;
+  color: #bdc7d2;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.memory-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid #4d5464;
+  background: #232834;
+}
+.memory-badge[data-memory-status="enabled"],
+.memory-badge[data-confirmed="true"] {
+  border-color: #3b82f6;
+  color: #bfdbfe;
+}
+.memory-badge[data-memory-status="paused"] {
+  border-color: #d69e2e;
+  color: #fbd38d;
+}
+.memory-consent-controls,
+.memory-locked-scopes,
+.memory-add-form,
+.memory-list,
+.memory-edit-box,
+.memory-bulk-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.memory-locked-scopes {
+  opacity: 0.72;
+  font-size: 0.8em;
+}
+.memory-search-bar {
+  display: flex;
+  gap: 4px;
+}
+.memory-search-bar input {
+  flex: 1;
+  min-width: 0;
+}
+.memory-retention-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.85em;
+}
+.memory-retention-row input {
+  width: 72px;
+}
+.memory-section {
+  font-size: 0.85em;
+  border-top: 1px solid #2e3640;
+  padding-top: 6px;
+}
+.memory-card {
+  background: #20262e;
+  border: 1px solid #353e49;
+  border-radius: 4px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.memory-summary-text {
+  margin: 0;
+  font-size: 0.9em;
+  font-weight: 500;
+}
+.memory-context-banner {
+  margin: 4px 0;
+  padding: 4px 8px;
+  border-left: 3px solid #3b82f6;
+  background: #172030;
+  font-size: 0.82em;
+  color: #cfe0fc;
+}
+.memory-warning-box,
+.memory-export-preview {
+  border: 1px solid #b45353;
+  background: #22171b;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 0.84em;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.memory-conflict-note {
+  color: #fbd38d;
+  font-size: 0.86em;
+  margin: 2px 0;
+}
+.assistant-memory-proposal {
+  border-color: #3b82f6;
+}

@@ -3,6 +3,9 @@ import type {
   ActionProposalSnapshot,
   AssistantCommandResult,
   BrowserContextSnapshot,
+  MemoryConsentSnapshot,
+  MemoryProposalSnapshot,
+  MemoryRecordSnapshot,
   MessageProposalSnapshot,
   RuntimeMetricsSnapshot,
   ScheduleCreatePayload,
@@ -50,10 +53,12 @@ export interface BrokerExecutor {
   authorizeApproval?(
     proposal: ActionProposalSnapshot,
     messageProposal?: MessageProposalSnapshot | null,
+    memoryProposal?: MemoryProposalSnapshot | null,
   ): void;
   revokeApproval?(proposalId: string): void;
   revokeAllApprovals?(exactGeneration?: number): void;
   setWhatsAppEnabled?(enabled: boolean): void;
+  revokeMemoryApprovals?(): void;
   allocateTaskTab?(options: {
     taskId: string;
     sessionId: string;
@@ -88,6 +93,7 @@ export class AssistantClient {
   private handledActions = new Set<string>();
   private pendingProposals = new Map<string, ActionProposalSnapshot>();
   private pendingMessageProposals = new Map<string, MessageProposalSnapshot>();
+  private pendingMemoryProposals = new Map<string, MemoryProposalSnapshot>();
   private decidingProposals = new Set<string>();
   private tasksMap = new Map<string, AssistantCommandResult>();
   private runtimeMetricsState: RuntimeMetricsSnapshot | null = null;
@@ -206,9 +212,16 @@ export class AssistantClient {
             task.message_proposal,
           );
         }
+        if (task.memory_proposal) {
+          this.pendingMemoryProposals.set(
+            task.command_id,
+            task.memory_proposal,
+          );
+        }
       } else if (TERMINAL.has(task.state)) {
         this.pendingProposals.delete(task.command_id);
         this.pendingMessageProposals.delete(task.command_id);
+        this.pendingMemoryProposals.delete(task.command_id);
       }
       if (ev.checkpoint && this.onCheckpointReceived) {
         this.onCheckpointReceived(ev.checkpoint);
@@ -443,9 +456,16 @@ export class AssistantClient {
                     snapshot.message_proposal,
                   );
                 }
+                if (snapshot.memory_proposal) {
+                  this.pendingMemoryProposals.set(
+                    snapshot.command_id,
+                    snapshot.memory_proposal,
+                  );
+                }
               } else if (TERMINAL.has(snapshot.state)) {
                 this.pendingProposals.delete(snapshot.command_id);
                 this.pendingMessageProposals.delete(snapshot.command_id);
+                this.pendingMemoryProposals.delete(snapshot.command_id);
               }
               onUpdate(stripInternal(snapshot));
               if (
@@ -505,6 +525,7 @@ export class AssistantClient {
     } finally {
       this.pendingProposals.delete(latest.command_id);
       this.pendingMessageProposals.delete(latest.command_id);
+      this.pendingMemoryProposals.delete(latest.command_id);
       this.activeControllers.delete(latest.command_id);
     }
   }
@@ -520,6 +541,35 @@ export class AssistantClient {
     } catch {
       return null;
     }
+  }
+
+  async syncMemorySnapshot(
+    consent: MemoryConsentSnapshot,
+    records: MemoryRecordSnapshot[],
+  ): Promise<void> {
+    if (!this.channel) return;
+    await this.channel.request("/v1/memory/sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        consent,
+        records,
+        execution_scope: "normal",
+      }),
+    });
+  }
+
+  async configureMemoryConsent(
+    patch: Record<string, unknown>,
+  ): Promise<MemoryConsentSnapshot | null> {
+    if (!this.channel) return null;
+    const resp = await this.channel.request("/v1/memory/consent", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...patch, execution_scope: "normal" }),
+    });
+    if (!resp.ok) return null;
+    return (await resp.json()) as MemoryConsentSnapshot;
   }
 
   async configureWhatsApp(
@@ -545,6 +595,7 @@ export class AssistantClient {
       throw Error("Backend channel is unavailable.");
     const proposal = this.pendingProposals.get(commandId);
     const msgProposal = this.pendingMessageProposals.get(commandId) ?? null;
+    const memProposal = this.pendingMemoryProposals.get(commandId) ?? null;
     if (
       !proposal ||
       proposal.proposal_id !== proposalId ||
@@ -554,7 +605,7 @@ export class AssistantClient {
     }
     this.decidingProposals.add(proposalId);
     if (typeof this.broker.authorizeApproval === "function") {
-      this.broker.authorizeApproval(proposal, msgProposal);
+      this.broker.authorizeApproval(proposal, msgProposal, memProposal);
     }
     try {
       const resp = await this.channel.request(
@@ -584,6 +635,7 @@ export class AssistantClient {
       }
       this.pendingProposals.delete(commandId);
       this.pendingMessageProposals.delete(commandId);
+      this.pendingMemoryProposals.delete(commandId);
       return stripInternal((await resp.json()) as CoordinatorState);
     } catch (err) {
       this.broker.revokeApproval?.(proposalId);
@@ -679,6 +731,7 @@ export class AssistantClient {
       this.pendingProposals.delete(commandId);
     }
     this.pendingMessageProposals.delete(commandId);
+    this.pendingMemoryProposals.delete(commandId);
     this.activeControllers.get(commandId)?.abort();
     if (!this.channel) throw Error("Backend channel is unavailable.");
     const resp = await this.channel.request(
@@ -700,6 +753,7 @@ export class AssistantClient {
     }
     this.pendingProposals.clear();
     this.pendingMessageProposals.clear();
+    this.pendingMemoryProposals.clear();
     for (const ctrl of this.activeControllers.values()) {
       ctrl.abort();
     }
@@ -1006,6 +1060,7 @@ export class AssistantClient {
     }
     this.pendingProposals.clear();
     this.pendingMessageProposals.clear();
+    this.pendingMemoryProposals.clear();
     this.activeControllers.clear();
   }
 }

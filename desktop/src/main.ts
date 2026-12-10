@@ -20,6 +20,7 @@ import { startBackend } from "./backend";
 import type {
   AssistantCommandResult,
   BrowserContextSnapshot,
+  MemoryCategory,
   RuntimeMetricsSnapshot,
   ScheduleCreatePayload,
   ScheduleSummarySnapshot,
@@ -39,6 +40,7 @@ import { Workspace } from "./workspace";
 import { lazyTab } from "./lazy-tab";
 import { TabManager } from "./tabs";
 import { createGuest } from "./guest";
+import { MemoryStoreRepository } from "./memory-store";
 import { TaskStoreRepository } from "./task-store";
 
 import { Repository } from "./repository";
@@ -122,6 +124,7 @@ else
     );
     let repository: Repository | undefined;
     let taskStore: TaskStoreRepository | undefined;
+    let memoryStore: MemoryStoreRepository | undefined;
     let storageProblem = false;
     try {
       if (
@@ -143,11 +146,15 @@ else
           path.join(app.getPath("userData"), "tasks.sqlite"),
           protector,
         );
+        memoryStore = new MemoryStoreRepository(
+          path.join(app.getPath("userData"), "memory.sqlite"),
+          protector,
+        );
       }
     } catch {
       storageProblem = true;
     }
-    storageProblem ||= !repository;
+    storageProblem ||= !repository || !memoryStore;
     taskPrefsState = taskStore
       ? taskStore.taskPrefs()
       : { enabled: false, retentionDays: 7 };
@@ -207,6 +214,7 @@ else
     const retention = setInterval(() => {
       try {
         repository?.prune();
+        memoryStore?.pruneExpired();
       } catch {
         storageProblem = true;
         publish();
@@ -297,6 +305,12 @@ else
       };
     }
     function snapshot() {
+      const memConsent = memoryStore ? memoryStore.getConsent() : null;
+      const memRecords =
+        memoryStore && memConsent?.explicit_memory_enabled && !memConsent.paused
+          ? memoryStore.listRecords({ executionScope: "normal" })
+          : [];
+      const memStoredCount = memoryStore ? memoryStore.countAllStored() : 0;
       return {
         active: tabs.active,
         tabs: tabs.states(),
@@ -312,9 +326,22 @@ else
         voiceReady: voice.ready,
         voiceStatus: voiceStatusState,
         whatsapp: buildWhatsAppStatusSnapshot(),
+        memoryConsent: memConsent,
+        memoryRecords: memRecords,
+        memoryStoredCount: memStoredCount,
         storageProblem,
         workspaceIssue,
       };
+    }
+    async function syncMemoryToBackend() {
+      if (!memoryStore || closing) return;
+      try {
+        const consent = memoryStore.getConsent();
+        const records = memoryStore.listRecords({ executionScope: "normal" });
+        await assistant.syncMemorySnapshot(consent, records);
+      } catch {
+        /* Ignore sync race if backend channel is still booting or restarting. */
+      }
     }
     function publish() {
       if (!starting && !closing && workspace?.enabled && !saveTimer)
@@ -392,7 +419,7 @@ else
         const targetId =
           typeof tabId === "string" && tabId ? tabId : tabs.active;
         tabs.get(targetId);
-        return assistant.run(
+        const runOut = await assistant.run(
           instruction,
           targetId,
           "normal",
@@ -403,6 +430,36 @@ else
           45000,
           buildBrowserContext(targetId),
         );
+        if (
+          runOut.state === "COMPLETED" &&
+          runOut.output &&
+          typeof runOut.output === "object" &&
+          (runOut.output as Record<string, unknown>).action ===
+            "memory_consent" &&
+          memoryStore
+        ) {
+          const rawConsent = (
+            runOut.output as {
+              consent?: {
+                explicit_memory_enabled?: boolean;
+                paused?: boolean;
+              };
+            }
+          ).consent;
+          if (rawConsent) {
+            const nextConsent = memoryStore.configureConsent({
+              execution_scope: "normal",
+              explicit_memory_enabled: rawConsent.explicit_memory_enabled,
+              paused: rawConsent.paused,
+            });
+            if (!nextConsent.explicit_memory_enabled || nextConsent.paused) {
+              activeBroker?.revokeMemoryApprovals();
+            }
+            await syncMemoryToBackend();
+            publish();
+          }
+        }
+        return runOut;
       },
     );
     win.webContents.ipc.handle(
@@ -492,6 +549,7 @@ else
           outcome_status: "cancelled",
           proposal: null,
           message_proposal: null,
+          memory_proposal: null,
           dispatch_stage: "CANCELLED",
           error: { code: "CANCELLED", message: "Halted by emergency stop." },
         };
@@ -865,6 +923,221 @@ else
       }
       publish();
     });
+    win.webContents.ipc.handle("memory-state", (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("Personal memory is disabled in Private windows.");
+      if (!memoryStore)
+        throw Error("Encrypted personal memory store unavailable.");
+      const consent = memoryStore.getConsent();
+      const records = memoryStore.listRecords({ executionScope: "normal" });
+      return {
+        consent,
+        records,
+        storedCount: memoryStore.countAllStored(),
+      };
+    });
+    win.webContents.ipc.handle(
+      "memory-configure-consent",
+      async (e, patch: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error(
+            "Personal memory settings are unavailable in Private windows.",
+          );
+        if (!memoryStore)
+          throw Error("Encrypted personal memory store unavailable.");
+        const obj = (patch && typeof patch === "object" ? patch : {}) as Record<
+          string,
+          unknown
+        >;
+        const updated = memoryStore.configureConsent({
+          execution_scope: "normal",
+          explicit_memory_enabled:
+            typeof obj.explicit_memory_enabled === "boolean"
+              ? obj.explicit_memory_enabled
+              : undefined,
+          paused: typeof obj.paused === "boolean" ? obj.paused : undefined,
+          retention_days:
+            typeof obj.retention_days === "number"
+              ? obj.retention_days
+              : undefined,
+          behavioral_observation_enabled:
+            typeof obj.behavioral_observation_enabled === "boolean"
+              ? obj.behavioral_observation_enabled
+              : undefined,
+          routine_learning_enabled:
+            typeof obj.routine_learning_enabled === "boolean"
+              ? obj.routine_learning_enabled
+              : undefined,
+          proactive_suggestions_enabled:
+            typeof obj.proactive_suggestions_enabled === "boolean"
+              ? obj.proactive_suggestions_enabled
+              : undefined,
+        });
+        if (!updated.explicit_memory_enabled || updated.paused) {
+          activeBroker?.revokeMemoryApprovals();
+        }
+        await syncMemoryToBackend();
+        const listed = await assistant.listTasks().catch(() => null);
+        if (listed) {
+          tasksState = listed.tasks;
+          runtimeMetricsState = listed.metrics;
+        }
+        publish();
+        return updated;
+      },
+    );
+    win.webContents.ipc.handle(
+      "memory-search",
+      (e, query?: unknown, category?: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("Personal memory cannot be searched in Private windows.");
+        if (!memoryStore)
+          throw Error("Encrypted personal memory store unavailable.");
+        const consent = memoryStore.getConsent();
+        const storedCount = memoryStore.countAllStored();
+        if (!consent.explicit_memory_enabled || consent.paused) {
+          return {
+            allowed: false,
+            blocked_reason: !consent.explicit_memory_enabled
+              ? "MEMORY_DISABLED"
+              : "MEMORY_PAUSED",
+            items: [],
+            storedCount,
+          };
+        }
+        const q = typeof query === "string" ? query.trim().toLowerCase() : "";
+        const cat =
+          typeof category === "string" && category !== "all" ? category : null;
+        let recs = memoryStore.listRecords({ executionScope: "normal" });
+        if (cat) recs = recs.filter((r) => r.category === cat);
+        if (q) {
+          recs = recs.filter(
+            (r) =>
+              r.summary.toLowerCase().includes(q) ||
+              r.value.toLowerCase().includes(q) ||
+              r.key.toLowerCase().includes(q),
+          );
+        }
+        return {
+          allowed: true,
+          items: recs,
+          storedCount,
+        };
+      },
+    );
+    win.webContents.ipc.handle("memory-create", async (e, input: unknown) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("Personal memory cannot be modified in Private windows.");
+      if (!memoryStore)
+        throw Error("Encrypted personal memory store unavailable.");
+      const obj = (input && typeof input === "object" ? input : {}) as Record<
+        string,
+        unknown
+      >;
+      const cat = String(obj.category || "preference") as MemoryCategory;
+      const summary = String(obj.summary || "").trim();
+      const value = String(obj.value || summary).trim();
+      const rec = memoryStore.createRecord({
+        executionScope: "normal",
+        category: cat,
+        key: String(obj.key || ""),
+        summary,
+        value,
+        site_url: typeof obj.site_url === "string" ? obj.site_url : undefined,
+        source: "ui_memory_center",
+        confirmed: true,
+        provenance: "Explicit Memory Center entry",
+      });
+      await syncMemoryToBackend();
+      publish();
+      return rec;
+    });
+    win.webContents.ipc.handle("memory-update", async (e, input: unknown) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("Personal memory cannot be modified in Private windows.");
+      if (!memoryStore)
+        throw Error("Encrypted personal memory store unavailable.");
+      const obj = (input && typeof input === "object" ? input : {}) as Record<
+        string,
+        unknown
+      >;
+      const rec = memoryStore.updateRecord({
+        executionScope: "normal",
+        memory_id: String(obj.memory_id || ""),
+        expected_revision: Number(obj.expected_revision || 1),
+        category: obj.category
+          ? (String(obj.category) as MemoryCategory)
+          : undefined,
+        key: typeof obj.key === "string" ? obj.key : undefined,
+        summary: typeof obj.summary === "string" ? obj.summary : undefined,
+        value: typeof obj.value === "string" ? obj.value : undefined,
+        site_url: typeof obj.site_url === "string" ? obj.site_url : undefined,
+        source: "ui_memory_center",
+      });
+      await syncMemoryToBackend();
+      publish();
+      return rec;
+    });
+    win.webContents.ipc.handle(
+      "memory-delete",
+      async (e, memoryId: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("Personal memory cannot be deleted in Private windows.");
+        if (!memoryStore)
+          throw Error("Encrypted personal memory store unavailable.");
+        if (typeof memoryId !== "string" || !memoryId)
+          throw Error("Invalid memory record identifier.");
+        const deleted = memoryStore.deleteRecord(memoryId, {
+          executionScope: "normal",
+        });
+        await syncMemoryToBackend();
+        publish();
+        return { deleted };
+      },
+    );
+    win.webContents.ipc.handle(
+      "memory-clear-all",
+      async (e, confirmClearAll: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("Personal memory cannot be cleared in Private windows.");
+        if (!memoryStore)
+          throw Error("Encrypted personal memory store unavailable.");
+        if (confirmClearAll !== true) {
+          throw Error(
+            "Explicit confirmation is required before permanently erasing all personal memories.",
+          );
+        }
+        const res = memoryStore.clearAll("normal");
+        activeBroker?.revokeMemoryApprovals();
+        await syncMemoryToBackend();
+        publish();
+        return res;
+      },
+    );
+    win.webContents.ipc.handle("memory-export", (e, options?: unknown) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("Personal memory cannot be exported in Private windows.");
+      if (!memoryStore)
+        throw Error("Encrypted personal memory store unavailable.");
+      const obj = (
+        options && typeof options === "object" ? options : {}
+      ) as Record<string, unknown>;
+      return memoryStore.exportRecords({
+        executionScope: "normal",
+        memoryIds: Array.isArray(obj.memoryIds)
+          ? obj.memoryIds.map((x) => String(x))
+          : undefined,
+        acknowledgePlaintextExport: obj.acknowledgePlaintextExport === true,
+      });
+    });
     win.webContents.ipc.handle("voice-settings", async (e, update: unknown) => {
       trusted(e);
       if (!privacy.permits(profile, "ai", true))
@@ -1109,10 +1382,15 @@ else
             tabs,
             sessionId: channel.sessionId,
             isClosing: () => closing,
+            memoryStore: memoryStore ?? null,
+            onMemoryChanged: () => {
+              publish();
+            },
           });
           activeBroker = broker;
           assistant.setChannel(channel, broker);
           voice.setChannel(channel);
+          void syncMemoryToBackend();
           void assistant
             .whatsappSettings()
             .then((cfg) => {
@@ -1207,6 +1485,7 @@ else
         }
         repository?.close();
         taskStore?.close();
+        memoryStore?.close();
         win.destroy();
       });
     });

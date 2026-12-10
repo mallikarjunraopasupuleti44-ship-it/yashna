@@ -11,6 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from .models import (
     ConversationActionOutput,
     EffectClass,
+    MemoryListOutput,
+    MemoryOperationOutput,
+    MemorySearchOutput,
     PageActionOutput,
     PageStructureOutput,
     PageWaitOutput,
@@ -248,6 +251,111 @@ class WhatsAppSendArgs(BaseModel):
     @classmethod
     def _v_wa_send_origin(cls, value: str) -> str:
         return _validate_target_origin(value if isinstance(value, str) else "")
+
+
+class MemoryProposeArgs(BaseModel):
+    """Scoped personal memory proposal arguments."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    operation: Literal["create", "update", "delete", "clear"] = "create"
+    memory_id: str = Field(default="", max_length=128)
+    category: Literal[
+        "preference", "instruction", "site_alias", "fact", "correction"
+    ] = "preference"
+    key: str = Field(default="", max_length=160)
+    summary: str = Field(default="", max_length=512)
+    value: str = Field(default="", max_length=512)
+    site_url: str = Field(default="", max_length=360)
+
+
+class MemorySearchArgs(BaseModel):
+    """Scoped deterministic personal memory query arguments."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    query: str = Field(default="", max_length=256)
+    category: (
+        Literal["preference", "instruction", "site_alias", "fact", "correction"] | None
+    ) = None
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+class MemoryListArgs(BaseModel):
+    """Scoped personal memory listing arguments."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    category: (
+        Literal["preference", "instruction", "site_alias", "fact", "correction"] | None
+    ) = None
+    limit: int = Field(default=25, ge=1, le=100)
+
+
+class MemoryCreateArgs(BaseModel):
+    """Confirmed explicit personal memory creation arguments."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    key: str = Field(min_length=1, max_length=160)
+    summary: str = Field(min_length=1, max_length=512)
+    value: str = Field(min_length=1, max_length=512)
+    category: Literal[
+        "preference", "instruction", "site_alias", "fact", "correction"
+    ] = "preference"
+    site_url: str = Field(default="", max_length=360)
+    source: Literal[
+        "explicit_user_command",
+        "voice_command",
+        "ui_memory_center",
+        "imported_future_inferred",
+    ] = "explicit_user_command"
+    provenance: str = Field(default="Explicit user confirmation", max_length=160)
+    retention_days: int = Field(default=90, ge=1, le=3650)
+    consent_generation: int = Field(default=0, ge=0)
+
+
+class MemoryUpdateArgs(BaseModel):
+    """Confirmed revision-aware personal memory update arguments."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    memory_id: str = Field(min_length=1, max_length=128)
+    expected_revision: int = Field(ge=1)
+    category: (
+        Literal["preference", "instruction", "site_alias", "fact", "correction"] | None
+    ) = None
+    key: str = Field(default="", max_length=160)
+    summary: str = Field(min_length=1, max_length=512)
+    value: str = Field(min_length=1, max_length=512)
+    site_url: str = Field(default="", max_length=360)
+    source: Literal[
+        "explicit_user_command",
+        "voice_command",
+        "ui_memory_center",
+        "imported_future_inferred",
+    ] = "explicit_user_command"
+    consent_generation: int = Field(default=0, ge=0)
+
+
+class MemoryDeleteArgs(BaseModel):
+    """Confirmed single personal memory deletion arguments."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    memory_id: str = Field(min_length=1, max_length=128)
+    expected_revision: int | None = Field(default=None, ge=1)
+    consent_generation: int = Field(default=0, ge=0)
+
+
+class MemoryClearArgs(BaseModel):
+    """Confirmed destructive bulk clear arguments."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    confirm_clear_all: Literal[True] = True
+    expected_count: int = Field(default=0, ge=0)
+    consent_generation: int = Field(default=0, ge=0)
 
 
 class CapabilityNotAllowedError(Exception):
@@ -678,6 +786,97 @@ class ToolRegistry:
                     output_model=WhatsAppMessageSendOutput,
                     requires_approval=True,
                 ),
+                ToolDefinition(
+                    name="memory.propose",
+                    description="Validate and prepare a personal memory proposal after sensitivity and conflict inspection.",
+                    effect_class=EffectClass.READ_ONLY,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=False,
+                    requires_broker=False,
+                    default_deadline_ms=5000,
+                    max_deadline_ms=15000,
+                    input_model=MemoryProposeArgs,
+                    output_model=MemoryOperationOutput,
+                    requires_approval=False,
+                ),
+                ToolDefinition(
+                    name="memory.search",
+                    description="Search authorized personal memory deterministically using normalized keywords and categories.",
+                    effect_class=EffectClass.READ_ONLY,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=False,
+                    requires_broker=False,
+                    default_deadline_ms=5000,
+                    max_deadline_ms=15000,
+                    input_model=MemorySearchArgs,
+                    output_model=MemorySearchOutput,
+                    requires_approval=False,
+                ),
+                ToolDefinition(
+                    name="memory.list",
+                    description="List active confirmed personal memories in the normal window.",
+                    effect_class=EffectClass.READ_ONLY,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=False,
+                    requires_broker=False,
+                    default_deadline_ms=5000,
+                    max_deadline_ms=15000,
+                    input_model=MemoryListArgs,
+                    output_model=MemoryListOutput,
+                    requires_approval=False,
+                ),
+                ToolDefinition(
+                    name="memory.create",
+                    description="Persist an explicitly confirmed personal memory record into encrypted memory.sqlite.",
+                    effect_class=EffectClass.MEMORY_WRITE,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=False,
+                    requires_broker=True,
+                    default_deadline_ms=10000,
+                    max_deadline_ms=30000,
+                    input_model=MemoryCreateArgs,
+                    output_model=MemoryOperationOutput,
+                    requires_approval=True,
+                ),
+                ToolDefinition(
+                    name="memory.update",
+                    description="Update an existing personal memory with revision-aware confirmation into encrypted memory.sqlite.",
+                    effect_class=EffectClass.MEMORY_WRITE,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=False,
+                    requires_broker=True,
+                    default_deadline_ms=10000,
+                    max_deadline_ms=30000,
+                    input_model=MemoryUpdateArgs,
+                    output_model=MemoryOperationOutput,
+                    requires_approval=True,
+                ),
+                ToolDefinition(
+                    name="memory.delete",
+                    description="Delete an explicitly identified personal memory record from encrypted memory.sqlite.",
+                    effect_class=EffectClass.MEMORY_WRITE,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=False,
+                    requires_broker=True,
+                    default_deadline_ms=10000,
+                    max_deadline_ms=30000,
+                    input_model=MemoryDeleteArgs,
+                    output_model=MemoryOperationOutput,
+                    requires_approval=True,
+                ),
+                ToolDefinition(
+                    name="memory.clear",
+                    description="Permanently clear all saved personal memories after explicit destructive confirmation.",
+                    effect_class=EffectClass.MEMORY_WRITE,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=False,
+                    requires_broker=True,
+                    default_deadline_ms=10000,
+                    max_deadline_ms=30000,
+                    input_model=MemoryClearArgs,
+                    output_model=MemoryOperationOutput,
+                    requires_approval=True,
+                ),
             ):
                 self.register(tool)
 
@@ -687,7 +886,12 @@ class ToolRegistry:
                 f"Write or privileged capability '{tool.name}' is disabled in this milestone"
             )
         if (
-            tool.effect_class in {EffectClass.USER_ACTION, EffectClass.EXTERNAL_MESSAGE}
+            tool.effect_class
+            in {
+                EffectClass.USER_ACTION,
+                EffectClass.EXTERNAL_MESSAGE,
+                EffectClass.MEMORY_WRITE,
+            }
             and not tool.requires_approval
         ):
             raise CapabilityNotAllowedError(

@@ -47,7 +47,22 @@ from .commands import (
     IntentRecognizer,
     ToolRegistry,
 )
-from .config import HOST, LocalAISettings, VoiceSettings, WhatsAppSettings
+from .config import (
+    HOST,
+    LocalAISettings,
+    MemorySettings,
+    VoiceSettings,
+    WhatsAppSettings,
+)
+from .memory import (
+    MemoryCategory,
+    MemoryConsent,
+    MemoryConsentUpdate,
+    MemoryRecord,
+    MemoryService,
+    MemorySource,
+    MemoryStorageError,
+)
 from .voice import (
     ContinuousWakeManager,
     DisabledSpeechSynthesizer,
@@ -85,10 +100,50 @@ class ChannelStatus(BaseModel):
     local_model_enabled: bool
     local_model_name: str | None = None
     whatsapp: dict[str, Any] = Field(default_factory=dict)
+    memory: dict[str, Any] = Field(default_factory=dict)
 
 
 class WhatsAppSettingsUpdate(BaseModel):
     enabled: bool
+    execution_scope: Literal["normal", "private", "unknown"] = "normal"
+
+
+class MemorySyncRequest(BaseModel):
+    consent: MemoryConsent
+    records: list[MemoryRecord] = Field(default_factory=list)
+    execution_scope: Literal["normal", "private", "unknown"] = "normal"
+
+
+class MemoryItemCreateRequest(BaseModel):
+    summary: str = Field(..., min_length=1, max_length=512)
+    value: str = Field(default="", max_length=512)
+    category: MemoryCategory = MemoryCategory.PREFERENCE
+    key: str = Field(default="", max_length=160)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    site_url: str = Field(default="", max_length=360)
+    confirmed: bool = True
+    source: MemorySource = MemorySource.UI_MEMORY_CENTER
+    execution_scope: Literal["normal", "private", "unknown"] = "normal"
+
+
+class MemoryItemUpdateRequest(BaseModel):
+    summary: str | None = Field(default=None, min_length=1, max_length=512)
+    value: str | None = Field(default=None, min_length=1, max_length=512)
+    category: MemoryCategory | None = None
+    key: str | None = Field(default=None, max_length=160)
+    metadata: dict[str, Any] | None = None
+    expected_revision: int = Field(..., ge=1)
+    execution_scope: Literal["normal", "private", "unknown"] = "normal"
+
+
+class MemoryClearRequest(BaseModel):
+    confirm_clear_all: bool = False
+    execution_scope: Literal["normal", "private", "unknown"] = "normal"
+
+
+class MemoryExportRequest(BaseModel):
+    memory_ids: list[str] | None = None
+    acknowledge_plaintext_export: bool = False
     execution_scope: Literal["normal", "private", "unknown"] = "normal"
 
 
@@ -142,6 +197,7 @@ def create_app(
     voice_transcriber: SpeechTranscriber | None = None,
     wake_manager: WakeManagerProtocol | None = None,
     speech_synthesizer: SpeechSynthesizer | None = None,
+    memory_service: MemoryService | None = None,
 ) -> FastAPI:
     auth = desktop_auth or DesktopChannelAuth()
     model_provider = local_model or _build_local_model()
@@ -161,6 +217,8 @@ def create_app(
         dispatcher=HttpBrokerDispatcher(),
         local_model=model_provider,
         whatsapp_settings=WhatsAppSettings.from_env(),
+        memory_service=memory_service,
+        memory_settings=MemorySettings.from_env(),
     )
     resources = active_coordinator.resource_manager
     workflows = WorkflowRegistry(registry.list_names())
@@ -265,6 +323,7 @@ def create_app(
             local_model_enabled=model_provider.enabled,
             local_model_name=model_provider.model_name,
             whatsapp=active_coordinator.get_whatsapp_settings(),
+            memory=active_coordinator.get_memory_consent(),
         )
 
     @app.get("/v1/ai/status")
@@ -971,5 +1030,283 @@ def create_app(
             raise HTTPException(status_code=400, detail="schedules list required")
         restored = schedules.restore_schedules(raw_list, session_id=session_id)
         return {"restored": restored, "schedules": schedules.list_schedules()}
+
+    def _require_normal_memory_scope(scope: str) -> None:
+        if scope != "normal":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "PRIVATE_SCOPE_DENIED",
+                    "message": "Personal memory cannot be inspected or modified in Private windows.",
+                },
+            )
+
+    @app.post("/v1/memory/sync")
+    async def sync_memory_state(
+        req: MemorySyncRequest,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        _require_normal_memory_scope(req.execution_scope)
+        consent = await active_coordinator.sync_memory_snapshot(
+            consent=req.consent,
+            records=req.records,
+            execution_scope=req.execution_scope,
+        )
+        return {"ok": True, "consent": consent, "active_count": len(req.records)}
+
+    @app.get("/v1/memory/consent")
+    async def get_memory_consent(
+        execution_scope: str = "normal",
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        _require_normal_memory_scope(execution_scope)
+        return active_coordinator.get_memory_consent()
+
+    @app.post("/v1/memory/consent")
+    async def update_memory_consent(
+        patch: MemoryConsentUpdate,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        _require_normal_memory_scope(patch.execution_scope)
+        try:
+            return await active_coordinator.configure_memory(
+                execution_scope=patch.execution_scope,
+                explicit_memory_enabled=patch.explicit_memory_enabled,
+                paused=patch.paused,
+                retention_days=patch.retention_days,
+                behavioral_observation_enabled=patch.behavioral_observation_enabled,
+                routine_learning_enabled=patch.routine_learning_enabled,
+                proactive_suggestions_enabled=patch.proactive_suggestions_enabled,
+            )
+        except MemoryStorageError as exc:
+            code_status = (
+                status.HTTP_403_FORBIDDEN
+                if exc.code in {"PRIVATE_SCOPE_DENIED", "CONSENT_SCOPE_UNAVAILABLE"}
+                else status.HTTP_400_BAD_REQUEST
+            )
+            raise HTTPException(
+                status_code=code_status,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.get("/v1/memory/items")
+    async def list_or_search_memory_items(
+        q: str = "",
+        category: MemoryCategory | None = None,
+        limit: int = 100,
+        execution_scope: str = "normal",
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        _require_normal_memory_scope(execution_scope)
+        bounded_limit = max(1, min(200, int(limit)))
+        if q.strip():
+            sres = active_coordinator.memory_service.search(
+                q.strip(),
+                execution_scope=execution_scope,
+                category=category,
+                limit=bounded_limit,
+                confirmed_only=False,
+            )
+            return {
+                "allowed": sres.allowed,
+                "blocked_reason": "" if sres.allowed else sres.reason,
+                "consent_generation": sres.consent_generation,
+                "total_count": sres.total_matches,
+                "items": [it.model_dump() for it in sres.items],
+            }
+        lres = active_coordinator.memory_service.list_records(
+            execution_scope=execution_scope,
+            category=category,
+            limit=bounded_limit,
+        )
+        return {
+            "allowed": lres.ok,
+            "blocked_reason": lres.error_code or "",
+            "consent_generation": lres.consent_generation,
+            "total_count": lres.total_count,
+            "items": [r.model_dump() for r in lres.records],
+        }
+
+    @app.post("/v1/memory/items")
+    async def create_memory_item(
+        req: MemoryItemCreateRequest,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        _require_normal_memory_scope(req.execution_scope)
+        meta = dict(req.metadata)
+        if req.site_url.strip():
+            meta["site_url"] = req.site_url.strip()
+        prop = active_coordinator.memory_service.propose(
+            operation="create",
+            summary=req.summary,
+            value=req.value or req.summary,
+            category=req.category,
+            key=req.key,
+            metadata=meta,
+            source=req.source,
+            execution_scope=req.execution_scope,
+        )
+        if not prop.ok or prop.candidate is None:
+            sc = (
+                status.HTTP_403_FORBIDDEN
+                if prop.error_code
+                in {"MEMORY_DISABLED", "MEMORY_PAUSED", "PRIVATE_SCOPE_DENIED"}
+                else status.HTTP_400_BAD_REQUEST
+            )
+            raise HTTPException(
+                status_code=sc,
+                detail={
+                    "code": prop.error_code or "SENSITIVE_MEMORY_REJECTED",
+                    "message": prop.error_message or "Rejected memory entry.",
+                },
+            )
+        cand = prop.candidate
+        if cand.duplicate_of_id and prop.record is not None:
+            return {
+                "ok": True,
+                "duplicate": True,
+                "record": prop.record.model_dump(),
+                "consent_generation": prop.consent_generation,
+            }
+        if cand.conflict_detected and cand.memory_id and cand.expected_revision:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "MEMORY_CONFLICT",
+                    "message": cand.confirmation_reason,
+                    "conflicting_memory_id": cand.memory_id,
+                    "conflicting_summary": cand.conflicting_summary,
+                },
+            )
+        created = active_coordinator.memory_service.create(
+            key=cand.key,
+            summary=cand.summary,
+            value=cand.value,
+            category=cand.category,
+            metadata=cand.metadata,
+            source=req.source,
+            confirmed=req.confirmed,
+            execution_scope=req.execution_scope,
+        )
+        if not created.ok or created.record is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": created.error_code or "MEMORY_CREATE_FAILED",
+                    "message": created.error_message or "Failed to save memory.",
+                },
+            )
+        return {
+            "ok": True,
+            "duplicate": False,
+            "record": created.record.model_dump(),
+            "consent_generation": created.consent_generation,
+        }
+
+    @app.patch("/v1/memory/items/{memory_id}")
+    async def update_memory_item(
+        memory_id: str,
+        req: MemoryItemUpdateRequest,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        _require_normal_memory_scope(req.execution_scope)
+        upd = active_coordinator.memory_service.update(
+            memory_id,
+            summary=req.summary,
+            value=req.value,
+            category=req.category,
+            key=req.key,
+            metadata=req.metadata,
+            expected_revision=req.expected_revision,
+            source=MemorySource.UI_MEMORY_CENTER,
+            execution_scope=req.execution_scope,
+        )
+        if not upd.ok or upd.record is None:
+            code = upd.error_code or "MEMORY_UPDATE_FAILED"
+            sc = (
+                status.HTTP_409_CONFLICT
+                if code in {"REVISION_CONFLICT", "MEMORY_REVISION_CONFLICT"}
+                else (
+                    status.HTTP_404_NOT_FOUND
+                    if code == "MEMORY_NOT_FOUND"
+                    else status.HTTP_400_BAD_REQUEST
+                )
+            )
+            raise HTTPException(
+                status_code=sc,
+                detail={"code": code, "message": upd.error_message or "Update failed."},
+            )
+        return {
+            "ok": True,
+            "record": upd.record.model_dump(),
+            "consent_generation": upd.consent_generation,
+        }
+
+    @app.delete("/v1/memory/items/{memory_id}")
+    async def delete_memory_item(
+        memory_id: str,
+        execution_scope: str = "normal",
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        _require_normal_memory_scope(execution_scope)
+        res = active_coordinator.memory_service.delete(
+            memory_id, execution_scope=execution_scope
+        )
+        if not res.ok:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "code": res.error_code or "MEMORY_NOT_FOUND",
+                    "message": res.error_message or "Memory record not found.",
+                },
+            )
+        return {
+            "ok": True,
+            "deleted": True,
+            "memory_id": memory_id,
+            "consent_generation": res.consent_generation,
+        }
+
+    @app.post("/v1/memory/clear")
+    async def clear_memory_items(
+        req: MemoryClearRequest,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        _require_normal_memory_scope(req.execution_scope)
+        if not req.confirm_clear_all:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "CONFIRMATION_REQUIRED",
+                    "message": "Explicit confirm_clear_all=True is required before erasing all memories.",
+                },
+            )
+        res = active_coordinator.memory_service.clear_all(
+            execution_scope=req.execution_scope
+        )
+        await active_coordinator._revoke_pending_memory_work()
+        return {
+            "ok": True,
+            "cleared_count": res.affected_count,
+            "consent_generation": res.consent_generation,
+        }
+
+    @app.post("/v1/memory/export")
+    async def export_memory_items(
+        req: MemoryExportRequest,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        _require_normal_memory_scope(req.execution_scope)
+        if not req.acknowledge_plaintext_export:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": "DISCLOSURE_REQUIRED",
+                    "message": "Explicit plaintext export acknowledgement is required.",
+                },
+            )
+        return active_coordinator.memory_service.export_records(
+            req.memory_ids, execution_scope=req.execution_scope
+        )
 
     return app

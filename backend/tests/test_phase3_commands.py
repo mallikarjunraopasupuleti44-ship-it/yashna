@@ -326,6 +326,13 @@ def test_desktop_channel_authentication_and_no_secret_logs(caplog):
         assert payload["authenticated"] is True
         assert payload["session_id"] == session_id
         assert payload["capabilities"] == [
+            "memory.clear",
+            "memory.create",
+            "memory.delete",
+            "memory.list",
+            "memory.propose",
+            "memory.search",
+            "memory.update",
             "page.clear",
             "page.click",
             "page.focus",
@@ -361,6 +368,13 @@ def test_desktop_channel_authentication_and_no_secret_logs(caplog):
 def test_tool_registry_blocks_writes_and_private_scope():
     registry = ToolRegistry()
     assert registry.list_names() == [
+        "memory.clear",
+        "memory.create",
+        "memory.delete",
+        "memory.list",
+        "memory.propose",
+        "memory.search",
+        "memory.update",
         "page.clear",
         "page.click",
         "page.focus",

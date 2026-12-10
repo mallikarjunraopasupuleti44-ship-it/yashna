@@ -7,6 +7,10 @@ import type {
   TabState,
   AssistantCommandResult,
   LocalModelStatus,
+  MemoryCategory,
+  MemoryConsentSnapshot,
+  MemoryExportPayload,
+  MemoryRecordSnapshot,
   RuntimeMetricsSnapshot,
   ScheduleSummarySnapshot,
   TaskPersistencePrefsSnapshot,
@@ -216,6 +220,9 @@ function Shell() {
           voiceReady={Boolean(state.voiceReady)}
           voiceStatus={state.voiceStatus ?? null}
           whatsapp={state.whatsapp ?? null}
+          memoryConsent={state.memoryConsent ?? null}
+          memoryRecords={state.memoryRecords ?? []}
+          memoryStoredCount={state.memoryStoredCount ?? 0}
           globalMicOff={globalMicOff}
           onMicActivityChange={setMicActivity}
           shellError={shellError}
@@ -240,6 +247,9 @@ function Toolbar({
   voiceReady,
   voiceStatus,
   whatsapp,
+  memoryConsent,
+  memoryRecords,
+  memoryStoredCount,
   globalMicOff,
   onMicActivityChange,
   shellError,
@@ -257,6 +267,9 @@ function Toolbar({
   voiceReady: boolean;
   voiceStatus?: VoiceStatus | null;
   whatsapp?: WhatsAppSettingsSnapshot | null;
+  memoryConsent?: MemoryConsentSnapshot | null;
+  memoryRecords?: MemoryRecordSnapshot[];
+  memoryStoredCount?: number;
   globalMicOff: boolean;
   onMicActivityChange: (label: MicActivityLabel) => void;
   shellError: string;
@@ -339,6 +352,9 @@ function Toolbar({
             voiceReady={voiceReady}
             voiceStatus={voiceStatus}
             whatsapp={whatsapp}
+            memoryConsent={memoryConsent}
+            memoryRecords={memoryRecords}
+            memoryStoredCount={memoryStoredCount}
             globalMicOff={globalMicOff}
             onMicActivityChange={onMicActivityChange}
           />
@@ -363,6 +379,9 @@ function AssistantSidebar({
   voiceReady,
   voiceStatus,
   whatsapp,
+  memoryConsent,
+  memoryRecords,
+  memoryStoredCount,
   globalMicOff,
   onMicActivityChange,
 }: {
@@ -380,6 +399,9 @@ function AssistantSidebar({
   voiceReady: boolean;
   voiceStatus?: VoiceStatus | null;
   whatsapp?: WhatsAppSettingsSnapshot | null;
+  memoryConsent?: MemoryConsentSnapshot | null;
+  memoryRecords?: MemoryRecordSnapshot[];
+  memoryStoredCount?: number;
   globalMicOff: boolean;
   onMicActivityChange: (label: MicActivityLabel) => void;
 }) {
@@ -1614,12 +1636,23 @@ function AssistantSidebar({
               Plan: {displayed.interpretation}
             </p>
           )}
+          {Array.isArray(displayed.memory_context_used) &&
+            displayed.memory_context_used.length > 0 && (
+              <p className="memory-context-banner" data-memory-context="true">
+                Saved context used (untrusted):{" "}
+                {displayed.memory_context_used
+                  .map((m) => m.summary)
+                  .join(" · ")}
+              </p>
+            )}
           {awaitingApproval && displayed.proposal && (
             <div
               className={
                 displayed.message_proposal
                   ? "assistant-proposal assistant-message-proposal"
-                  : "assistant-proposal"
+                  : displayed.memory_proposal
+                    ? "assistant-proposal assistant-memory-proposal"
+                    : "assistant-proposal"
               }
               aria-label="Action proposal"
             >
@@ -1661,6 +1694,43 @@ function AssistantSidebar({
                       ? " · Replaces existing draft"
                       : ""}
                     {" · "}External communication
+                  </p>
+                </>
+              ) : displayed.memory_proposal ? (
+                <>
+                  <h3>Confirm personal memory</h3>
+                  <p>
+                    <span className="memory-badge" data-confirmed="true">
+                      {displayed.memory_proposal.operation.toUpperCase()}
+                    </span>{" "}
+                    <span className="memory-badge">
+                      {displayed.memory_proposal.category}
+                    </span>
+                  </p>
+                  <p>
+                    <strong>Summary:</strong>{" "}
+                    <span>{displayed.memory_proposal.summary}</span>
+                  </p>
+                  {displayed.memory_proposal.value &&
+                    displayed.memory_proposal.value !==
+                      displayed.memory_proposal.summary && (
+                      <p>
+                        <strong>Value:</strong>{" "}
+                        <span>{displayed.memory_proposal.value}</span>
+                      </p>
+                    )}
+                  {displayed.memory_proposal.conflict_detected && (
+                    <p className="memory-conflict-note">
+                      Replaces existing saved preference upon confirmation
+                      {displayed.memory_proposal.expected_revision
+                        ? ` (rev ${displayed.memory_proposal.expected_revision})`
+                        : ""}
+                      .
+                    </p>
+                  )}
+                  <p className="assistant-proposal-meta">
+                    Single-use · {displayed.memory_proposal.provenance} ·
+                    consent gen {displayed.memory_proposal.consent_generation}
                   </p>
                 </>
               ) : (
@@ -1760,6 +1830,14 @@ function AssistantSidebar({
         taskPrefs={taskPrefs}
         onReportError={setAssistantError}
       />
+      {!isPrivate && window.yashna.memoryConfigureConsent && (
+        <MemoryCenterPanel
+          consent={memoryConsent ?? null}
+          records={memoryRecords ?? []}
+          storedCount={memoryStoredCount ?? 0}
+          onReportError={setAssistantError}
+        />
+      )}
     </section>
   );
 }
@@ -1782,11 +1860,16 @@ function AssistantOutputView({ output }: { output: Record<string, unknown> }) {
                 item.action === "cancel" ||
                 item.action === "list_tasks" ||
                 item.action === "pause" ||
-                item.action === "resume") &&
+                item.action === "resume" ||
+                item.action === "memory_consent") &&
               "message" in item && (
                 <div>
                   <p>
-                    {item.action === "reset" ? "Session:" : "Task:"}{" "}
+                    {item.action === "reset"
+                      ? "Session:"
+                      : item.action === "memory_consent"
+                        ? "Personal memory:"
+                        : "Task:"}{" "}
                     <span>{String(item.message ?? "")}</span>
                   </p>
                   {Array.isArray(item.tasks) && item.tasks.length > 0 && (
@@ -2036,6 +2119,51 @@ function AssistantOutputView({ output }: { output: Record<string, unknown> }) {
                         Page state: <span>{item.post_text_preview}</span>
                       </p>
                     )}
+                </div>
+              )}
+            {item.source === "personal_memory" &&
+              Array.isArray(item.records) && (
+                <div>
+                  <p>
+                    <strong>Saved personal memories:</strong>{" "}
+                    <span>{String(item.summary || "")}</span>
+                  </p>
+                  {item.records.length > 0 && (
+                    <ul>
+                      {(
+                        item.records as Array<{
+                          memory_id?: string;
+                          category?: string;
+                          summary?: string;
+                        }>
+                      )
+                        .slice(0, 8)
+                        .map((m, i) => (
+                          <li key={m.memory_id || i}>
+                            [{String(m.category || "memory")}]{" "}
+                            {String(m.summary || "")}
+                          </li>
+                        ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            {item.source === "personal_memory" && Array.isArray(item.items) && (
+              <div>
+                <p>
+                  <strong>Memory search:</strong>{" "}
+                  <span>{String(item.summary || "")}</span>
+                </p>
+              </div>
+            )}
+            {item.source === "personal_memory" &&
+              "operation" in item &&
+              !("records" in item) && (
+                <div>
+                  <p>
+                    <strong>Memory:</strong>{" "}
+                    <span>{String(item.summary || "")}</span>
+                  </p>
                 </div>
               )}
           </div>
@@ -2651,6 +2779,569 @@ function TasksPanel({
           )}
         </div>
       </details>
+    </section>
+  );
+}
+function MemoryCenterPanel({
+  consent,
+  records,
+  storedCount,
+  onReportError,
+}: {
+  consent: MemoryConsentSnapshot | null;
+  records: MemoryRecordSnapshot[];
+  storedCount: number;
+  onReportError: (msg: string) => void;
+}) {
+  const [searchQuery, setSearchQuery] = useState("");
+  const [catFilter, setCatFilter] = useState<MemoryCategory | "all">("all");
+  const [filteredItems, setFilteredItems] = useState<
+    MemoryRecordSnapshot[] | null
+  >(null);
+  const [localConsent, setLocalConsent] =
+    useState<MemoryConsentSnapshot | null>(consent);
+  const [busy, setBusy] = useState(false);
+  const [addCat, setAddCat] = useState<MemoryCategory>("preference");
+  const [addSummary, setAddSummary] = useState("");
+  const [addValue, setAddValue] = useState("");
+  const [addSiteUrl, setAddSiteUrl] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editSummary, setEditSummary] = useState("");
+  const [editValue, setEditValue] = useState("");
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [exportConfirmOpen, setExportConfirmOpen] = useState(false);
+  const [exportPayload, setExportPayload] =
+    useState<MemoryExportPayload | null>(null);
+
+  useEffect(() => {
+    setLocalConsent(consent);
+  }, [consent]);
+
+  useEffect(() => {
+    setFilteredItems(null);
+  }, [records, consent?.explicit_memory_enabled, consent?.paused]);
+
+  const effectiveConsent = localConsent;
+  const enabled = Boolean(effectiveConsent?.explicit_memory_enabled);
+  const paused = Boolean(effectiveConsent?.paused);
+  const visibleRecords =
+    !enabled || paused
+      ? []
+      : (filteredItems ??
+        records.filter((r) => {
+          if (catFilter !== "all" && r.category !== catFilter) return false;
+          const q = searchQuery.trim().toLowerCase();
+          if (!q) return true;
+          return (
+            r.summary.toLowerCase().includes(q) ||
+            r.value.toLowerCase().includes(q) ||
+            r.key.toLowerCase().includes(q)
+          );
+        }));
+
+  const categoriesCount = visibleRecords.reduce(
+    (acc, r) => {
+      acc[r.category] = (acc[r.category] || 0) + 1;
+      return acc;
+    },
+    {} as Record<string, number>,
+  );
+
+  async function refreshSearch(
+    nextQuery = searchQuery,
+    nextCat: MemoryCategory | "all" = catFilter,
+  ) {
+    if (!window.yashna.memorySearch) return;
+    try {
+      const res = await window.yashna.memorySearch(nextQuery, nextCat);
+      setFilteredItems(res.allowed ? res.items : []);
+    } catch (err) {
+      onReportError(
+        err instanceof Error ? err.message : "Could not search memories.",
+      );
+    }
+  }
+
+  async function updateConsent(patch: {
+    explicit_memory_enabled?: boolean;
+    paused?: boolean;
+    retention_days?: number;
+  }) {
+    if (!window.yashna.memoryConfigureConsent) return;
+    const prevConsent = localConsent;
+    const optimistic: MemoryConsentSnapshot = {
+      explicit_memory_enabled:
+        patch.explicit_memory_enabled ??
+        prevConsent?.explicit_memory_enabled ??
+        false,
+      paused: patch.paused ?? prevConsent?.paused ?? false,
+      behavioral_observation_enabled: false,
+      routine_learning_enabled: false,
+      proactive_suggestions_enabled: false,
+      retention_days: patch.retention_days ?? prevConsent?.retention_days ?? 90,
+      consent_generation: prevConsent?.consent_generation ?? 0,
+      updated_at: prevConsent?.updated_at ?? "",
+      disclosure: prevConsent?.disclosure ?? "",
+    };
+    setLocalConsent(optimistic);
+    setBusy(true);
+    onReportError("");
+    try {
+      const next = await window.yashna.memoryConfigureConsent(patch);
+      setLocalConsent(next);
+      setExportPayload(null);
+      setConfirmClearOpen(false);
+    } catch (err) {
+      setLocalConsent(prevConsent);
+      onReportError(
+        err instanceof Error
+          ? err.message
+          : "Could not update memory consent settings.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAdd(e: React.FormEvent) {
+    e.preventDefault();
+    if (!window.yashna.memoryCreate || !addSummary.trim()) return;
+    setBusy(true);
+    onReportError("");
+    try {
+      await window.yashna.memoryCreate({
+        category: addCat,
+        summary: addSummary.trim(),
+        value: addValue.trim() || addSummary.trim(),
+        site_url:
+          addCat === "site_alias" && addSiteUrl.trim()
+            ? addSiteUrl.trim()
+            : undefined,
+      });
+      setAddSummary("");
+      setAddValue("");
+      setAddSiteUrl("");
+    } catch (err) {
+      onReportError(
+        err instanceof Error ? err.message : "Could not save memory item.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveEdit(rec: MemoryRecordSnapshot) {
+    if (!window.yashna.memoryUpdate || !editSummary.trim()) return;
+    setBusy(true);
+    onReportError("");
+    try {
+      await window.yashna.memoryUpdate({
+        memory_id: rec.memory_id,
+        expected_revision: rec.revision,
+        summary: editSummary.trim(),
+        value: editValue.trim() || editSummary.trim(),
+      });
+      setEditingId(null);
+    } catch (err) {
+      onReportError(
+        err instanceof Error ? err.message : "Could not update memory item.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const stateLabel = !enabled ? "Disabled" : paused ? "Paused" : "Enabled";
+
+  return (
+    <section className="memory-center" aria-label="Memory Center">
+      <div className="memory-header">
+        <strong>Memory Center</strong>
+        <span
+          className="memory-badge"
+          data-memory-status={stateLabel.toLowerCase()}
+        >
+          {stateLabel}
+        </span>
+      </div>
+      <p className="memory-counts">
+        Saved {storedCount} encrypted record(s) · Visible{" "}
+        {visibleRecords.length}
+        {effectiveConsent
+          ? ` · Retention ${effectiveConsent.retention_days}d · Gen ${effectiveConsent.consent_generation}`
+          : ""}
+      </p>
+      <p className="memory-disclosure">
+        Disabling or pausing memory stops new captures and lookups while keeping
+        existing encrypted records in <code>memory.sqlite</code>. Clear all
+        permanently deletes saved records.
+      </p>
+
+      <div className="memory-consent-controls">
+        <label className="voice-check">
+          <input
+            type="checkbox"
+            aria-label="Enable personal memory"
+            checked={enabled}
+            disabled={busy}
+            onChange={(e) =>
+              void updateConsent({ explicit_memory_enabled: e.target.checked })
+            }
+          />
+          <span>Enable explicit personal memory (opt-in)</span>
+        </label>
+        {enabled && (
+          <div className="task-row-actions">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void updateConsent({ paused: !paused })}
+            >
+              {paused ? "Resume memory" : "Pause memory"}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void updateConsent({ explicit_memory_enabled: false })
+              }
+            >
+              Disable memory
+            </button>
+          </div>
+        )}
+        <label className="memory-retention-row">
+          Retention (days)
+          <input
+            type="number"
+            aria-label="Memory retention days"
+            min={1}
+            max={3650}
+            value={effectiveConsent?.retention_days ?? 90}
+            disabled={busy}
+            onChange={(e) => {
+              const days = Math.max(
+                1,
+                Math.min(3650, Number(e.target.value) || 90),
+              );
+              void updateConsent({ retention_days: days });
+            }}
+          />
+        </label>
+        <div className="memory-locked-scopes">
+          <label className="voice-check">
+            <input type="checkbox" checked={false} disabled readOnly />
+            <span>Behavioral observation (Phase 6 M2 · locked)</span>
+          </label>
+          <label className="voice-check">
+            <input type="checkbox" checked={false} disabled readOnly />
+            <span>Routine learning (Phase 6 M3 · locked)</span>
+          </label>
+          <label className="voice-check">
+            <input type="checkbox" checked={false} disabled readOnly />
+            <span>Proactive suggestions (Phase 6 M4 · locked)</span>
+          </label>
+        </div>
+      </div>
+
+      {Object.keys(categoriesCount).length > 0 && (
+        <p className="memory-categories-summary">
+          Categories:{" "}
+          {Object.entries(categoriesCount)
+            .map(([k, v]) => `${k}: ${v}`)
+            .join(" · ")}
+        </p>
+      )}
+
+      {enabled && !paused && (
+        <>
+          <div className="memory-search-bar">
+            <input
+              aria-label="Search memories"
+              placeholder="Search saved memories..."
+              value={searchQuery}
+              onChange={(e) => {
+                const q = e.target.value;
+                setSearchQuery(q);
+                void refreshSearch(q, catFilter);
+              }}
+            />
+            <select
+              aria-label="Filter memory category"
+              value={catFilter}
+              onChange={(e) => {
+                const c = e.target.value as MemoryCategory | "all";
+                setCatFilter(c);
+                void refreshSearch(searchQuery, c);
+              }}
+            >
+              <option value="all">All categories</option>
+              <option value="preference">preference</option>
+              <option value="instruction">instruction</option>
+              <option value="site_alias">site_alias</option>
+              <option value="fact">fact</option>
+              <option value="correction">correction</option>
+            </select>
+          </div>
+
+          <details className="memory-section">
+            <summary>Add personal memory</summary>
+            <form
+              className="memory-add-form"
+              onSubmit={(e) => void handleAdd(e)}
+            >
+              <select
+                aria-label="New memory category"
+                value={addCat}
+                onChange={(e) => setAddCat(e.target.value as MemoryCategory)}
+              >
+                <option value="preference">preference</option>
+                <option value="instruction">instruction</option>
+                <option value="site_alias">site_alias</option>
+                <option value="fact">fact</option>
+              </select>
+              <input
+                aria-label="New memory summary"
+                placeholder="Summary (e.g. I prefer C++)"
+                value={addSummary}
+                onChange={(e) => setAddSummary(e.target.value)}
+              />
+              <input
+                aria-label="New memory value"
+                placeholder="Value (optional if same as summary)"
+                value={addValue}
+                onChange={(e) => setAddValue(e.target.value)}
+              />
+              {addCat === "site_alias" && (
+                <input
+                  aria-label="New memory site URL"
+                  placeholder="https://example.org"
+                  value={addSiteUrl}
+                  onChange={(e) => setAddSiteUrl(e.target.value)}
+                />
+              )}
+              <button type="submit" disabled={busy || !addSummary.trim()}>
+                Save memory
+              </button>
+            </form>
+          </details>
+
+          <div className="memory-list" data-memory-list="true">
+            {visibleRecords.length === 0 ? (
+              <p className="tasks-empty">No matching personal memories.</p>
+            ) : (
+              visibleRecords.map((rec) => (
+                <div
+                  key={rec.memory_id}
+                  className="memory-card"
+                  data-memory-id={rec.memory_id}
+                >
+                  <div className="task-card-top">
+                    <span className="memory-badge">{rec.category}</span>
+                    <span
+                      className="memory-badge"
+                      data-confirmed={String(rec.confirmed)}
+                    >
+                      {rec.confirmed ? "Confirmed" : "Inferred"} · rev{" "}
+                      {rec.revision}
+                    </span>
+                  </div>
+                  {editingId === rec.memory_id ? (
+                    <div className="memory-edit-box">
+                      <input
+                        aria-label="Edit memory summary"
+                        value={editSummary}
+                        onChange={(e) => setEditSummary(e.target.value)}
+                      />
+                      <input
+                        aria-label="Edit memory value"
+                        value={editValue}
+                        onChange={(e) => setEditValue(e.target.value)}
+                      />
+                      <div className="task-row-actions">
+                        <button
+                          type="button"
+                          disabled={busy || !editSummary.trim()}
+                          onClick={() => void handleSaveEdit(rec)}
+                        >
+                          Save edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                        >
+                          Cancel edit
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="memory-summary-text">{rec.summary}</p>
+                      <p className="task-card-meta">
+                        Value: {rec.value} · Source: {rec.source} · Created{" "}
+                        {rec.created_at.slice(0, 10)} · Updated{" "}
+                        {rec.updated_at.slice(0, 10)}
+                      </p>
+                      <div className="task-row-actions">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            setEditingId(rec.memory_id);
+                            setEditSummary(rec.summary);
+                            setEditValue(rec.value);
+                          }}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Delete memory ${rec.summary}`}
+                          disabled={busy}
+                          onClick={() => {
+                            setBusy(true);
+                            void window.yashna
+                              .memoryDelete?.(rec.memory_id)
+                              .catch((err) =>
+                                onReportError(
+                                  err instanceof Error
+                                    ? err.message
+                                    : "Delete failed.",
+                                ),
+                              )
+                              .finally(() => setBusy(false));
+                          }}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </>
+      )}
+
+      {storedCount > 0 && (
+        <div className="memory-bulk-actions">
+          <div className="task-row-actions">
+            {window.yashna.memoryExport && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setExportConfirmOpen((v) => !v);
+                  setConfirmClearOpen(false);
+                }}
+              >
+                Export memories
+              </button>
+            )}
+            {window.yashna.memoryClearAll && (
+              <button
+                type="button"
+                className="assistant-emergency"
+                disabled={busy}
+                onClick={() => {
+                  setConfirmClearOpen((v) => !v);
+                  setExportConfirmOpen(false);
+                }}
+              >
+                Clear all memories
+              </button>
+            )}
+          </div>
+
+          {exportConfirmOpen && (
+            <div className="memory-warning-box" role="status">
+              <p>
+                <strong>Unencrypted export warning:</strong> Exported JSON is
+                plaintext and sits outside <code>memory.sqlite</code> encryption
+                at rest.
+              </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setBusy(true);
+                  void window.yashna
+                    .memoryExport?.({
+                      memoryIds: visibleRecords.map((r) => r.memory_id),
+                      acknowledgePlaintextExport: true,
+                    })
+                    .then((res) => {
+                      if (res) setExportPayload(res);
+                      setExportConfirmOpen(false);
+                    })
+                    .catch((err) =>
+                      onReportError(
+                        err instanceof Error ? err.message : "Export failed.",
+                      ),
+                    )
+                    .finally(() => setBusy(false));
+                }}
+              >
+                Confirm plaintext export
+              </button>
+            </div>
+          )}
+
+          {exportPayload && (
+            <div className="memory-export-preview" data-memory-export="true">
+              <p className="memory-disclosure">{exportPayload.disclosure}</p>
+              <a
+                href={`data:application/json;charset=utf-8,${encodeURIComponent(
+                  JSON.stringify(exportPayload, null, 2),
+                )}`}
+                download="yashna-personal-memory-plaintext.json"
+              >
+                Download JSON ({exportPayload.count} records)
+              </a>
+            </div>
+          )}
+
+          {confirmClearOpen && (
+            <div className="memory-warning-box" role="alert">
+              <p>
+                Permanently erase all {storedCount} saved personal memories from{" "}
+                <code>memory.sqlite</code>?
+              </p>
+              <div className="task-row-actions">
+                <button
+                  type="button"
+                  className="assistant-emergency"
+                  disabled={busy}
+                  onClick={() => {
+                    setBusy(true);
+                    void window.yashna
+                      .memoryClearAll?.(true)
+                      .then(() => {
+                        setConfirmClearOpen(false);
+                        setExportPayload(null);
+                      })
+                      .catch((err) =>
+                        onReportError(
+                          err instanceof Error ? err.message : "Clear failed.",
+                        ),
+                      )
+                      .finally(() => setBusy(false));
+                  }}
+                >
+                  Confirm permanent clear all
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearOpen(false)}
+                >
+                  Keep memories
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }

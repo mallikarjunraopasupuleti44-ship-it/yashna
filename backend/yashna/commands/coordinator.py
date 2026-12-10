@@ -18,7 +18,19 @@ from pydantic import ValidationError
 from yashna.adapters import AdapterRegistry
 from yashna.ai.provider import DisabledLocalModelProvider, LocalModelProvider
 from yashna.automation.resources import ResourceManager
-from yashna.config import WhatsAppSettings
+from yashna.config import MemorySettings, WhatsAppSettings
+from yashna.memory import (
+    MemoryCategory,
+    MemoryProposal,
+    MemoryService,
+    MemorySource,
+    MemoryStorageError,
+    compute_memory_proposal_digest,
+    extract_memory_slot,
+    neutralise_prompt_context_text,
+    sanitize_memory_url,
+    verify_memory_proposal_digest,
+)
 
 from .conversation import ConversationSession, ConversationStore, PendingClarification
 from .intent import (
@@ -271,6 +283,39 @@ def _describe_proposal(
             None,
             f"Send WhatsApp message to individual chat '{recipient}'{env_tag}: \"{msg_preview}\"",
         )
+    if cap == "memory.create":
+        mem_sum = str(args.get("summary") or args.get("value") or "")
+        return (
+            "Save personal memory",
+            "Personal memory store",
+            None,
+            f"Save personal memory ({args.get('category', 'preference')}): {mem_sum}",
+        )
+    if cap == "memory.update":
+        mem_sum = str(args.get("summary") or args.get("value") or "")
+        return (
+            "Update personal memory",
+            "Personal memory store",
+            None,
+            f"Update saved personal memory to: {mem_sum}",
+        )
+    if cap == "memory.delete":
+        mem_sum = str(args.get("summary") or args.get("memory_id") or "")
+        return (
+            "Delete personal memory",
+            "Personal memory store",
+            None,
+            f"Delete saved personal memory: {mem_sum}",
+        )
+    if cap == "memory.clear":
+        cnt = args.get("expected_count", "")
+        cnt_lbl = f" ({cnt} records)" if cnt != "" else ""
+        return (
+            "Clear all personal memories",
+            "Personal memory store",
+            None,
+            f"Permanently erase all saved personal memories{cnt_lbl} from memory.sqlite",
+        )
     direction = str(args.get("direction") or "down")
     return (
         "Scroll webpage",
@@ -286,6 +331,7 @@ class _ApprovalEntry:
     expires_mono: float
     session_id: str
     message_proposal: MessageProposal | None = None
+    memory_proposal: MemoryProposal | None = None
     dedup_key: str | None = None
     consumed: bool = False
     decision_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -337,6 +383,8 @@ class _CommandRecord:
     steps: list[PlanStepResult] = field(default_factory=list)
     proposal: ActionProposal | None = None
     message_proposal: MessageProposal | None = None
+    memory_proposal: MemoryProposal | None = None
+    memory_context_used: list[dict[str, Any]] = field(default_factory=list)
     dispatch_stage: MessageDispatchStage | None = None
     messaging_intent: MessagingIntent | None = None
     output: dict[str, Any] | None = None
@@ -424,6 +472,8 @@ class _CommandRecord:
             steps=list(self.steps),
             proposal=self.proposal,
             message_proposal=self.message_proposal,
+            memory_proposal=self.memory_proposal,
+            memory_context_used=list(self.memory_context_used),
             dispatch_stage=self.dispatch_stage,
             messaging_intent=self.messaging_intent,
             output=self.output,
@@ -452,16 +502,30 @@ class CommandCoordinator:
         adapters: AdapterRegistry | None = None,
         resource_manager: ResourceManager | None = None,
         whatsapp_settings: WhatsAppSettings | None = None,
+        memory_service: MemoryService | None = None,
+        memory_settings: MemorySettings | None = None,
         max_retained_commands: int = 200,
     ) -> None:
         self.registry = registry or ToolRegistry()
         self.local_model = local_model or DisabledLocalModelProvider()
         self.whatsapp_settings = whatsapp_settings or WhatsAppSettings.from_env()
+        self.memory_settings = memory_settings or MemorySettings.from_env()
+        if memory_service is not None:
+            self.memory_service = memory_service
+        else:
+            self.memory_service = MemoryService()
+            if self.memory_settings.enabled:
+                self.memory_service.configure_consent(
+                    explicit_memory_enabled=True,
+                    retention_days=self.memory_settings.retention_days,
+                )
         self.recognizer = recognizer or IntentRecognizer(
             self.registry,
             local_model=self.local_model,
             whatsapp_enabled=self.whatsapp_settings.enabled,
+            memory_service=self.memory_service,
         )
+        self.recognizer.set_memory_service(self.memory_service)
         self.validator = validator or CommandValidator(self.registry)
         self.dispatcher: ActionDispatcher = dispatcher or HttpBrokerDispatcher()
         self.conversations = conversations or ConversationStore()
@@ -547,6 +611,89 @@ class CommandCoordinator:
                     conv.pending_clarification = None
             self._in_flight_message_keys.clear()
         return self.get_whatsapp_settings()
+
+    def get_memory_consent(self) -> dict[str, Any]:
+        return self.memory_service.get_consent().model_dump()
+
+    async def _revoke_pending_memory_work(self) -> None:
+        for cid, rec in list(self._records.items()):
+            if rec.state not in TERMINAL_TASK_STATES and (
+                rec.memory_proposal is not None
+                or (rec.capability or "").startswith("memory.")
+            ):
+                await self.cancel(cid)
+        for entry in self._approvals.values():
+            if not entry.consumed and (
+                entry.memory_proposal is not None
+                or entry.proposal.capability.startswith("memory.")
+            ):
+                entry.consumed = True
+                entry.decision = "cancel"
+                entry.proposal = entry.proposal.model_copy(
+                    update={"status": "rejected"}
+                )
+                if entry.memory_proposal is not None:
+                    entry.memory_proposal = entry.memory_proposal.model_copy(
+                        update={"status": "rejected"}
+                    )
+                entry.decision_event.set()
+        for conv in self.conversations._sessions.values():
+            if conv.pending_clarification is not None and (
+                conv.pending_clarification.pending_memory
+                or conv.pending_clarification.clarification_kind
+                in {
+                    "memory_disabled",
+                    "memory_ambiguous_match",
+                    "memory_conflict_confirm",
+                    "memory_missing_detail",
+                }
+            ):
+                conv.pending_clarification = None
+
+    async def configure_memory(
+        self,
+        *,
+        execution_scope: str = "normal",
+        explicit_memory_enabled: bool | None = None,
+        paused: bool | None = None,
+        retention_days: int | None = None,
+        behavioral_observation_enabled: bool | None = None,
+        routine_learning_enabled: bool | None = None,
+        proactive_suggestions_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        consent = self.memory_service.configure_consent(
+            execution_scope=execution_scope,
+            explicit_memory_enabled=explicit_memory_enabled,
+            paused=paused,
+            retention_days=retention_days,
+            behavioral_observation_enabled=behavioral_observation_enabled,
+            routine_learning_enabled=routine_learning_enabled,
+            proactive_suggestions_enabled=proactive_suggestions_enabled,
+        )
+        if not consent.explicit_memory_enabled or consent.paused:
+            await self._revoke_pending_memory_work()
+        return consent.model_dump()
+
+    async def sync_memory_snapshot(
+        self,
+        *,
+        consent: Any,
+        records: list[Any],
+        execution_scope: str = "normal",
+    ) -> dict[str, Any]:
+        prev_gen = self.memory_service.get_consent().consent_generation
+        updated = self.memory_service.sync_snapshot(
+            consent=consent,
+            records=records,
+            execution_scope=execution_scope,
+        )
+        if (
+            not updated.explicit_memory_enabled
+            or updated.paused
+            or updated.consent_generation != prev_gen
+        ):
+            await self._revoke_pending_memory_work()
+        return updated.model_dump()
 
     @property
     def emergency_generation(self) -> int:
@@ -948,6 +1095,36 @@ class CommandCoordinator:
                     )
                 self._in_flight_message_keys.add(entry.dedup_key)
 
+        if entry.memory_proposal is not None:
+            m_prop = entry.memory_proposal
+            cur_consent = self.memory_service.get_consent()
+            if not cur_consent.explicit_memory_enabled or cur_consent.paused:
+                entry.consumed = True
+                entry.decision = "reject"
+                entry.decision_event.set()
+                raise CommandValidationError(
+                    "MEMORY_DISABLED"
+                    if not cur_consent.explicit_memory_enabled
+                    else "MEMORY_PAUSED",
+                    "Personal memory was disabled or paused before confirmation.",
+                )
+            if m_prop.consent_generation != cur_consent.consent_generation:
+                entry.consumed = True
+                entry.decision = "cancel"
+                entry.decision_event.set()
+                raise CommandValidationError(
+                    "CONSENT_REVOKED",
+                    "Memory consent changed before confirmation; create a fresh request.",
+                )
+            if not verify_memory_proposal_digest(m_prop):
+                entry.consumed = True
+                entry.decision = "reject"
+                entry.decision_event.set()
+                raise CommandValidationError(
+                    "APPROVAL_INVALIDATED",
+                    "Memory proposal integrity check failed.",
+                )
+
         entry.consumed = True
         entry.decision = "approve"
         entry.proposal = entry.proposal.model_copy(update={"status": "approved"})
@@ -958,6 +1135,11 @@ class CommandCoordinator:
             )
             record.message_proposal = entry.message_proposal
             record.dispatch_stage = "AUTHORIZED"
+        if entry.memory_proposal is not None:
+            entry.memory_proposal = entry.memory_proposal.model_copy(
+                update={"status": "approved"}
+            )
+            record.memory_proposal = entry.memory_proposal
         entry.decision_event.set()
         await asyncio.sleep(0)
         return record.snapshot()
@@ -1007,6 +1189,11 @@ class CommandCoordinator:
             )
             record.message_proposal = entry.message_proposal
             record.dispatch_stage = "REJECTED"
+        if entry.memory_proposal is not None:
+            entry.memory_proposal = entry.memory_proposal.model_copy(
+                update={"status": "rejected"}
+            )
+            record.memory_proposal = entry.memory_proposal
         entry.decision_event.set()
         await asyncio.sleep(0)
         return record.snapshot()
@@ -1052,6 +1239,10 @@ class CommandCoordinator:
                 )
                 if entry.message_proposal is not None:
                     entry.message_proposal = entry.message_proposal.model_copy(
+                        update={"status": "rejected"}
+                    )
+                if entry.memory_proposal is not None:
+                    entry.memory_proposal = entry.memory_proposal.model_copy(
                         update={"status": "rejected"}
                     )
                 entry.decision_event.set()
@@ -2543,6 +2734,774 @@ class CommandCoordinator:
             )
             return
 
+    @staticmethod
+    def _parse_memory_statement(statement: str) -> tuple[MemoryCategory, str, str]:
+        stmt = " ".join(statement.split()).strip()
+        low = stmt.lower()
+        category = MemoryCategory.FACT
+        if re.search(
+            r"\b(?:prefer|preferred|favorite|favourite|like|response\s+style|short\s+answers|concise\s+answers|detailed\s+answers|programming\s+language)\b",
+            low,
+        ):
+            category = MemoryCategory.PREFERENCE
+        elif re.match(r"^(?:always|never|when\s+i|please\s+)\b", low):
+            category = MemoryCategory.INSTRUCTION
+        val = stmt
+        m_pref = re.match(
+            r"^(?:that\s+)?(?:i\s+)?(?:prefer|use|like)\s+(.+?)(?:\s+as\s+my\s+.+)?$",
+            stmt,
+            re.IGNORECASE,
+        )
+        m_kv = re.match(
+            r"^(?:that\s+)?(?:my\s+)?[a-z][a-z0-9\s_-]{2,48}?\s+(?:is(?:\s+at)?|are)\s+(.+)$",
+            stmt,
+            re.IGNORECASE,
+        )
+        if m_kv:
+            val = m_kv.group(1).strip(" .!")
+        elif m_pref:
+            val = m_pref.group(1).strip(" .!")
+        return category, stmt, val or stmt
+
+    async def _handle_memory_consent_control(
+        self,
+        record: _CommandRecord,
+        submission: CommandSubmission,
+        conv: ConversationSession,
+        resolution: PlanResolution,
+        session_id: str,
+    ) -> None:
+        if submission.execution_scope != "normal":
+            err = CommandError(
+                code="PRIVATE_SCOPE_DENIED",
+                message="Personal memory controls are disabled in Private browsing.",
+            )
+            self._transition(
+                record, TaskState.REJECTED, "Private window denied", error=err
+            )
+            return
+        action = resolution.clarification_subject or "disable"
+        if action == "disable":
+            consent_dict = await self.configure_memory(
+                execution_scope="normal", explicit_memory_enabled=False
+            )
+            msg = (
+                "Personal memory disabled. Future capture and retrieval stopped; "
+                "existing encrypted memories remain stored until you clear them in Memory Center."
+            )
+        elif action == "pause":
+            cur = self.memory_service.get_consent()
+            if not cur.explicit_memory_enabled:
+                msg = "Personal memory is currently disabled."
+                consent_dict = cur.model_dump()
+            else:
+                consent_dict = await self.configure_memory(
+                    execution_scope="normal", paused=True
+                )
+                msg = "Personal memory paused. Saved records stay encrypted until resumed or cleared."
+        else:
+            cur = self.memory_service.get_consent()
+            if not cur.explicit_memory_enabled:
+                err = CommandError(
+                    code="MEMORY_DISABLED",
+                    message="Personal memory is disabled. Enable it in Memory Center first.",
+                )
+                conv.pending_clarification = PendingClarification(
+                    command_id=record.command_id,
+                    original_instruction=submission.instruction,
+                    clarification_kind="memory_disabled",
+                    question=err.message,
+                    authorized_tab_id=submission.authorized_tab_id,
+                )
+                self._transition(
+                    record,
+                    TaskState.REJECTED,
+                    "Memory disabled",
+                    error=err,
+                    clarification=err.message,
+                )
+                return
+            consent_dict = await self.configure_memory(
+                execution_scope="normal", paused=False
+            )
+            msg = "Personal memory resumed."
+        conv.add_turn(
+            "assistant",
+            msg,
+            command_id=record.command_id,
+            tab_id=submission.authorized_tab_id,
+            state=TaskState.COMPLETED.value,
+        )
+        out = ConversationActionOutput(
+            action="memory_consent",
+            conversation_id=conv.conversation_id,
+            message=msg,
+        ).model_dump()
+        out["consent"] = consent_dict
+        self._transition(
+            record, TaskState.COMPLETED, f"Memory consent: {action}", output=out
+        )
+
+    async def _resolve_memory_workflow(
+        self,
+        record: _CommandRecord,
+        submission: CommandSubmission,
+        resolution: PlanResolution,
+        conv: ConversationSession,
+        session_id: str,
+        remaining_ms: int,
+    ) -> PlanResolution:
+        if submission.execution_scope != "normal":
+            return PlanResolution(
+                status="disallowed",
+                error_code="PRIVATE_SCOPE_DENIED",
+                reason="Private windows cannot create, read, or modify personal memory.",
+            )
+        consent = self.memory_service.get_consent()
+        if not consent.explicit_memory_enabled:
+            return PlanResolution(
+                status="ambiguous",
+                error_code="MEMORY_DISABLED",
+                reason="Memory is currently disabled.",
+                clarification=(
+                    "Personal memory is disabled by default. Enable explicit personal memory "
+                    "in Memory Center before saving or querying memories."
+                ),
+                clarification_kind="memory_disabled",
+            )
+        if consent.paused:
+            return PlanResolution(
+                status="ambiguous",
+                error_code="MEMORY_PAUSED",
+                reason="Memory is currently paused.",
+                clarification=(
+                    "Personal memory is currently paused. Say 'Resume memory' or unpause it "
+                    "in Memory Center first."
+                ),
+                clarification_kind="memory_disabled",
+            )
+
+        pm = dict(resolution.pending_memory or {})
+        action = str(pm.get("action") or "")
+        tab_id = submission.authorized_tab_id
+        cid = record.command_id
+        src = (
+            MemorySource.VOICE_COMMAND
+            if submission.task_id and str(submission.task_id).startswith("voice")
+            else MemorySource.EXPLICIT_USER_COMMAND
+        )
+        provenance = (
+            "Explicit voice command"
+            if src == MemorySource.VOICE_COMMAND
+            else "Explicit user command"
+        )
+
+        if action == "list":
+            step = PlanStep(
+                step_id="s1",
+                capability="memory.list",
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                arguments={"limit": 25},
+                expected_output="MemoryListOutput",
+                requires_approval=False,
+                verification_method="memory_consent_and_index",
+            )
+            plan = ExecutionPlan(
+                command_id=cid,
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                interpretation="List saved active personal memories",
+                source=resolution.source,
+                requires_approval=False,
+                steps=[step],
+            )
+            return PlanResolution(status="matched", plan=plan, source=resolution.source)
+
+        if action == "search":
+            query_text = str(pm.get("query") or "").strip()
+            step = PlanStep(
+                step_id="s1",
+                capability="memory.search",
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                arguments={"query": query_text, "limit": 10},
+                expected_output="MemorySearchOutput",
+                requires_approval=False,
+                verification_method="memory_consent_and_index",
+            )
+            plan = ExecutionPlan(
+                command_id=cid,
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                interpretation=f"Search saved personal memory for '{query_text}'",
+                source=resolution.source,
+                requires_approval=False,
+                steps=[step],
+            )
+            return PlanResolution(status="matched", plan=plan, source=resolution.source)
+
+        if action == "clear":
+            listed = self.memory_service.list_records(
+                execution_scope="normal", limit=100
+            )
+            step = PlanStep(
+                step_id="s1",
+                action_id=f"{cid}:s1",
+                capability="memory.clear",
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                arguments={
+                    "confirm_clear_all": True,
+                    "expected_count": listed.total_count,
+                    "consent_generation": consent.consent_generation,
+                },
+                preconditions=[
+                    "normal_scope",
+                    "explicit_memory_enabled",
+                    "explicit_bulk_confirmation",
+                ],
+                expected_postconditions=["all_records_cleared"],
+                verification_method="memory_sqlite_count_zero",
+                expected_output="MemoryOperationOutput",
+                requires_approval=True,
+            )
+            plan = ExecutionPlan(
+                command_id=cid,
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                interpretation="Propose clearing all saved personal memories",
+                source=resolution.source,
+                requires_approval=True,
+                steps=[step],
+            )
+            return PlanResolution(status="matched", plan=plan, source=resolution.source)
+
+        if action in {"create", "create_site_alias"}:
+            site_url = ""
+            alias = ""
+            if action == "create_site_alias":
+                alias = str(pm.get("alias") or "").strip()
+                raw_url = str(pm.get("site_url") or "").strip()
+                if not raw_url and pm.get("from_active_tab"):
+                    meta_res = await self._dispatch_read_preflight(
+                        record, "tab.read_metadata", tab_id, session_id, remaining_ms
+                    )
+                    if meta_res.ok and meta_res.data:
+                        raw_url = str(meta_res.data.get("sanitized_url") or "")
+                    if not raw_url and submission.browser_context:
+                        for t in submission.browser_context.open_tabs:
+                            if t.tab_id == tab_id and t.sanitized_url:
+                                raw_url = t.sanitized_url
+                                break
+                if not raw_url or raw_url == "about:blank":
+                    return PlanResolution(
+                        status="failed",
+                        error_code="SITE_ALIAS_URL_REQUIRED",
+                        reason="Open an HTTP(S) webpage first or provide the full destination URL to save as a site alias.",
+                    )
+                try:
+                    site_url = sanitize_memory_url(raw_url)
+                except (MemoryStorageError, ValueError, TypeError) as exc:
+                    return PlanResolution(
+                        status="failed",
+                        error_code="INVALID_URL",
+                        reason=str(exc),
+                    )
+                cat = MemoryCategory.SITE_ALIAS
+                stmt = f"My {alias} is at {site_url}"
+                val = site_url
+                hint_key = f"site_alias:{alias.lower()}"
+                meta = {"alias": alias, "site_url": site_url}
+            else:
+                stmt = str(pm.get("statement") or "").strip()
+                cat, stmt, val = self._parse_memory_statement(stmt)
+                hint_key = ""
+                meta = {}
+
+            prop_res = self.memory_service.propose(
+                operation="create",
+                summary=stmt,
+                value=val,
+                category=cat,
+                key=hint_key,
+                metadata=meta,
+                source=src,
+                provenance=provenance,
+                execution_scope="normal",
+            )
+            if not prop_res.ok or prop_res.candidate is None:
+                return PlanResolution(
+                    status="failed",
+                    error_code=prop_res.error_code or "SENSITIVE_MEMORY_REJECTED",
+                    reason=prop_res.error_message
+                    or "Personal memory proposal was rejected by safety policy.",
+                )
+            cand = prop_res.candidate
+            if cand.duplicate_of_id:
+                step = PlanStep(
+                    step_id="s1",
+                    capability="memory.propose",
+                    authorized_tab_id=tab_id,
+                    execution_scope="normal",
+                    arguments={
+                        "operation": "create",
+                        "memory_id": cand.duplicate_of_id,
+                        "category": cand.category.value,
+                        "key": cand.key,
+                        "summary": cand.summary,
+                        "value": cand.value,
+                        "site_url": str(cand.metadata.get("site_url", "")),
+                    },
+                    expected_output="MemoryOperationOutput",
+                    requires_approval=False,
+                    verification_method="memory_duplicate_check",
+                )
+                plan = ExecutionPlan(
+                    command_id=cid,
+                    authorized_tab_id=tab_id,
+                    execution_scope="normal",
+                    interpretation=f"Check duplicate memory: '{cand.summary}'",
+                    source=resolution.source,
+                    requires_approval=False,
+                    steps=[step],
+                )
+                return PlanResolution(
+                    status="matched", plan=plan, source=resolution.source
+                )
+
+            if cand.conflict_detected and not pm.get("confirmed_conflict"):
+                return PlanResolution(
+                    status="ambiguous",
+                    clarification_kind="memory_conflict_confirm",
+                    reason=cand.confirmation_reason
+                    or f"Conflicting saved memory exists: '{cand.conflicting_summary}'.",
+                    clarification=(
+                        f"You already saved '{cand.conflicting_summary}'. "
+                        f"Should I update it to '{cand.summary}'?"
+                    ),
+                    candidates=[
+                        {
+                            "kind": "memory",
+                            "memory_id": cand.conflicting_memory_id or "",
+                            "label": cand.conflicting_summary or "",
+                        }
+                    ],
+                    pending_memory={
+                        **pm,
+                        "action": "create",
+                        "statement": stmt,
+                        "confirmed_conflict": False,
+                    },
+                )
+
+            if cand.operation == "update" and cand.memory_id and cand.expected_revision:
+                step = PlanStep(
+                    step_id="s1",
+                    action_id=f"{cid}:s1",
+                    capability="memory.update",
+                    authorized_tab_id=tab_id,
+                    execution_scope="normal",
+                    arguments={
+                        "memory_id": cand.memory_id,
+                        "expected_revision": cand.expected_revision,
+                        "category": cand.category.value,
+                        "key": cand.key,
+                        "summary": cand.summary,
+                        "value": cand.value,
+                        "site_url": str(cand.metadata.get("site_url", "")),
+                        "source": src.value,
+                        "consent_generation": cand.consent_generation,
+                    },
+                    preconditions=[
+                        "normal_scope",
+                        "explicit_memory_enabled",
+                        f"revision:{cand.expected_revision}",
+                    ],
+                    expected_postconditions=[f"memory_updated:{cand.memory_id}"],
+                    verification_method="memory_sqlite_revision",
+                    expected_output="MemoryOperationOutput",
+                    requires_approval=True,
+                )
+                plan = ExecutionPlan(
+                    command_id=cid,
+                    authorized_tab_id=tab_id,
+                    execution_scope="normal",
+                    interpretation=f"Propose updating saved memory to '{cand.summary}'",
+                    source=resolution.source,
+                    requires_approval=True,
+                    steps=[step],
+                )
+                return PlanResolution(
+                    status="matched", plan=plan, source=resolution.source
+                )
+
+            step = PlanStep(
+                step_id="s1",
+                action_id=f"{cid}:s1",
+                capability="memory.create",
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                arguments={
+                    "key": cand.key,
+                    "summary": cand.summary,
+                    "value": cand.value,
+                    "category": cand.category.value,
+                    "site_url": str(cand.metadata.get("site_url", "")),
+                    "source": src.value,
+                    "provenance": provenance,
+                    "retention_days": consent.retention_days,
+                    "consent_generation": cand.consent_generation,
+                },
+                preconditions=["normal_scope", "explicit_memory_enabled"],
+                expected_postconditions=["memory_persisted"],
+                verification_method="memory_sqlite_persist",
+                expected_output="MemoryOperationOutput",
+                requires_approval=True,
+            )
+            plan = ExecutionPlan(
+                command_id=cid,
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                interpretation=f"Propose saving personal memory: '{cand.summary}'",
+                source=resolution.source,
+                requires_approval=True,
+                steps=[step],
+            )
+            return PlanResolution(status="matched", plan=plan, source=resolution.source)
+
+        if action == "update":
+            topic = str(pm.get("topic") or "").strip()
+            new_val = str(pm.get("new_value") or "").strip()
+            selected_id = str(pm.get("selected_memory_id") or "").strip()
+            all_active = self.memory_service.list_records(
+                execution_scope="normal", limit=100
+            ).records
+            target_rec = None
+            if selected_id:
+                target_rec = next(
+                    (r for r in all_active if r.memory_id == selected_id), None
+                )
+                if target_rec is None:
+                    return PlanResolution(
+                        status="failed",
+                        error_code="MEMORY_NOT_FOUND",
+                        reason="Selected memory item no longer exists.",
+                    )
+                matches = [target_rec]
+            else:
+                matches = self.memory_service.match_for_topic(
+                    topic, execution_scope="normal"
+                )
+                if len(matches) > 1:
+                    val_slot, _, _ = extract_memory_slot(summary=new_val, value=new_val)
+                    slot_matches = [m for m in matches if m.key == val_slot]
+                    if len(slot_matches) == 1:
+                        matches = slot_matches
+                if not matches:
+                    val_slot, _, _ = extract_memory_slot(summary=new_val, value=new_val)
+                    slot_matches = [m for m in all_active if m.key == val_slot]
+                    if slot_matches:
+                        matches = slot_matches
+            if not matches:
+                return PlanResolution(
+                    status="failed",
+                    error_code="MEMORY_NOT_FOUND",
+                    reason=f"No active saved memory matched '{topic}'.",
+                )
+            if len(matches) > 1:
+                opts = ", ".join(
+                    f"{i}. {m.summary}" for i, m in enumerate(matches[:6], start=1)
+                )
+                return PlanResolution(
+                    status="ambiguous",
+                    clarification_kind="memory_ambiguous_match",
+                    reason=f"Found {len(matches)} matching memories.",
+                    clarification=f"I found {len(matches)} matching memories. Which one should I update? {opts}",
+                    candidates=[
+                        {
+                            "kind": "memory",
+                            "memory_id": m.memory_id,
+                            "label": m.summary,
+                        }
+                        for m in matches[:6]
+                    ],
+                    pending_memory=pm,
+                )
+            rec = matches[0]
+            upd_meta: dict[str, Any] = dict(rec.metadata)
+            upd_site_url = ""
+            if rec.category == MemoryCategory.SITE_ALIAS:
+                try:
+                    upd_site_url = sanitize_memory_url(new_val)
+                except (MemoryStorageError, ValueError, TypeError) as exc:
+                    return PlanResolution(
+                        status="failed", error_code="INVALID_URL", reason=str(exc)
+                    )
+                alias_lbl = str(upd_meta.get("alias") or rec.key.split(":", 1)[-1])
+                upd_meta["site_url"] = upd_site_url
+                new_summary = f"My {alias_lbl} is at {upd_site_url}"
+                clean_new_val = upd_site_url
+            elif rec.key == "preference:programming_language":
+                new_summary = f"I prefer {new_val} as my programming language"
+                clean_new_val = new_val
+            elif rec.key == "preference:response_style":
+                new_summary = f"I prefer {new_val}"
+                clean_new_val = new_val
+            elif ":" in rec.key:
+                lbl = rec.key.split(":", 1)[1].replace("_", " ")
+                new_summary = f"My {lbl} is {new_val}"
+                clean_new_val = new_val
+            else:
+                new_summary = new_val
+                clean_new_val = new_val
+
+            prop_res = self.memory_service.propose(
+                operation="update",
+                memory_id=rec.memory_id,
+                category=rec.category,
+                key=rec.key,
+                summary=new_summary,
+                value=clean_new_val,
+                metadata=upd_meta,
+                source=src,
+                provenance=provenance,
+                execution_scope="normal",
+            )
+            if not prop_res.ok or prop_res.candidate is None:
+                return PlanResolution(
+                    status="failed",
+                    error_code=prop_res.error_code or "SENSITIVE_MEMORY_REJECTED",
+                    reason=prop_res.error_message
+                    or "Updated memory rejected by safety policy.",
+                )
+            cand = prop_res.candidate
+            step = PlanStep(
+                step_id="s1",
+                action_id=f"{cid}:s1",
+                capability="memory.update",
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                arguments={
+                    "memory_id": rec.memory_id,
+                    "expected_revision": rec.revision,
+                    "category": cand.category.value,
+                    "key": cand.key,
+                    "summary": cand.summary,
+                    "value": cand.value,
+                    "site_url": upd_site_url,
+                    "source": src.value,
+                    "consent_generation": cand.consent_generation,
+                },
+                preconditions=[
+                    "normal_scope",
+                    "explicit_memory_enabled",
+                    f"revision:{rec.revision}",
+                ],
+                expected_postconditions=[f"memory_updated:{rec.memory_id}"],
+                verification_method="memory_sqlite_revision",
+                expected_output="MemoryOperationOutput",
+                requires_approval=True,
+            )
+            plan = ExecutionPlan(
+                command_id=cid,
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                interpretation=f"Propose updating saved memory to '{cand.summary}'",
+                source=resolution.source,
+                requires_approval=True,
+                steps=[step],
+            )
+            return PlanResolution(status="matched", plan=plan, source=resolution.source)
+
+        if action == "delete":
+            topic = str(pm.get("topic") or "").strip()
+            selected_id = str(pm.get("selected_memory_id") or "").strip()
+            all_active = self.memory_service.list_records(
+                execution_scope="normal", limit=100
+            ).records
+            if selected_id:
+                matches = [r for r in all_active if r.memory_id == selected_id]
+            else:
+                matches = self.memory_service.match_for_topic(
+                    topic, execution_scope="normal"
+                )
+            if not matches:
+                return PlanResolution(
+                    status="failed",
+                    error_code="MEMORY_NOT_FOUND",
+                    reason=f"No active saved memory matched '{topic}'.",
+                )
+            if len(matches) > 1:
+                opts = ", ".join(
+                    f"{i}. {m.summary}" for i, m in enumerate(matches[:6], start=1)
+                )
+                return PlanResolution(
+                    status="ambiguous",
+                    clarification_kind="memory_ambiguous_match",
+                    reason=f"Found {len(matches)} matching memories.",
+                    clarification=f"I found {len(matches)} matching memories. Which one should I remove? {opts}",
+                    candidates=[
+                        {
+                            "kind": "memory",
+                            "memory_id": m.memory_id,
+                            "label": m.summary,
+                        }
+                        for m in matches[:6]
+                    ],
+                    pending_memory=pm,
+                )
+            rec = matches[0]
+            step = PlanStep(
+                step_id="s1",
+                action_id=f"{cid}:s1",
+                capability="memory.delete",
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                arguments={
+                    "memory_id": rec.memory_id,
+                    "expected_revision": rec.revision,
+                    "consent_generation": consent.consent_generation,
+                },
+                preconditions=[
+                    "normal_scope",
+                    "explicit_memory_enabled",
+                    f"revision:{rec.revision}",
+                ],
+                expected_postconditions=[f"memory_deleted:{rec.memory_id}"],
+                verification_method="memory_sqlite_delete",
+                expected_output="MemoryOperationOutput",
+                requires_approval=True,
+            )
+            plan = ExecutionPlan(
+                command_id=cid,
+                authorized_tab_id=tab_id,
+                execution_scope="normal",
+                interpretation=f"Propose deleting saved memory '{rec.summary}'",
+                source=resolution.source,
+                requires_approval=True,
+                steps=[step],
+            )
+            return PlanResolution(status="matched", plan=plan, source=resolution.source)
+
+        return PlanResolution(
+            status="unsupported",
+            reason="Unsupported personal memory operation.",
+        )
+
+    async def _run_memory_local_step(
+        self,
+        record: _CommandRecord,
+        step: PlanStep,
+        tool: ToolDefinition,
+        submission: CommandSubmission,
+    ) -> dict[str, Any]:
+        if submission.execution_scope != "normal":
+            raise CommandValidationError(
+                "PRIVATE_SCOPE_DENIED",
+                "Private windows cannot access personal memory.",
+            )
+        consent = self.memory_service.get_consent()
+        if step.capability == "memory.list":
+            res = self.memory_service.list_records(
+                execution_scope="normal",
+                category=MemoryCategory(step.arguments["category"])
+                if step.arguments.get("category")
+                else None,
+                limit=int(step.arguments.get("limit", 25)),
+            )
+            if not res.ok:
+                raise CommandValidationError(
+                    res.error_code or "MEMORY_DISABLED",
+                    res.error_message or "Memory is unavailable.",
+                )
+            items = [
+                {
+                    "memory_id": r.memory_id,
+                    "category": r.category.value,
+                    "key": r.key,
+                    "summary": r.summary,
+                    "value": r.value,
+                    "source": r.source.value,
+                    "confirmed": r.confirmed,
+                    "revision": r.revision,
+                    "updated_at": r.updated_at,
+                }
+                for r in res.records
+            ]
+            if not items:
+                sum_txt = "No personal memories are currently saved."
+            else:
+                listed_str = "; ".join(it["summary"] for it in items[:8])
+                sum_txt = (
+                    f"You asked me to remember {len(items)} item(s): {listed_str}."
+                )
+            return tool.output_model.model_validate(
+                {
+                    "allowed": True,
+                    "consent_generation": res.consent_generation,
+                    "total_count": res.total_count,
+                    "records": items,
+                    "summary": sum_txt,
+                }
+            ).model_dump()
+
+        if step.capability == "memory.search":
+            q = str(step.arguments.get("query") or "")
+            sres = self.memory_service.search(
+                q,
+                execution_scope="normal",
+                category=MemoryCategory(step.arguments["category"])
+                if step.arguments.get("category")
+                else None,
+                limit=int(step.arguments.get("limit", 10)),
+                confirmed_only=True,
+            )
+            if not sres.allowed:
+                raise CommandValidationError(
+                    sres.blocked_reason or "MEMORY_DISABLED",
+                    "Memory search is blocked while memory is disabled or paused.",
+                )
+            items = [it.model_dump() for it in sres.items]
+            if not items:
+                sum_txt = f"No saved personal memories matched '{q}'."
+            else:
+                matched_str = "; ".join(it.summary for it in sres.items[:5])
+                sum_txt = f"Saved memories matching '{q}': {matched_str}."
+            return tool.output_model.model_validate(
+                {
+                    "allowed": True,
+                    "consent_generation": sres.consent_generation,
+                    "query": q,
+                    "total_matches": sres.total_matches,
+                    "items": items,
+                    "summary": sum_txt,
+                }
+            ).model_dump()
+
+        # memory.propose (used when duplicate was detected cleanly)
+        dup_id = str(step.arguments.get("memory_id") or "")
+        listed = self.memory_service.list_records(execution_scope="normal", limit=100)
+        dup_rec = next((r for r in listed.records if r.memory_id == dup_id), None)
+        sum_txt = (
+            f"That memory is already saved: {dup_rec.summary}"
+            if dup_rec
+            else f"Duplicate personal memory already exists ({step.arguments.get('summary', '')})."
+        )
+        return tool.output_model.model_validate(
+            {
+                "ok": True,
+                "operation": "duplicate",
+                "memory_id": dup_id or None,
+                "revision": dup_rec.revision if dup_rec else None,
+                "consent_generation": consent.consent_generation,
+                "affected_count": 0,
+                "summary": sum_txt,
+                "record": dup_rec.model_dump() if dup_rec else None,
+                "persisted_in_electron": False,
+            }
+        ).model_dump()
+
     async def _wait_if_paused_at_boundary(
         self, record: _CommandRecord, step: PlanStep
     ) -> CommandError | None:
@@ -2648,11 +3607,23 @@ class CommandCoordinator:
             resolution, submission = await self._resolve_whatsapp_workflow(
                 record, submission, resolution, conv, session_id, remaining_ms
             )
+        elif resolution.status == "needs_memory_workflow":
+            resolution = await self._resolve_memory_workflow(
+                record, submission, resolution, conv, session_id, remaining_ms
+            )
         record.planning_ms = max(0, int((time.perf_counter() - t_plan) * 1000))
 
         record.intent_source = resolution.source
         record.model_name = resolution.model_name
         record.model_latency_ms = resolution.model_latency_ms
+        if resolution.memory_context_used:
+            record.memory_context_used = list(resolution.memory_context_used)
+
+        if resolution.status == "memory_consent_control":
+            await self._handle_memory_consent_control(
+                record, submission, conv, resolution, session_id
+            )
+            return
 
         if resolution.status in {
             "list_tasks",
@@ -2795,6 +3766,7 @@ class CommandCoordinator:
                     pending_page_actions=pending_actions_raw,
                     ambiguous_action_index=ambiguous_idx,
                     pending_messaging=dict(resolution.pending_messaging),
+                    pending_memory=dict(resolution.pending_memory),
                 )
             elif resolution.status == "disallowed":
                 conv.pending_clarification = None
@@ -3152,7 +4124,192 @@ class CommandCoordinator:
                     return
 
                 t_ver = time.perf_counter()
-                if step.capability == "whatsapp.send_message":
+                if step.capability.startswith("memory."):
+                    m_op = step.capability.split(".", 1)[1]
+                    if not validated.get("persisted_in_electron"):
+                        if m_op == "create":
+                            op_res = self.memory_service.create(
+                                key=str(step.arguments.get("key") or ""),
+                                summary=str(step.arguments.get("summary") or ""),
+                                value=str(step.arguments.get("value") or ""),
+                                category=MemoryCategory(
+                                    str(step.arguments.get("category") or "preference")
+                                ),
+                                metadata=(
+                                    {"site_url": str(step.arguments.get("site_url"))}
+                                    if step.arguments.get("site_url")
+                                    else None
+                                ),
+                                source=MemorySource(
+                                    str(
+                                        step.arguments.get("source")
+                                        or "explicit_user_command"
+                                    )
+                                ),
+                                provenance=str(
+                                    step.arguments.get("provenance")
+                                    or "Explicit user confirmation"
+                                ),
+                                retention_days=int(
+                                    step.arguments.get("retention_days") or 90
+                                ),
+                                execution_scope="normal",
+                                expected_consent_generation=step.arguments.get(
+                                    "consent_generation"
+                                ),
+                            )
+                            sum_txt = (
+                                f"I've saved your preference: {op_res.record.summary}"
+                                if op_res.record
+                                else "Saved personal memory."
+                            )
+                        elif m_op == "update":
+                            op_res = self.memory_service.update(
+                                str(step.arguments.get("memory_id") or ""),
+                                summary=str(step.arguments.get("summary") or ""),
+                                value=str(step.arguments.get("value") or ""),
+                                category=(
+                                    MemoryCategory(str(step.arguments["category"]))
+                                    if step.arguments.get("category")
+                                    else None
+                                ),
+                                key=str(step.arguments.get("key") or "") or None,
+                                metadata=(
+                                    {"site_url": str(step.arguments.get("site_url"))}
+                                    if step.arguments.get("site_url")
+                                    else None
+                                ),
+                                expected_revision=int(
+                                    step.arguments.get("expected_revision") or 1
+                                ),
+                                source=MemorySource(
+                                    str(
+                                        step.arguments.get("source")
+                                        or "explicit_user_command"
+                                    )
+                                ),
+                                execution_scope="normal",
+                                expected_consent_generation=step.arguments.get(
+                                    "consent_generation"
+                                ),
+                            )
+                            sum_txt = (
+                                f"Updated saved memory to: {op_res.record.summary}"
+                                if op_res.record
+                                else "Updated personal memory."
+                            )
+                        elif m_op == "delete":
+                            del_id = str(step.arguments.get("memory_id") or "")
+                            listed_prev = self.memory_service.list_records(
+                                execution_scope="normal", limit=200
+                            ).records
+                            prev_rec = next(
+                                (r for r in listed_prev if r.memory_id == del_id), None
+                            )
+                            exp_rev = step.arguments.get("expected_revision")
+                            if (
+                                prev_rec is not None
+                                and exp_rev is not None
+                                and prev_rec.revision != int(exp_rev)
+                            ):
+                                op_res = self.memory_service.update(
+                                    del_id,
+                                    expected_revision=int(exp_rev),
+                                    execution_scope="normal",
+                                )
+                            else:
+                                op_res = self.memory_service.delete(
+                                    del_id, execution_scope="normal"
+                                )
+                            sum_txt = "Deleted the selected saved memory."
+                        else:
+                            op_res = self.memory_service.clear_all(
+                                execution_scope="normal"
+                            )
+                            sum_txt = f"Cleared {op_res.affected_count} saved personal memory item(s)."
+                        if not op_res.ok:
+                            step_dur = max(
+                                0, int((time.monotonic() - step_start) * 1000)
+                            )
+                            err = CommandError(
+                                code=op_res.error_code or "MEMORY_OPERATION_FAILED",
+                                message=op_res.error_message
+                                or "Personal memory operation failed.",
+                            )
+                            self._update_step(
+                                record,
+                                idx,
+                                TaskState.FAILED,
+                                duration_ms=step_dur,
+                                error=err,
+                                outcome_status="failed",
+                            )
+                            self._mark_incomplete_steps(record, TaskState.FAILED, err)
+                            self._transition(
+                                record,
+                                TaskState.FAILED,
+                                "Memory operation failed",
+                                error=err,
+                            )
+                            return
+                        validated = tool.output_model.model_validate(
+                            {
+                                "ok": True,
+                                "operation": m_op,
+                                "memory_id": op_res.memory_id,
+                                "revision": op_res.record.revision
+                                if op_res.record
+                                else None,
+                                "consent_generation": op_res.consent_generation,
+                                "affected_count": op_res.affected_count,
+                                "summary": sum_txt,
+                                "record": op_res.record.model_dump()
+                                if op_res.record
+                                else None,
+                                "persisted_in_electron": False,
+                            }
+                        ).model_dump()
+                    else:
+                        self.memory_service.apply_broker_mutation(validated)
+
+                    active_after = self.memory_service.list_records(
+                        execution_scope="normal", limit=200
+                    ).records
+                    rec_id = str(validated.get("memory_id") or "")
+                    if m_op in {"create", "update"}:
+                        found = next(
+                            (r for r in active_after if r.memory_id == rec_id), None
+                        )
+                        v_ok = bool(validated.get("ok")) and found is not None
+                        v_det = (
+                            f"Verified encrypted persistence ({found.summary})."
+                            if found is not None
+                            else "Persisted memory record could not be verified."
+                        )
+                    elif m_op == "delete":
+                        still_there = any(r.memory_id == rec_id for r in active_after)
+                        v_ok = bool(validated.get("ok")) and not still_there
+                        v_det = (
+                            "Verified record deletion across storage and retrieval index."
+                            if v_ok
+                            else "Deleted record remained active in index."
+                        )
+                    else:
+                        v_ok = bool(validated.get("ok")) and len(active_after) == 0
+                        v_det = (
+                            "Verified all saved personal memories cleared."
+                            if v_ok
+                            else "Saved memories remained active after clear."
+                        )
+                    from yashna.adapters.base import AdapterVerificationResult
+
+                    v_res = AdapterVerificationResult(
+                        status="verified" if v_ok else "failed",
+                        verified=v_ok,
+                        uncertain=False,
+                        observed_detail=v_det,
+                    )
+                elif step.capability == "whatsapp.send_message":
                     v_res = self.adapters.whatsapp.verify_message_send(
                         broker_data=validated,
                         expected_chat_id=str(
@@ -3249,34 +4406,77 @@ class CommandCoordinator:
                             )
                             record.message_proposal = entry.message_proposal
                             record.dispatch_stage = "SENT"
+                        if entry.memory_proposal is not None:
+                            entry.memory_proposal = entry.memory_proposal.model_copy(
+                                update={"status": "consumed"}
+                            )
+                            record.memory_proposal = entry.memory_proposal
             else:
-                recheck_res = await self._dispatch_read_preflight(
-                    record,
-                    "tab.read_metadata",
-                    step.authorized_tab_id,
-                    session_id,
-                    remaining_ms,
-                )
-                if not recheck_res.ok:
+                if step.capability in {
+                    "memory.list",
+                    "memory.search",
+                    "memory.propose",
+                }:
+                    self._update_step(record, idx, TaskState.EXECUTING)
+                    try:
+                        validated = await self._run_memory_local_step(
+                            record, step, tool, submission
+                        )
+                    except CommandValidationError as exc:
+                        step_dur = max(0, int((time.monotonic() - step_start) * 1000))
+                        err = CommandError(code=exc.code, message=exc.message)
+                        self._update_step(
+                            record,
+                            idx,
+                            TaskState.FAILED,
+                            duration_ms=step_dur,
+                            error=err,
+                            outcome_status="failed",
+                        )
+                        self._mark_incomplete_steps(record, TaskState.FAILED, err)
+                        self._transition(
+                            record,
+                            TaskState.FAILED,
+                            "Memory read failed",
+                            error=err,
+                        )
+                        return
                     step_dur = max(0, int((time.monotonic() - step_start) * 1000))
-                    err = CommandError(
-                        code=recheck_res.error_code or "TAB_UNAVAILABLE",
-                        message=recheck_res.error_message
-                        or "Authorized tab is no longer available.",
+                else:
+                    recheck_res = await self._dispatch_read_preflight(
+                        record,
+                        "tab.read_metadata",
+                        step.authorized_tab_id,
+                        session_id,
+                        remaining_ms,
                     )
-                    self._update_step(
-                        record, idx, TaskState.FAILED, duration_ms=step_dur, error=err
-                    )
-                    self._mark_incomplete_steps(record, TaskState.FAILED, err)
-                    self._transition(
-                        record, TaskState.FAILED, "Tab revalidation failed", error=err
-                    )
-                    return
+                    if not recheck_res.ok:
+                        step_dur = max(0, int((time.monotonic() - step_start) * 1000))
+                        err = CommandError(
+                            code=recheck_res.error_code or "TAB_UNAVAILABLE",
+                            message=recheck_res.error_message
+                            or "Authorized tab is no longer available.",
+                        )
+                        self._update_step(
+                            record,
+                            idx,
+                            TaskState.FAILED,
+                            duration_ms=step_dur,
+                            error=err,
+                        )
+                        self._mark_incomplete_steps(record, TaskState.FAILED, err)
+                        self._transition(
+                            record,
+                            TaskState.FAILED,
+                            "Tab revalidation failed",
+                            error=err,
+                        )
+                        return
 
-                validated = await self._run_summarize_step(
-                    record, step, tool, step_outputs, remaining_ms
-                )
-                step_dur = max(0, int((time.monotonic() - step_start) * 1000))
+                    validated = await self._run_summarize_step(
+                        record, step, tool, step_outputs, remaining_ms
+                    )
+                    step_dur = max(0, int((time.monotonic() - step_start) * 1000))
 
             self._update_conversation_after_step(conv, step.capability, validated)
             if (
@@ -3340,23 +4540,36 @@ class CommandCoordinator:
         session_id: str,
         remaining_ms: int,
     ) -> tuple[CommandError | None, ExecutionPlan, dict[str, Any] | None]:
-        meta_res = await self._dispatch_read_preflight(
-            record,
-            "tab.read_metadata",
-            submission.authorized_tab_id,
-            session_id,
-            remaining_ms,
+        memory_only = all(
+            s.capability.startswith("memory.")
+            for s in plan.steps
+            if s.requires_approval
         )
-        if not meta_res.ok:
-            return (
-                CommandError(
-                    code=meta_res.error_code or "TAB_UNAVAILABLE",
-                    message=meta_res.error_message or "Authorized tab is unavailable.",
-                ),
-                plan,
-                None,
+        if memory_only:
+            meta: dict[str, Any] = {
+                "doc_revision": 0,
+                "sanitized_url": conv.last_url or "",
+                "title": "Personal Memory",
+            }
+        else:
+            meta_res = await self._dispatch_read_preflight(
+                record,
+                "tab.read_metadata",
+                submission.authorized_tab_id,
+                session_id,
+                remaining_ms,
             )
-        meta = meta_res.data or {}
+            if not meta_res.ok:
+                return (
+                    CommandError(
+                        code=meta_res.error_code or "TAB_UNAVAILABLE",
+                        message=meta_res.error_message
+                        or "Authorized tab is unavailable.",
+                    ),
+                    plan,
+                    None,
+                )
+            meta = meta_res.data or {}
         doc_rev = int(meta.get("doc_revision", 0))
         page_url = str(meta.get("sanitized_url", ""))
         updated_steps: list[PlanStep] = []
@@ -3460,6 +4673,12 @@ class CommandCoordinator:
     ) -> tuple[CommandError | None, dict[str, Any] | None]:
         if initial_meta is not None:
             meta = initial_meta
+        elif step.capability.startswith("memory."):
+            meta = {
+                "doc_revision": 0,
+                "sanitized_url": conv.last_url or "",
+                "title": "Personal Memory",
+            }
         else:
             meta_res = await self._dispatch_read_preflight(
                 record,
@@ -3635,6 +4854,84 @@ class CommandCoordinator:
             msg_proposal = None
             dedup_key = None
 
+        mem_proposal: MemoryProposal | None = None
+        if step.capability.startswith("memory."):
+            m_op = step.capability.split(".", 1)[1]
+            cur_consent = self.memory_service.get_consent()
+            m_cat = MemoryCategory(str(step.arguments.get("category") or "preference"))
+            m_id = str(step.arguments.get("memory_id") or "")
+            m_key = str(step.arguments.get("key") or "")
+            m_sum = str(step.arguments.get("summary") or "")
+            m_val = str(step.arguments.get("value") or "")
+            if m_op == "delete" and m_id:
+                existing_rec = next(
+                    (
+                        r
+                        for r in self.memory_service.list_records(
+                            execution_scope="normal", limit=200
+                        ).records
+                        if r.memory_id == m_id
+                    ),
+                    None,
+                )
+                if existing_rec is not None:
+                    m_cat = existing_rec.category
+                    m_key = existing_rec.key
+                    m_sum = existing_rec.summary
+                    m_val = existing_rec.value
+                    expected_effect = f"Delete saved personal memory: {m_sum}"
+            elif m_op == "clear":
+                m_sum = f"Clear all {step.arguments.get('expected_count', 0)} saved personal memories"
+                m_val = "clear_all"
+            m_rev = step.arguments.get("expected_revision")
+            m_exp_rev = int(m_rev) if m_rev is not None else None
+            m_cgen = int(
+                step.arguments.get("consent_generation", cur_consent.consent_generation)
+            )
+            m_digest = compute_memory_proposal_digest(
+                proposal_id=proposal_id,
+                command_id=record.command_id,
+                session_id=session_id,
+                operation=m_op,
+                memory_id=m_id,
+                category=m_cat.value,
+                key=m_key,
+                summary=m_sum,
+                value=m_val,
+                expected_revision=m_exp_rev,
+                consent_generation=m_cgen,
+                expires_at=expires_at,
+            )
+            mem_proposal = MemoryProposal(
+                proposal_id=proposal_id,
+                command_id=record.command_id,
+                session_id=session_id,
+                operation=m_op,  # type: ignore[arg-type]
+                memory_id=m_id,
+                category=m_cat,
+                key=m_key,
+                summary=m_sum,
+                value=m_val,
+                metadata=(
+                    {"site_url": str(step.arguments.get("site_url"))}
+                    if step.arguments.get("site_url")
+                    else {}
+                ),
+                expected_revision=m_exp_rev,
+                consent_generation=m_cgen,
+                source=MemorySource(
+                    str(step.arguments.get("source") or "explicit_user_command")
+                ),
+                provenance=str(
+                    step.arguments.get("provenance") or "Explicit user command"
+                ),
+                conflict_detected=bool(m_op == "update"),
+                created_at=created_at,
+                expires_at=expires_at,
+                binding_digest=m_digest,
+            )
+            record.memory_proposal = mem_proposal
+
         proposal = ActionProposal(
             proposal_id=proposal_id,
             command_id=record.command_id,
@@ -3661,6 +4958,7 @@ class CommandCoordinator:
             expires_mono=time.monotonic() + (ttl_ms / 1000.0),
             session_id=session_id,
             message_proposal=msg_proposal,
+            memory_proposal=mem_proposal,
             dedup_key=dedup_key,
         )
         self._approvals[proposal_id] = entry
@@ -3699,6 +4997,11 @@ class CommandCoordinator:
                 )
                 record.message_proposal = entry.message_proposal
                 record.dispatch_stage = "CANCELLED"
+            if entry.memory_proposal is not None:
+                entry.memory_proposal = entry.memory_proposal.model_copy(
+                    update={"status": "expired"}
+                )
+                record.memory_proposal = entry.memory_proposal
             if entry.dedup_key:
                 self._in_flight_message_keys.discard(entry.dedup_key)
             return (
@@ -3720,6 +5023,11 @@ class CommandCoordinator:
                 )
                 record.message_proposal = entry.message_proposal
                 record.dispatch_stage = "CANCELLED"
+            if entry.memory_proposal is not None:
+                entry.memory_proposal = entry.memory_proposal.model_copy(
+                    update={"status": "rejected"}
+                )
+                record.memory_proposal = entry.memory_proposal
             if entry.dedup_key:
                 self._in_flight_message_keys.discard(entry.dedup_key)
             return (
@@ -3737,6 +5045,11 @@ class CommandCoordinator:
                 )
                 record.message_proposal = entry.message_proposal
                 record.dispatch_stage = "REJECTED"
+            if entry.memory_proposal is not None:
+                entry.memory_proposal = entry.memory_proposal.model_copy(
+                    update={"status": "rejected"}
+                )
+                record.memory_proposal = entry.memory_proposal
             if entry.dedup_key:
                 self._in_flight_message_keys.discard(entry.dedup_key)
             return (
@@ -3759,60 +5072,124 @@ class CommandCoordinator:
         if post_remaining_ms < 50:
             raise TimeoutError
 
-        recheck = await self._dispatch_read_preflight(
-            record,
-            "tab.read_metadata",
-            step.authorized_tab_id,
-            session_id,
-            post_remaining_ms,
-        )
-        if not recheck.ok:
-            return (
-                CommandError(
-                    code=recheck.error_code or "TAB_UNAVAILABLE",
-                    message=recheck.error_message
-                    or "Authorized tab closed or became unavailable before execution.",
-                ),
-                None,
+        if step.capability.startswith("memory.") and entry.memory_proposal is not None:
+            mp_mem = entry.memory_proposal
+            cur_consent = self.memory_service.get_consent()
+            if not cur_consent.explicit_memory_enabled or cur_consent.paused:
+                return (
+                    CommandError(
+                        code="MEMORY_DISABLED"
+                        if not cur_consent.explicit_memory_enabled
+                        else "MEMORY_PAUSED",
+                        message="Personal memory was disabled or paused before execution.",
+                    ),
+                    None,
+                )
+            if mp_mem.consent_generation != cur_consent.consent_generation:
+                return (
+                    CommandError(
+                        code="CONSENT_REVOKED",
+                        message="Memory consent changed before execution; approval invalidated.",
+                    ),
+                    None,
+                )
+            if record.emergency_generation != self._emergency_generation:
+                return (
+                    CommandError(
+                        code="EMERGENCY_STOPPED",
+                        message="Memory proposal was revoked by Emergency Stop.",
+                    ),
+                    None,
+                )
+            if not verify_memory_proposal_digest(mp_mem):
+                return (
+                    CommandError(
+                        code="APPROVAL_INVALIDATED",
+                        message="Memory proposal digest verification failed.",
+                    ),
+                    None,
+                )
+            if mp_mem.operation in {"update", "delete"} and mp_mem.memory_id:
+                cur_recs = self.memory_service.list_records(
+                    execution_scope="normal", limit=200
+                ).records
+                cur_target = next(
+                    (r for r in cur_recs if r.memory_id == mp_mem.memory_id), None
+                )
+                if cur_target is None:
+                    return (
+                        CommandError(
+                            code="MEMORY_NOT_FOUND",
+                            message="Target memory record no longer exists.",
+                        ),
+                        None,
+                    )
+                if (
+                    mp_mem.expected_revision is not None
+                    and cur_target.revision != mp_mem.expected_revision
+                ):
+                    return (
+                        CommandError(
+                            code="REVISION_CONFLICT",
+                            message="Memory record was edited concurrently; approval invalidated.",
+                        ),
+                        None,
+                    )
+        else:
+            recheck = await self._dispatch_read_preflight(
+                record,
+                "tab.read_metadata",
+                step.authorized_tab_id,
+                session_id,
+                post_remaining_ms,
             )
-        live = recheck.data or {}
-        if (
-            int(live.get("doc_revision", 0)) != proposal.document_revision
-            or str(live.get("sanitized_url", "")) != proposal.page_url
-        ):
-            entry.proposal = entry.proposal.model_copy(update={"status": "expired"})
-            record.proposal = entry.proposal
-            return (
-                CommandError(
-                    code="APPROVAL_INVALIDATED",
-                    message="Tab document changed after proposal was created; approval invalidated.",
-                ),
-                None,
-            )
-        if step.capability == "tab.go_back" and (
-            not live.get("can_go_back")
-            or str(live.get("back_url", ""))
-            != str(step.arguments.get("expected_url", ""))
-        ):
-            return (
-                CommandError(
-                    code="APPROVAL_INVALIDATED",
-                    message="Back navigation history target changed before execution; approval invalidated.",
-                ),
-                None,
-            )
-        if step.capability == "tab.go_forward" and (
-            not live.get("can_go_forward")
-            or str(live.get("forward_url", ""))
-            != str(step.arguments.get("expected_url", ""))
-        ):
-            return (
-                CommandError(
-                    code="APPROVAL_INVALIDATED",
-                    message="Forward navigation history target changed before execution; approval invalidated.",
-                ),
-                None,
-            )
+            if not recheck.ok:
+                return (
+                    CommandError(
+                        code=recheck.error_code or "TAB_UNAVAILABLE",
+                        message=recheck.error_message
+                        or "Authorized tab closed or became unavailable before execution.",
+                    ),
+                    None,
+                )
+            live = recheck.data or {}
+            if (
+                int(live.get("doc_revision", 0)) != proposal.document_revision
+                or str(live.get("sanitized_url", "")) != proposal.page_url
+            ):
+                entry.proposal = entry.proposal.model_copy(update={"status": "expired"})
+                record.proposal = entry.proposal
+                return (
+                    CommandError(
+                        code="APPROVAL_INVALIDATED",
+                        message="Tab document changed after proposal was created; approval invalidated.",
+                    ),
+                    None,
+                )
+            if step.capability == "tab.go_back" and (
+                not live.get("can_go_back")
+                or str(live.get("back_url", ""))
+                != str(step.arguments.get("expected_url", ""))
+            ):
+                return (
+                    CommandError(
+                        code="APPROVAL_INVALIDATED",
+                        message="Back navigation history target changed before execution; approval invalidated.",
+                    ),
+                    None,
+                )
+            if step.capability == "tab.go_forward" and (
+                not live.get("can_go_forward")
+                or str(live.get("forward_url", ""))
+                != str(step.arguments.get("expected_url", ""))
+            ):
+                return (
+                    CommandError(
+                        code="APPROVAL_INVALIDATED",
+                        message="Forward navigation history target changed before execution; approval invalidated.",
+                    ),
+                    None,
+                )
         if (
             step.capability == "whatsapp.send_message"
             and entry.message_proposal is not None
@@ -3935,6 +5312,21 @@ class CommandCoordinator:
                     "emergency_generation": entry.message_proposal.emergency_generation,
                 }
             )
+        if entry.memory_proposal is not None:
+            entry.memory_proposal = entry.memory_proposal.model_copy(
+                update={"status": "consumed"}
+            )
+            record.memory_proposal = entry.memory_proposal
+            token_payload.update(
+                {
+                    "memory_proposal_id": entry.memory_proposal.proposal_id,
+                    "memory_digest": entry.memory_proposal.binding_digest,
+                    "memory_operation": entry.memory_proposal.operation,
+                    "memory_id": entry.memory_proposal.memory_id,
+                    "consent_generation": entry.memory_proposal.consent_generation,
+                    "expected_revision": entry.memory_proposal.expected_revision,
+                }
+            )
         return (None, token_payload)
 
     @staticmethod
@@ -4008,6 +5400,42 @@ class CommandCoordinator:
         sanitized_url = str(dep_text_out.get("sanitized_url", ""))
         visible_text = str(dep_text_out.get("text", ""))
 
+        prefer_concise = False
+        if record.execution_scope == "normal":
+            mem_prefs = self.memory_service.retrieve_for_command(
+                "short concise brief detailed summary answer response style",
+                execution_scope="normal",
+                max_items=2,
+            )
+            for item in mem_prefs:
+                if item.category in {
+                    MemoryCategory.PREFERENCE,
+                    MemoryCategory.INSTRUCTION,
+                } and re.search(
+                    r"\b(?:short|concise|brief|summary|answer|response|detailed)\b",
+                    f"{item.key} {item.summary} {item.value}",
+                    re.IGNORECASE,
+                ):
+                    ctx_entry = {
+                        "memory_id": item.memory_id,
+                        "category": item.category.value,
+                        "provenance": item.provenance,
+                        "summary": neutralise_prompt_context_text(
+                            item.summary, max_len=160
+                        ),
+                    }
+                    if not any(
+                        m.get("memory_id") == item.memory_id
+                        for m in record.memory_context_used
+                    ):
+                        record.memory_context_used.append(ctx_entry)
+                    if re.search(
+                        r"\b(?:short|concise|brief)\b",
+                        f"{item.summary} {item.value}",
+                        re.IGNORECASE,
+                    ):
+                        prefer_concise = True
+
         if (
             self.local_model.enabled
             and self.local_model.is_local
@@ -4026,13 +5454,24 @@ class CommandCoordinator:
                     record.model_name = proposal.model_name
                 if proposal.latency_ms is not None:
                     record.model_latency_ms = proposal.latency_ms
+                summary_text = proposal.summary
+                key_points = list(proposal.key_points)
+                if prefer_concise:
+                    sents = [
+                        s.strip()
+                        for s in re.split(r"(?<=[.!?])\s+", summary_text)
+                        if s.strip()
+                    ]
+                    if len(sents) > 2:
+                        summary_text = " ".join(sents[:2])
+                    key_points = key_points[:2]
                 return tool.output_model.model_validate(
                     {
                         "tab_id": step.authorized_tab_id,
                         "title": title,
                         "sanitized_url": sanitized_url,
-                        "summary": proposal.summary,
-                        "key_points": proposal.key_points,
+                        "summary": summary_text,
+                        "key_points": key_points,
                         "summary_source": "local_model",
                         "model_name": proposal.model_name,
                         "untrusted": True,
@@ -4040,9 +5479,20 @@ class CommandCoordinator:
                     }
                 ).model_dump()
 
-        return _extractive_summary(
+        ext = _extractive_summary(
             step.authorized_tab_id, title, sanitized_url, visible_text
-        ).model_dump()
+        )
+        if prefer_concise:
+            sents = [
+                s.strip() for s in re.split(r"(?<=[.!?])\s+", ext.summary) if s.strip()
+            ]
+            ext = ext.model_copy(
+                update={
+                    "summary": " ".join(sents[:2]) if len(sents) > 2 else ext.summary,
+                    "key_points": list(ext.key_points)[:2],
+                }
+            )
+        return ext.model_dump()
 
     @staticmethod
     def _build_action(
