@@ -260,3 +260,43 @@ class VoiceSettings:
             tts_muted=tts_muted,
             tts_timeout_ms=tts_timeout_ms,
         )
+
+
+@dataclass(frozen=True)
+class WhatsAppSettings:
+    """Opt-in runtime configuration for secure personal WhatsApp Web integration."""
+
+    enabled: bool = False
+    allow_local_fixture: bool = True
+    max_message_chars: int = 500
+    approval_ttl_ms: int = 45000
+    send_verify_timeout_ms: int = 5000
+    default_background: bool = True
+
+    @classmethod
+    def from_env(cls) -> "WhatsAppSettings":
+        raw_enabled = os.getenv("YASHNA_WHATSAPP_ENABLED", "false").strip().lower()
+        if raw_enabled not in {"false", "true", "0", "1", "yes", "no"}:
+            raise ValueError("YASHNA_WHATSAPP_ENABLED must be true or false")
+        enabled = raw_enabled in {"true", "1", "yes"}
+        allow_fixture = os.getenv(
+            "YASHNA_WHATSAPP_ALLOW_FIXTURE", "true"
+        ).strip().lower() in {"true", "1", "yes"}
+        max_chars = _parse_int_env("YASHNA_WHATSAPP_MAX_CHARS", 500, 32, 1000)
+        ttl_ms = _parse_int_env("YASHNA_WHATSAPP_APPROVAL_TTL_MS", 45000, 5000, 120000)
+        verify_ms = _parse_int_env(
+            "YASHNA_WHATSAPP_VERIFY_TIMEOUT_MS", 5000, 1000, 15000
+        )
+        bg = os.getenv("YASHNA_WHATSAPP_BACKGROUND", "true").strip().lower() in {
+            "true",
+            "1",
+            "yes",
+        }
+        return cls(
+            enabled=enabled,
+            allow_local_fixture=allow_fixture,
+            max_message_chars=max_chars,
+            approval_ttl_ms=ttl_ms,
+            send_verify_timeout_ms=verify_ms,
+            default_background=bg,
+        )

@@ -88,6 +88,7 @@ def validate_navigation_http_url(raw: Any) -> str:
 class EffectClass(StrEnum):
     READ_ONLY = "read_only"
     USER_ACTION = "user_action"
+    EXTERNAL_MESSAGE = "external_message"
     WRITE = "write"
 
 
@@ -362,6 +363,64 @@ class ActionProposal(BaseModel):
     created_at: str
     expires_at: str
     single_use: Literal[True] = True
+    status: Literal["pending", "approved", "rejected", "expired", "consumed"] = (
+        "pending"
+    )
+
+
+MessageDispatchStage = Literal[
+    "PREPARED",
+    "AWAITING_APPROVAL",
+    "AUTHORIZED",
+    "DISPATCHING",
+    "VERIFYING",
+    "SENT",
+    "REJECTED",
+    "CANCELLED",
+    "FAILED",
+    "UNCERTAIN",
+]
+
+
+class MessagingIntent(BaseModel):
+    """Typed external messaging intent extracted without rewriting user message wording."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    application: Literal["whatsapp"] = "whatsapp"
+    recipient: str = Field(default="", max_length=160)
+    message_text: str = Field(default="", max_length=500)
+    command_id: str = Field(min_length=1, max_length=128)
+    authorized_session_id: str = Field(default="", max_length=128)
+    execution_mode: Literal["foreground", "background"] = "background"
+    required_capabilities: list[str] = Field(default_factory=list, max_length=8)
+
+
+class MessageProposal(BaseModel):
+    """Immutable single-use authorization contract for an individual WhatsApp message."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    proposal_id: str = Field(default_factory=lambda: str(uuid4()))
+    command_id: str = Field(min_length=1, max_length=128)
+    session_id: str = Field(min_length=8, max_length=128)
+    authorized_tab_id: str = Field(min_length=1, max_length=128)
+    origin: str = Field(min_length=8, max_length=256)
+    environment_mode: Literal["live_whatsapp", "local_acceptance_fixture"] = (
+        "live_whatsapp"
+    )
+    verified_recipient_name: str = Field(min_length=1, max_length=160)
+    verified_chat_id: str = Field(min_length=1, max_length=160)
+    recipient_kind: Literal["individual"] = "individual"
+    exact_message_text: str = Field(min_length=1, max_length=500)
+    replace_draft: bool = False
+    document_revision: int = Field(ge=0)
+    conversation_revision: str = Field(min_length=1, max_length=128)
+    emergency_generation: int = Field(default=0, ge=0)
+    created_at: str
+    expires_at: str
+    single_use: Literal[True] = True
+    binding_digest: str = Field(min_length=32, max_length=128)
     status: Literal["pending", "approved", "rejected", "expired", "consumed"] = (
         "pending"
     )
@@ -775,6 +834,158 @@ class ActionVerificationReport(BaseModel):
     verify_latency_ms: int = Field(default=0, ge=0)
 
 
+class WhatsAppCandidate(BaseModel):
+    """Bounded visible WhatsApp chat search candidate (never harvests address book)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    chat_id: str = Field(min_length=1, max_length=160)
+    display_name: str = Field(min_length=1, max_length=160)
+    recipient_kind: Literal["individual", "group", "broadcast"] = "individual"
+    match_type: Literal["exact", "normalized", "partial"] = "partial"
+    selected: bool = False
+
+    @field_validator("display_name", mode="before")
+    @classmethod
+    def _clean_disp(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+
+
+class WhatsAppSessionOutput(BaseModel):
+    """Validated session-readiness output for WhatsApp Web or test fixture."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tab_id: str = Field(min_length=1, max_length=128)
+    sanitized_url: str = Field(default="", max_length=512)
+    origin: str = Field(default="", max_length=256)
+    environment_mode: Literal["live_whatsapp", "local_acceptance_fixture"] = (
+        "live_whatsapp"
+    )
+    adapter_version: str = Field(default="1.0.0", max_length=32)
+    page_state: Literal[
+        "ready",
+        "qr_login_required",
+        "expired",
+        "security_challenge",
+        "layout_changed",
+        "not_whatsapp",
+    ]
+    login_state: Literal[
+        "authenticated",
+        "logged_out",
+        "expired",
+        "challenge_required",
+        "unknown",
+    ]
+    active_chat_id: str = Field(default="", max_length=160)
+    active_recipient_name: str = Field(default="", max_length=160)
+    active_recipient_kind: Literal["individual", "group", "none"] = "none"
+    has_unsent_draft: bool = False
+    draft_char_count: int = Field(default=0, ge=0)
+    document_revision: int = Field(default=0, ge=0)
+    conversation_revision: str = Field(default="", max_length=128)
+    pre_dispatch_out_count: int = Field(default=0, ge=0)
+    blocked_reason: str | None = Field(default=None, max_length=256)
+    untrusted: Literal[True] = True
+    source: Literal["normal_browser_tab"] = "normal_browser_tab"
+
+    @field_validator("active_recipient_name", mode="before")
+    @classmethod
+    def _clean_active_name(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+
+    @field_validator("sanitized_url", mode="before")
+    @classmethod
+    def _clean_wa_url(cls, value: Any) -> str:
+        return sanitize_http_url(
+            value if isinstance(value, str) else "", allow_blank=True
+        )
+
+
+class WhatsAppRecipientResolveOutput(BaseModel):
+    """Validated recipient disambiguation and active-chat preflight output."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tab_id: str = Field(min_length=1, max_length=128)
+    sanitized_url: str = Field(default="", max_length=512)
+    origin: str = Field(default="", max_length=256)
+    environment_mode: Literal["live_whatsapp", "local_acceptance_fixture"] = (
+        "live_whatsapp"
+    )
+    query: str = Field(default="", max_length=160)
+    page_state: str = Field(default="ready", max_length=64)
+    resolution_status: Literal[
+        "matched",
+        "ambiguous",
+        "not_found",
+        "group_only",
+        "draft_conflict",
+        "logged_out",
+        "expired",
+        "layout_changed",
+        "unsupported",
+    ]
+    verified_chat_id: str = Field(default="", max_length=160)
+    verified_recipient_name: str = Field(default="", max_length=160)
+    recipient_kind: Literal["individual", "group", "none"] = "none"
+    candidates: list[WhatsAppCandidate] = Field(default_factory=list, max_length=10)
+    has_unsent_draft: bool = False
+    draft_char_count: int = Field(default=0, ge=0)
+    document_revision: int = Field(default=0, ge=0)
+    conversation_revision: str = Field(default="", max_length=128)
+    pre_dispatch_out_count: int = Field(default=0, ge=0)
+    last_outgoing_signature: str = Field(default="", max_length=128)
+    reason: str = Field(default="", max_length=256)
+    untrusted: Literal[True] = True
+    source: Literal["normal_browser_tab"] = "normal_browser_tab"
+
+    @field_validator("verified_recipient_name", "query", mode="before")
+    @classmethod
+    def _clean_rec(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+
+
+class WhatsAppMessageSendOutput(BaseModel):
+    """Minimal, privacy-safe verified result of dispatching one WhatsApp message."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tab_id: str = Field(min_length=1, max_length=128)
+    origin: str = Field(default="", max_length=256)
+    environment_mode: Literal["live_whatsapp", "local_acceptance_fixture"] = (
+        "live_whatsapp"
+    )
+    verified_chat_id: str = Field(min_length=1, max_length=160)
+    verified_recipient_name: str = Field(min_length=1, max_length=160)
+    recipient_kind: Literal["individual"] = "individual"
+    exact_message_length: int = Field(ge=1, le=500)
+    dispatch_stage: MessageDispatchStage
+    message_prepared: bool
+    message_submitted: bool
+    message_observed: bool
+    delivery_status: Literal[
+        "not_exposed",
+        "sent_single_check",
+        "delivered_double_check",
+        "read_blue_check",
+        "uncertain",
+    ] = "not_exposed"
+    verified: bool
+    uncertain: bool = False
+    document_revision: int = Field(default=0, ge=0)
+    conversation_revision: str = Field(default="", max_length=128)
+    observed_detail: str = Field(default="", max_length=256)
+    untrusted: Literal[True] = True
+    source: Literal["normal_browser_tab"] = "normal_browser_tab"
+
+    @field_validator("verified_recipient_name", mode="before")
+    @classmethod
+    def _clean_sent_name(cls, value: Any) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+
+
 class PageActionOutput(BaseModel):
     """Validated verified outcome for controlled webpage DOM/UI interactions."""
 
@@ -968,6 +1179,9 @@ class CommandResult(BaseModel):
     plan: ExecutionPlan | None = None
     steps: list[PlanStepResult] = Field(default_factory=list)
     proposal: ActionProposal | None = None
+    message_proposal: MessageProposal | None = None
+    dispatch_stage: MessageDispatchStage | None = None
+    messaging_intent: MessagingIntent | None = None
     output: dict[str, Any] | None = None
     error: CommandError | None = None
     clarification: str | None = None

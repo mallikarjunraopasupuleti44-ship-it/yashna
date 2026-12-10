@@ -12,6 +12,100 @@ export interface VerifiedNavigationResult {
   errorMessage?: string;
 }
 
+export interface WhatsAppSessionStatusResult<TSession = Session> {
+  session: TSession;
+  ok: boolean;
+  origin: string;
+  sanitizedUrl: string;
+  title: string;
+  docRevision: number;
+  environmentMode: "live_whatsapp" | "local_acceptance_fixture";
+  pageState:
+    | "ready"
+    | "qr_login_required"
+    | "expired"
+    | "layout_changed"
+    | "not_whatsapp";
+  loginState: "authenticated" | "logged_out" | "expired" | "unknown";
+  activeChatId: string;
+  activeChatName: string;
+  activeRecipientKind: "individual" | "group" | "broadcast" | "unknown";
+  hasUnsentDraft: boolean;
+  draftCharCount: number;
+  preDispatchOutCount: number;
+  conversationRevision: string;
+  observedDetail: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface WhatsAppCandidateRow {
+  chat_id: string;
+  display_name: string;
+  recipient_kind: "individual" | "group" | "broadcast";
+}
+
+export interface WhatsAppResolveRecipientResult<TSession = Session> {
+  session: TSession;
+  ok: boolean;
+  origin: string;
+  sanitizedUrl: string;
+  title: string;
+  docRevision: number;
+  pageState:
+    | "ready"
+    | "qr_login_required"
+    | "expired"
+    | "layout_changed"
+    | "not_whatsapp";
+  candidates: WhatsAppCandidateRow[];
+  activeChatId: string;
+  activeChatName: string;
+  activeRecipientKind: "individual" | "group" | "broadcast" | "unknown";
+  hasUnsentDraft: boolean;
+  draftCharCount: number;
+  preDispatchOutCount: number;
+  lastOutgoingSignature: string;
+  conversationRevision: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface WhatsAppSendRequest {
+  verifiedChatId: string;
+  verifiedRecipientName: string;
+  exactMessageText: string;
+  replaceDraft: boolean;
+  expectedOrigin: string;
+  expectedDocRevision: number;
+  expectedConversationRevision: string;
+  verifyTimeoutMs?: number;
+}
+
+export interface WhatsAppSendResult<TSession = Session> {
+  session: TSession;
+  ok: boolean;
+  uncertain?: boolean;
+  origin: string;
+  docRevision: number;
+  verifiedChatId: string;
+  verifiedRecipientName: string;
+  conversationRevision: string;
+  messagePrepared: boolean;
+  messageSubmitted: boolean;
+  messageObserved: boolean;
+  verified: boolean;
+  deliveryStatus:
+    | "not_exposed"
+    | "sent_single_check"
+    | "delivered_double_check"
+    | "read_blue_check"
+    | "uncertain";
+  observedDetail: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
 export interface RawInspectedElement {
   refKey: string;
   role:
@@ -95,6 +189,100 @@ export interface DomWaitResult {
   matchedRefKey?: string;
   matchedRole?: string;
   matchedLabel?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface WhatsAppSessionStatusResult<TSession = Session> {
+  session: TSession;
+  ok: boolean;
+  origin: string;
+  sanitizedUrl: string;
+  title: string;
+  docRevision: number;
+  environmentMode: "live_whatsapp" | "local_acceptance_fixture";
+  pageState:
+    | "ready"
+    | "qr_login_required"
+    | "expired"
+    | "layout_changed"
+    | "not_whatsapp";
+  loginState: "authenticated" | "logged_out" | "expired" | "unknown";
+  activeChatId: string;
+  activeChatName: string;
+  activeRecipientKind: "individual" | "group" | "broadcast" | "unknown";
+  hasUnsentDraft: boolean;
+  draftCharCount: number;
+  preDispatchOutCount: number;
+  conversationRevision: string;
+  observedDetail: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface WhatsAppCandidateRow {
+  chat_id: string;
+  display_name: string;
+  recipient_kind: "individual" | "group" | "broadcast";
+}
+
+export interface WhatsAppResolveRecipientResult<TSession = Session> {
+  session: TSession;
+  ok: boolean;
+  origin: string;
+  sanitizedUrl: string;
+  title: string;
+  docRevision: number;
+  pageState:
+    | "ready"
+    | "qr_login_required"
+    | "expired"
+    | "layout_changed"
+    | "not_whatsapp";
+  candidates: WhatsAppCandidateRow[];
+  activeChatId: string;
+  activeChatName: string;
+  activeRecipientKind: "individual" | "group" | "broadcast" | "unknown";
+  hasUnsentDraft: boolean;
+  draftCharCount: number;
+  preDispatchOutCount: number;
+  lastOutgoingSignature: string;
+  conversationRevision: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface WhatsAppSendRequest {
+  verifiedChatId: string;
+  verifiedRecipientName: string;
+  exactMessageText: string;
+  replaceDraft: boolean;
+  expectedOrigin: string;
+  expectedDocRevision: number;
+  expectedConversationRevision: string;
+  verifyTimeoutMs?: number;
+}
+
+export interface WhatsAppSendResult<TSession = Session> {
+  session: TSession;
+  ok: boolean;
+  uncertain?: boolean;
+  origin: string;
+  docRevision: number;
+  verifiedChatId: string;
+  verifiedRecipientName: string;
+  conversationRevision: string;
+  messagePrepared: boolean;
+  messageSubmitted: boolean;
+  messageObserved: boolean;
+  verified: boolean;
+  deliveryStatus:
+    | "not_exposed"
+    | "sent_single_check"
+    | "delivered_double_check"
+    | "read_blue_check"
+    | "uncertain";
+  observedDetail: string;
   errorCode?: string;
   errorMessage?: string;
 }
@@ -1658,6 +1846,1048 @@ export function createGuest(
       onRestrictedNavigation = undefined;
       if (!win.isDestroyed()) win.contentView.removeChildView(view);
       if (!page.isDestroyed()) page.close({ waitForBeforeUnload: false });
+    },
+    async whatsappSessionStatus(
+      expectedSession: Session,
+    ): Promise<WhatsAppSessionStatusResult> {
+      assertAuthorized(expectedSession);
+      await ensureViewportLayout();
+      const rawUrl = page.getURL();
+      const title = page.getTitle();
+      if (!rawUrl || rawUrl === "about:blank") {
+        return {
+          session: page.session,
+          ok: true,
+          origin: "",
+          sanitizedUrl: "",
+          title,
+          docRevision,
+          environmentMode: "live_whatsapp",
+          pageState: "not_whatsapp",
+          loginState: "unknown",
+          activeChatId: "",
+          activeChatName: "",
+          activeRecipientKind: "unknown",
+          hasUnsentDraft: false,
+          draftCharCount: 0,
+          preDispatchOutCount: 0,
+          conversationRevision: "",
+          observedDetail: "Tab is blank.",
+        };
+      }
+      const parsed = new URL(rawUrl);
+      const origin = parsed.origin;
+      const sanitizedUrl = parsed.origin + (parsed.pathname || "/");
+      const raw = (await page.executeJavaScriptInIsolatedWorld(
+        YASHNA_ISOLATED_WORLD_ID,
+        [
+          {
+            code: `(() => {
+              const titleText = (document.title || "").trim();
+              const isFixture = document.documentElement?.dataset?.yashnaWhatsappFixture === "true" ||
+                (location.hostname === "127.0.0.1" || location.hostname === "localhost") && /whatsapp/i.test(titleText);
+              const isLiveWa = location.origin === "https://web.whatsapp.com";
+              if (!isLiveWa && !isFixture) {
+                return { pageState: "not_whatsapp", loginState: "unknown", observedDetail: "Not an authorized WhatsApp Web origin." };
+              }
+              const envMode = isLiveWa ? "live_whatsapp" : "local_acceptance_fixture";
+              const bodyTxt = (document.body?.innerText || "").slice(0, 4000);
+              const explicitState = document.querySelector("[data-wa-state]")?.getAttribute("data-wa-state") || "";
+              const layoutEl = document.querySelector('[data-wa-layout="changed"], [data-wa-state="layout_changed"]');
+              if (explicitState === "layout_changed" || layoutEl || /layout_changed|whatsapp_layout_v2/i.test(bodyTxt)) {
+                return { envMode, pageState: "layout_changed", loginState: "unknown", observedDetail: "WhatsApp Web layout changed; expected controls missing." };
+              }
+              if (isLiveWa && /(?:whatsapp works with google chrome|update (?:google )?chrome|browser is not supported)/i.test(bodyTxt)) {
+                return { envMode, pageState: "layout_changed", loginState: "unknown", observedDetail: "WhatsApp Web rejected the embedded Electron browser user agent ('WhatsApp works with Google Chrome 100+')." };
+              }
+              const expiredBanner = document.querySelector('[data-wa-state="expired"]');
+              if (
+                explicitState === "expired" ||
+                expiredBanner ||
+                /(?:session expired|logged out|phone not connected|computer not connected|whatsapp is open in another window|use here)/i.test(bodyTxt)
+              ) {
+                return { envMode, pageState: "expired", loginState: "expired", observedDetail: "WhatsApp Web session expired or opened elsewhere." };
+              }
+              const qrEl = document.querySelector('[data-wa-state="qr"], canvas[aria-label*="QR" i], [data-testid="qrcode"], [data-ref]');
+              if (
+                explicitState === "qr" ||
+                (qrEl && /(?:scan|qr|link with phone|steps to log in)/i.test(bodyTxt))
+              ) {
+                return { envMode, pageState: "qr_login_required", loginState: "logged_out", observedDetail: "WhatsApp Web requires QR or phone login." };
+              }
+              const searchEl = document.querySelector(
+                '[data-testid="chat-list-search"], #wa-search-input, [role="textbox"][aria-label*="Search" i], [role="searchbox"], [contenteditable="true"][data-tab="3"]',
+              );
+              if (!searchEl) {
+                return { envMode, pageState: "layout_changed", loginState: "unknown", observedDetail: "WhatsApp Web chat search control not found." };
+              }
+              const mainEl = document.querySelector("#main") || document;
+              const headerEl = mainEl.querySelector('header, [data-testid="conversation-header"]');
+              const activeChatEl = mainEl.querySelector("[data-active-chat-id]") || document.querySelector("[data-active-chat-id]");
+              const activeChatId = (
+                activeChatEl?.getAttribute("data-active-chat-id") ||
+                headerEl?.getAttribute("data-chat-id") ||
+                ""
+              ).trim();
+              const titleNode = headerEl?.querySelector("[data-chat-title], span[dir='auto'], span[title]") || headerEl;
+              const activeChatName = (
+                headerEl?.getAttribute("data-chat-name") ||
+                titleNode?.getAttribute?.("title") ||
+                (titleNode?.textContent || "")
+              ).replace(/\\s+/g, " ").trim().slice(0, 120);
+              const kindAttr = (
+                headerEl?.getAttribute("data-recipient-kind") ||
+                activeChatEl?.getAttribute("data-recipient-kind") ||
+                ""
+              ).toLowerCase();
+              const headerFull = ((headerEl?.textContent || "") + " " + (headerEl?.getAttribute("aria-label") || "")).toLowerCase();
+              const activeRecipientKind = kindAttr === "group" || kindAttr === "broadcast" || /\\bgroup\\b|@\\s*group|\\bparticipants\\b|\\bmembers\\b/i.test(headerFull)
+                ? (kindAttr === "broadcast" ? "broadcast" : "group")
+                : (activeChatName ? "individual" : "unknown");
+              const comp = mainEl.querySelector('#wa-composer, [data-testid="conversation-compose-box-input"], footer [contenteditable="true"]');
+              const compText = comp ? (comp.tagName === "TEXTAREA" || comp.tagName === "INPUT" ? String(comp.value || "") : String(comp.innerText || comp.textContent || "")).trim() : "";
+              const outNodes = Array.from(mainEl.querySelectorAll('.message-out, [data-message-direction="out"]'));
+              const outCount = outNodes.length;
+              const revAttr = activeChatEl?.getAttribute("data-conversation-revision") || headerEl?.getAttribute("data-conversation-revision") || "";
+              return {
+                envMode,
+                pageState: "ready",
+                loginState: "authenticated",
+                activeChatId: activeChatId || (activeChatName ? "header:" + activeChatName : ""),
+                activeChatName,
+                activeRecipientKind,
+                hasUnsentDraft: compText.length > 0,
+                draftCharCount: compText.length,
+                preDispatchOutCount: outCount,
+                revAttr,
+                observedDetail: activeChatName ? "WhatsApp Web ready (" + activeChatName + ")." : "WhatsApp Web ready.",
+              };
+            })()`,
+          },
+        ],
+      )) as Record<string, unknown>;
+      assertAuthorized(expectedSession);
+      const chatId = String(raw?.activeChatId || "");
+      const outCount = Number(raw?.preDispatchOutCount || 0);
+      const revAttr = String(raw?.revAttr || "");
+      return {
+        session: page.session,
+        ok: true,
+        origin,
+        sanitizedUrl,
+        title,
+        docRevision,
+        environmentMode:
+          raw?.envMode === "live_whatsapp"
+            ? "live_whatsapp"
+            : "local_acceptance_fixture",
+        pageState:
+          (raw?.pageState as WhatsAppSessionStatusResult["pageState"]) ||
+          "not_whatsapp",
+        loginState:
+          (raw?.loginState as WhatsAppSessionStatusResult["loginState"]) ||
+          "unknown",
+        activeChatId: chatId,
+        activeChatName: String(raw?.activeChatName || ""),
+        activeRecipientKind:
+          (raw?.activeRecipientKind as WhatsAppSessionStatusResult["activeRecipientKind"]) ||
+          "unknown",
+        hasUnsentDraft: Boolean(raw?.hasUnsentDraft),
+        draftCharCount: Number(raw?.draftCharCount || 0),
+        preDispatchOutCount: outCount,
+        conversationRevision:
+          revAttr || `${docRevision}:${chatId}:out:${outCount}`,
+        observedDetail: String(
+          raw?.observedDetail || "Checked WhatsApp status.",
+        ),
+      };
+    },
+    async whatsappResolveRecipient(
+      expectedSession: Session,
+      req: { recipientQuery: string; selectedChatId?: string },
+    ): Promise<WhatsAppResolveRecipientResult> {
+      assertAuthorized(expectedSession);
+      await ensureViewportLayout();
+      const rawUrl = page.getURL();
+      const title = page.getTitle();
+      if (!rawUrl || rawUrl === "about:blank") {
+        return {
+          session: page.session,
+          ok: false,
+          origin: "",
+          sanitizedUrl: "",
+          title,
+          docRevision,
+          pageState: "not_whatsapp",
+          candidates: [],
+          activeChatId: "",
+          activeChatName: "",
+          activeRecipientKind: "unknown",
+          hasUnsentDraft: false,
+          draftCharCount: 0,
+          preDispatchOutCount: 0,
+          lastOutgoingSignature: "",
+          conversationRevision: "",
+          errorCode: "ORIGIN_MISMATCH",
+          errorMessage: "Tab is blank.",
+        };
+      }
+      const parsed = new URL(rawUrl);
+      const origin = parsed.origin;
+      const sanitizedUrl = parsed.origin + (parsed.pathname || "/");
+      const q = String(req.recipientQuery || "").trim();
+      if (!q && !req.selectedChatId) {
+        return {
+          session: page.session,
+          ok: false,
+          origin,
+          sanitizedUrl,
+          title,
+          docRevision,
+          pageState: "ready",
+          candidates: [],
+          activeChatId: "",
+          activeChatName: "",
+          activeRecipientKind: "unknown",
+          hasUnsentDraft: false,
+          draftCharCount: 0,
+          preDispatchOutCount: 0,
+          lastOutgoingSignature: "",
+          conversationRevision: "",
+          errorCode: "INVALID_RECIPIENT_QUERY",
+          errorMessage: "Recipient query cannot be empty.",
+        };
+      }
+
+      const normJs = `
+        const normTxt = (s) => String(s || "").replace(/[^\\w\\s]/g, " ").replace(/\\s+/g, " ").trim().toLowerCase();
+        const findSearchBox = () => document.querySelector(
+          '[data-testid="chat-list-search"], #wa-search-input, [role="textbox"][aria-label*="Search" i], [role="searchbox"], [contenteditable="true"][data-tab="3"]',
+        );
+        const setBoxValue = (el, val) => {
+          if (!el) return;
+          el.focus({ preventScroll: true });
+          if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+            const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter) setter.call(el, val);
+            else el.value = val;
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+          } else {
+            el.textContent = val;
+            el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: val }));
+          }
+        };
+        const collectRows = (queryText) => {
+          const ql = normTxt(queryText);
+          const rows = Array.from(document.querySelectorAll('#pane-side [role="listitem"], #pane-side [role="row"], [data-testid="cell-frame-container"], [data-wa-contact-list] [data-chat-id]'));
+          const out = [];
+          const seen = new Set();
+          for (const row of rows) {
+            const st = getComputedStyle(row);
+            if (st.display === "none" || st.visibility === "hidden" || row.hasAttribute("hidden")) continue;
+            const cid = (row.getAttribute("data-chat-id") || row.querySelector("[data-chat-id]")?.getAttribute("data-chat-id") || "").trim();
+            const titleEl = row.querySelector('[data-contact-name], [data-testid="cell-frame-title"] span[title], [data-testid="cell-frame-title"], span[title], span[dir="auto"]');
+            const rawName = (row.getAttribute("data-display-name") || titleEl?.getAttribute?.("title") || titleEl?.textContent || "").replace(/\\s+/g, " ").trim();
+            if (!rawName) continue;
+            const nl = normTxt(rawName);
+            if (ql && !nl.includes(ql) && !ql.includes(nl)) continue;
+            const stableId = cid || ("chat:" + nl);
+            if (seen.has(stableId)) continue;
+            seen.add(stableId);
+            const rawKind = (row.getAttribute("data-recipient-kind") || "").toLowerCase();
+            const isGrp = rawKind === "group" || Boolean(row.querySelector('[data-icon*="group" i], [data-testid*="group" i]')) || /\\bgroup\\b/i.test(rawName);
+            const kind = rawKind === "broadcast" ? "broadcast" : (isGrp ? "group" : "individual");
+            out.push({ chat_id: stableId, display_name: rawName.slice(0, 140), recipient_kind: kind, _row: row });
+            if (out.length >= 10) break;
+          }
+          return out;
+        };
+        const readActiveThread = () => {
+          const mainEl = document.querySelector("#main") || document;
+          const headerEl = mainEl.querySelector('header, [data-testid="conversation-header"]');
+          const activeChatEl = mainEl.querySelector("[data-active-chat-id]") || document.querySelector("[data-active-chat-id]");
+          const activeChatId = (
+            activeChatEl?.getAttribute("data-active-chat-id") ||
+            headerEl?.getAttribute("data-chat-id") ||
+            ""
+          ).trim();
+          const titleNode = headerEl?.querySelector("[data-chat-title], span[dir='auto'], span[title]") || headerEl;
+          const activeChatName = (
+            headerEl?.getAttribute("data-chat-name") ||
+            titleNode?.getAttribute?.("title") ||
+            (titleNode?.textContent || "")
+          ).replace(/\\s+/g, " ").trim().slice(0, 120);
+          const kindAttr = (headerEl?.getAttribute("data-recipient-kind") || activeChatEl?.getAttribute("data-recipient-kind") || "").toLowerCase();
+          const headerFull = ((headerEl?.textContent || "") + " " + (headerEl?.getAttribute("aria-label") || "")).toLowerCase();
+          const activeRecipientKind = kindAttr === "group" || kindAttr === "broadcast" || /\\bgroup\\b|@\\s*group|\\bparticipants\\b|\\bmembers\\b/i.test(headerFull)
+            ? (kindAttr === "broadcast" ? "broadcast" : "group")
+            : (activeChatName ? "individual" : "unknown");
+          const comp = mainEl.querySelector('#wa-composer, [data-testid="conversation-compose-box-input"], footer [contenteditable="true"]');
+          const compText = comp ? (comp.tagName === "TEXTAREA" || comp.tagName === "INPUT" ? String(comp.value || "") : String(comp.innerText || comp.textContent || "")).trim() : "";
+          const outNodes = Array.from(mainEl.querySelectorAll('.message-out, [data-message-direction="out"]'));
+          const lastOut = outNodes.length ? outNodes[outNodes.length - 1] : null;
+          const lastOutId = lastOut ? String(lastOut.getAttribute("data-id") || outNodes.length) : "";
+          const revAttr = activeChatEl?.getAttribute("data-conversation-revision") || headerEl?.getAttribute("data-conversation-revision") || "";
+          return {
+            activeChatId: activeChatId || (activeChatName ? "chat:" + normTxt(activeChatName) : ""),
+            activeChatName,
+            activeRecipientKind,
+            hasUnsentDraft: compText.length > 0,
+            draftCharCount: compText.length,
+            preDispatchOutCount: outNodes.length,
+            lastOutgoingSignature: lastOutId,
+            revAttr,
+          };
+        };
+      `;
+
+      const step1 = (await page.executeJavaScriptInIsolatedWorld(
+        YASHNA_ISOLATED_WORLD_ID,
+        [
+          {
+            code: `(() => {
+              ${normJs}
+              const titleText = (document.title || "").trim();
+              const isFixture = document.documentElement?.dataset?.yashnaWhatsappFixture === "true" ||
+                (location.hostname === "127.0.0.1" || location.hostname === "localhost") && /whatsapp/i.test(titleText);
+              const isLiveWa = location.origin === "https://web.whatsapp.com";
+              if (!isLiveWa && !isFixture) return { pageState: "not_whatsapp" };
+              const bodyTxt = (document.body?.innerText || "").slice(0, 4000);
+              const explicitState = document.querySelector("[data-wa-state]")?.getAttribute("data-wa-state") || "";
+              if (explicitState === "layout_changed" || /layout_changed|whatsapp_layout_v2/i.test(bodyTxt)) return { pageState: "layout_changed" };
+              if (explicitState === "expired" || /(?:session expired|logged out|phone not connected|whatsapp is open in another window)/i.test(bodyTxt)) return { pageState: "expired" };
+              if (explicitState === "qr" || (document.querySelector('[data-wa-state="qr"], canvas[aria-label*="QR" i], [data-testid="qrcode"]') && /(?:scan|qr|link with phone)/i.test(bodyTxt))) return { pageState: "qr_login_required" };
+              const box = findSearchBox();
+              if (!box) return { pageState: "layout_changed" };
+
+              const selId = ${JSON.stringify(req.selectedChatId || "")};
+              const cur = readActiveThread();
+              if (selId && cur.activeChatId === selId && cur.activeRecipientKind === "individual") {
+                return {
+                  pageState: "ready",
+                  fastMatch: true,
+                  candidates: [{ chat_id: cur.activeChatId, display_name: cur.activeChatName, recipient_kind: cur.activeRecipientKind }],
+                  thread: cur,
+                };
+              }
+              setBoxValue(box, ${JSON.stringify(q)});
+              return { pageState: "ready", fastMatch: false };
+            })()`,
+          },
+        ],
+      )) as Record<string, unknown>;
+      assertAuthorized(expectedSession);
+      const pState = String(
+        step1?.pageState || "not_whatsapp",
+      ) as WhatsAppResolveRecipientResult["pageState"];
+      if (pState !== "ready") {
+        return {
+          session: page.session,
+          ok: true,
+          origin,
+          sanitizedUrl,
+          title,
+          docRevision,
+          pageState: pState,
+          candidates: [],
+          activeChatId: "",
+          activeChatName: "",
+          activeRecipientKind: "unknown",
+          hasUnsentDraft: false,
+          draftCharCount: 0,
+          preDispatchOutCount: 0,
+          lastOutgoingSignature: "",
+          conversationRevision: "",
+        };
+      }
+
+      if (
+        step1?.fastMatch &&
+        step1.thread &&
+        typeof step1.thread === "object"
+      ) {
+        const t = step1.thread as Record<string, unknown>;
+        const cid = String(t.activeChatId || "");
+        const outCount = Number(t.preDispatchOutCount || 0);
+        const revAttr = String(t.revAttr || "");
+        return {
+          session: page.session,
+          ok: true,
+          origin,
+          sanitizedUrl,
+          title,
+          docRevision,
+          pageState: "ready",
+          candidates: (step1.candidates as WhatsAppCandidateRow[]) || [],
+          activeChatId: cid,
+          activeChatName: String(t.activeChatName || ""),
+          activeRecipientKind:
+            (t.activeRecipientKind as WhatsAppResolveRecipientResult["activeRecipientKind"]) ||
+            "individual",
+          hasUnsentDraft: Boolean(t.hasUnsentDraft),
+          draftCharCount: Number(t.draftCharCount || 0),
+          preDispatchOutCount: outCount,
+          lastOutgoingSignature: String(t.lastOutgoingSignature || ""),
+          conversationRevision:
+            revAttr || `${docRevision}:${cid}:out:${outCount}`,
+        };
+      }
+
+      await new Promise((r) => setTimeout(r, 150));
+
+      const step2 = (await page.executeJavaScriptInIsolatedWorld(
+        YASHNA_ISOLATED_WORLD_ID,
+        [
+          {
+            code: `(() => {
+              ${normJs}
+              const qStr = ${JSON.stringify(q)};
+              const selId = ${JSON.stringify(req.selectedChatId || "")};
+              const matches = collectRows(selId ? "" : qStr);
+              const candidates = matches.map(({ chat_id, display_name, recipient_kind }) => ({ chat_id, display_name, recipient_kind }));
+              let targetRow = null;
+              if (selId) {
+                const hit = matches.find((m) => m.chat_id === selId);
+                if (hit && hit.recipient_kind === "individual") targetRow = hit;
+              } else {
+                const inds = matches.filter((m) => m.recipient_kind === "individual");
+                const ql = normTxt(qStr);
+                const exact = inds.filter((m) => normTxt(m.display_name) === ql);
+                if (exact.length === 1 && inds.length === 1) targetRow = exact[0];
+              }
+              if (targetRow && targetRow._row) {
+                targetRow._row.click();
+              }
+              const box = findSearchBox();
+              if (box) setBoxValue(box, "");
+              return { candidates, clickedId: targetRow ? targetRow.chat_id : "" };
+            })()`,
+          },
+        ],
+      )) as { candidates?: WhatsAppCandidateRow[]; clickedId?: string };
+
+      if (step2?.clickedId) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+
+      const step3 = (await page.executeJavaScriptInIsolatedWorld(
+        YASHNA_ISOLATED_WORLD_ID,
+        [
+          {
+            code: `(() => {
+              ${normJs}
+              return readActiveThread();
+            })()`,
+          },
+        ],
+      )) as Record<string, unknown>;
+      assertAuthorized(expectedSession);
+      const cid = String(step3?.activeChatId || "");
+      const outCount = Number(step3?.preDispatchOutCount || 0);
+      const revAttr = String(step3?.revAttr || "");
+      return {
+        session: page.session,
+        ok: true,
+        origin,
+        sanitizedUrl,
+        title,
+        docRevision,
+        pageState: "ready",
+        candidates: Array.isArray(step2?.candidates) ? step2.candidates : [],
+        activeChatId: cid,
+        activeChatName: String(step3?.activeChatName || ""),
+        activeRecipientKind:
+          (step3?.activeRecipientKind as WhatsAppResolveRecipientResult["activeRecipientKind"]) ||
+          "unknown",
+        hasUnsentDraft: Boolean(step3?.hasUnsentDraft),
+        draftCharCount: Number(step3?.draftCharCount || 0),
+        preDispatchOutCount: outCount,
+        lastOutgoingSignature: String(step3?.lastOutgoingSignature || ""),
+        conversationRevision:
+          revAttr || `${docRevision}:${cid}:out:${outCount}`,
+      };
+    },
+    async whatsappSendMessage(
+      expectedSession: Session,
+      req: WhatsAppSendRequest,
+      signal?: AbortSignal,
+    ): Promise<WhatsAppSendResult> {
+      assertAuthorized(expectedSession);
+      await ensureViewportLayout();
+      const rawUrl = page.getURL();
+      const curOrigin =
+        rawUrl && rawUrl !== "about:blank" ? new URL(rawUrl).origin : "";
+      if (!rawUrl || curOrigin !== req.expectedOrigin) {
+        return {
+          session: page.session,
+          ok: false,
+          uncertain: false,
+          origin: curOrigin,
+          docRevision,
+          verifiedChatId: req.verifiedChatId,
+          verifiedRecipientName: req.verifiedRecipientName,
+          conversationRevision: req.expectedConversationRevision,
+          messagePrepared: false,
+          messageSubmitted: false,
+          messageObserved: false,
+          verified: false,
+          deliveryStatus: "not_exposed",
+          observedDetail: "Page origin changed before dispatch.",
+          errorCode: "APPROVAL_INVALIDATED",
+          errorMessage: "Page origin changed before message dispatch.",
+        };
+      }
+      if (docRevision !== req.expectedDocRevision) {
+        return {
+          session: page.session,
+          ok: false,
+          uncertain: false,
+          origin: curOrigin,
+          docRevision,
+          verifiedChatId: req.verifiedChatId,
+          verifiedRecipientName: req.verifiedRecipientName,
+          conversationRevision: req.expectedConversationRevision,
+          messagePrepared: false,
+          messageSubmitted: false,
+          messageObserved: false,
+          verified: false,
+          deliveryStatus: "not_exposed",
+          observedDetail: "Document reloaded before dispatch.",
+          errorCode: "APPROVAL_INVALIDATED",
+          errorMessage: "Tab document changed before message dispatch.",
+        };
+      }
+      if (signal?.aborted) {
+        return {
+          session: page.session,
+          ok: false,
+          uncertain: false,
+          origin: curOrigin,
+          docRevision,
+          verifiedChatId: req.verifiedChatId,
+          verifiedRecipientName: req.verifiedRecipientName,
+          conversationRevision: req.expectedConversationRevision,
+          messagePrepared: false,
+          messageSubmitted: false,
+          messageObserved: false,
+          verified: false,
+          deliveryStatus: "not_exposed",
+          observedDetail: "Cancelled before dispatch.",
+          errorCode: "CANCELLED",
+          errorMessage: "Message send cancelled before dispatch.",
+        };
+      }
+
+      const prepCode = `(() => {
+        const expectedChat = ${JSON.stringify(req.verifiedChatId)};
+        const expectedConvRev = ${JSON.stringify(req.expectedConversationRevision)};
+        const expectedDocRev = ${JSON.stringify(req.expectedDocRevision)};
+        const replaceDraft = ${JSON.stringify(req.replaceDraft)};
+        const bodyTxt = (document.body?.innerText || "").slice(0, 4000);
+        const explicitState = document.querySelector("[data-wa-state]")?.getAttribute("data-wa-state") || "";
+        if (explicitState === "layout_changed" || /layout_changed|whatsapp_layout_v2/i.test(bodyTxt)) {
+          return { ok: false, errorCode: "WHATSAPP_LAYOUT_CHANGED", errorMessage: "WhatsApp Web layout changed before sending." };
+        }
+        if (explicitState === "expired" || /(?:session expired|logged out|phone not connected|whatsapp is open in another window)/i.test(bodyTxt)) {
+          return { ok: false, errorCode: "WHATSAPP_SESSION_EXPIRED", errorMessage: "WhatsApp session expired before sending." };
+        }
+        if (explicitState === "qr" || (document.querySelector('[data-wa-state="qr"], canvas[aria-label*="QR" i], [data-testid="qrcode"]') && /(?:scan|qr|link with phone)/i.test(bodyTxt))) {
+          return { ok: false, errorCode: "WHATSAPP_NOT_LOGGED_IN", errorMessage: "WhatsApp is not logged in." };
+        }
+        const mainEl = document.querySelector("#main") || document;
+        const headerEl = mainEl.querySelector('header, [data-testid="conversation-header"]');
+        const activeChatEl = mainEl.querySelector("[data-active-chat-id]") || document.querySelector("[data-active-chat-id]");
+        const normTxt = (s) => String(s || "").replace(/[^\\w\\s]/g, " ").replace(/\\s+/g, " ").trim().toLowerCase();
+        const titleNode = headerEl?.querySelector("[data-chat-title], span[dir='auto'], span[title]") || headerEl;
+        const chatName = (headerEl?.getAttribute("data-chat-name") || titleNode?.getAttribute?.("title") || (titleNode?.textContent || "")).replace(/\\s+/g, " ").trim();
+        const cid = (activeChatEl?.getAttribute("data-active-chat-id") || headerEl?.getAttribute("data-chat-id") || (chatName ? "chat:" + normTxt(chatName) : "")).trim();
+        const kindAttr = (headerEl?.getAttribute("data-recipient-kind") || activeChatEl?.getAttribute("data-recipient-kind") || "").toLowerCase();
+        const headerFull = ((headerEl?.textContent || "") + " " + (headerEl?.getAttribute("aria-label") || "")).toLowerCase();
+        const kind = kindAttr === "group" || kindAttr === "broadcast" || /\\bgroup\\b|@\\s*group|\\bparticipants\\b|\\bmembers\\b/i.test(headerFull)
+          ? (kindAttr === "broadcast" ? "broadcast" : "group")
+          : (chatName ? "individual" : "unknown");
+        if (cid !== expectedChat) {
+          return { ok: false, errorCode: "CONVERSATION_CHANGED", errorMessage: "Selected conversation changed before dispatch." };
+        }
+        if (kind !== "individual") {
+          return { ok: false, errorCode: "WHATSAPP_GROUP_REJECTED", errorMessage: "Group conversations cannot receive automated messages." };
+        }
+        const outNodes = Array.from(mainEl.querySelectorAll('.message-out, [data-message-direction="out"]'));
+        const revAttr = activeChatEl?.getAttribute("data-conversation-revision") || headerEl?.getAttribute("data-conversation-revision") || "";
+        const convRev = revAttr || (expectedDocRev + ":" + cid + ":out:" + outNodes.length);
+        if (expectedConvRev && convRev !== expectedConvRev) {
+          return { ok: false, errorCode: "CONVERSATION_CHANGED", errorMessage: "Conversation state changed before dispatch." };
+        }
+        const comp = mainEl.querySelector('#wa-composer, [data-testid="conversation-compose-box-input"], footer [contenteditable="true"]');
+        if (!comp) {
+          return { ok: false, errorCode: "WHATSAPP_LAYOUT_CHANGED", errorMessage: "Message composer control is unavailable." };
+        }
+        const curDraft = (comp.tagName === "TEXTAREA" || comp.tagName === "INPUT" ? String(comp.value || "") : String(comp.innerText || comp.textContent || "")).trim();
+        if (curDraft.length > 0 && !replaceDraft) {
+          return { ok: false, errorCode: "DRAFT_CONFLICT", errorMessage: "Existing unsent draft blocks overwrite without permission." };
+        }
+        comp.focus({ preventScroll: true });
+        if (comp.tagName === "TEXTAREA" || comp.tagName === "INPUT") {
+          const proto = comp.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+          if (setter) setter.call(comp, "");
+          else comp.value = "";
+        } else {
+          comp.textContent = "";
+        }
+        comp.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+        const rect = comp.getBoundingClientRect();
+        return {
+          ok: true,
+          chatId: cid,
+          chatName,
+          convRev,
+          preOutCount: outNodes.length,
+          cx: Math.max(2, Math.round(rect.left + rect.width / 2)),
+          cy: Math.max(2, Math.round(rect.top + rect.height / 2)),
+        };
+      })()`;
+
+      const prep = (await page.executeJavaScriptInIsolatedWorld(
+        YASHNA_ISOLATED_WORLD_ID,
+        [{ code: prepCode }],
+      )) as {
+        ok: boolean;
+        errorCode?: string;
+        errorMessage?: string;
+        chatId?: string;
+        chatName?: string;
+        convRev?: string;
+        preOutCount?: number;
+        cx?: number;
+        cy?: number;
+      };
+      assertAuthorized(expectedSession);
+      if (!prep || !prep.ok) {
+        return {
+          session: page.session,
+          ok: false,
+          uncertain: false,
+          origin: curOrigin,
+          docRevision,
+          verifiedChatId: req.verifiedChatId,
+          verifiedRecipientName: req.verifiedRecipientName,
+          conversationRevision: req.expectedConversationRevision,
+          messagePrepared: false,
+          messageSubmitted: false,
+          messageObserved: false,
+          verified: false,
+          deliveryStatus: "not_exposed",
+          observedDetail:
+            prep?.errorMessage || "WhatsApp pre-send check failed.",
+          errorCode: prep?.errorCode || "APPROVAL_INVALIDATED",
+          errorMessage: prep?.errorMessage || "WhatsApp pre-send check failed.",
+        };
+      }
+
+      const preOutCount = Number(prep.preOutCount || 0);
+      const isBg = !foregroundVisible;
+      try {
+        if (isBg) {
+          await page.executeJavaScriptInIsolatedWorld(
+            YASHNA_ISOLATED_WORLD_ID,
+            [
+              {
+                code: `(() => {
+                  const mainEl = document.querySelector("#main") || document;
+                  const comp = mainEl.querySelector('#wa-composer, [data-testid="conversation-compose-box-input"], footer [contenteditable="true"]');
+                  if (!comp) return;
+                  const msg = ${JSON.stringify(req.exactMessageText)};
+                  comp.focus({ preventScroll: true });
+                  if (comp.tagName === "TEXTAREA" || comp.tagName === "INPUT") {
+                    const proto = comp.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+                    if (setter) setter.call(comp, msg);
+                    else comp.value = msg;
+                  } else {
+                    comp.textContent = msg;
+                  }
+                  comp.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: msg }));
+                })()`,
+              },
+            ],
+          );
+        } else {
+          page.focus();
+          const cx = Math.round(prep.cx ?? 10);
+          const cy = Math.round(prep.cy ?? 10);
+          page.sendInputEvent({ type: "mouseMove", x: cx, y: cy });
+          page.sendInputEvent({
+            type: "mouseDown",
+            x: cx,
+            y: cy,
+            button: "left",
+            clickCount: 1,
+          });
+          page.sendInputEvent({
+            type: "mouseUp",
+            x: cx,
+            y: cy,
+            button: "left",
+            clickCount: 1,
+          });
+          await page.executeJavaScriptInIsolatedWorld(
+            YASHNA_ISOLATED_WORLD_ID,
+            [
+              {
+                code: `(() => {
+                  const mainEl = document.querySelector("#main") || document;
+                  const comp = mainEl.querySelector('#wa-composer, [data-testid="conversation-compose-box-input"], footer [contenteditable="true"]');
+                  if (comp) comp.focus({ preventScroll: true });
+                })()`,
+              },
+            ],
+          );
+          await page.insertText(req.exactMessageText);
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      } catch {
+        return {
+          session: page.session,
+          ok: false,
+          uncertain: false,
+          origin: curOrigin,
+          docRevision,
+          verifiedChatId: req.verifiedChatId,
+          verifiedRecipientName: req.verifiedRecipientName,
+          conversationRevision:
+            prep.convRev || req.expectedConversationRevision,
+          messagePrepared: false,
+          messageSubmitted: false,
+          messageObserved: false,
+          verified: false,
+          deliveryStatus: "not_exposed",
+          observedDetail: "Failed to prepare exact message text in composer.",
+          errorCode: "MESSAGE_PREPARATION_FAILED",
+          errorMessage: "Could not enter approved message into composer.",
+        };
+      }
+
+      if (signal?.aborted) {
+        return {
+          session: page.session,
+          ok: false,
+          uncertain: false,
+          origin: curOrigin,
+          docRevision,
+          verifiedChatId: req.verifiedChatId,
+          verifiedRecipientName: req.verifiedRecipientName,
+          conversationRevision:
+            prep.convRev || req.expectedConversationRevision,
+          messagePrepared: false,
+          messageSubmitted: false,
+          messageObserved: false,
+          verified: false,
+          deliveryStatus: "not_exposed",
+          observedDetail: "Cancelled before clicking Send.",
+          errorCode: "CANCELLED",
+          errorMessage: "Message send cancelled before submission.",
+        };
+      }
+
+      const dispatchCheck = (await page.executeJavaScriptInIsolatedWorld(
+        YASHNA_ISOLATED_WORLD_ID,
+        [
+          {
+            code: `(() => {
+              const expectedChat = ${JSON.stringify(req.verifiedChatId)};
+              const expectedMsg = ${JSON.stringify(req.exactMessageText)};
+              const mainEl = document.querySelector("#main") || document;
+              const headerEl = mainEl.querySelector('header, [data-testid="conversation-header"]');
+              const activeChatEl = mainEl.querySelector("[data-active-chat-id]") || document.querySelector("[data-active-chat-id]");
+              const normTxt = (s) => String(s || "").replace(/[^\\w\\s]/g, " ").replace(/\\s+/g, " ").trim().toLowerCase();
+              const titleNode = headerEl?.querySelector("[data-chat-title], span[dir='auto'], span[title]") || headerEl;
+              const chatName = (headerEl?.getAttribute("data-chat-name") || titleNode?.getAttribute?.("title") || (titleNode?.textContent || "")).replace(/\\s+/g, " ").trim();
+              const cid = (activeChatEl?.getAttribute("data-active-chat-id") || headerEl?.getAttribute("data-chat-id") || (chatName ? "chat:" + normTxt(chatName) : "")).trim();
+              if (cid !== expectedChat) {
+                return { ok: false, errorCode: "CONVERSATION_CHANGED", errorMessage: "Active chat changed before Send click." };
+              }
+              const comp = mainEl.querySelector('#wa-composer, [data-testid="conversation-compose-box-input"], footer [contenteditable="true"]');
+              const liveText = comp ? (comp.tagName === "TEXTAREA" || comp.tagName === "INPUT" ? String(comp.value || "") : String(comp.innerText || comp.textContent || "")).replace(/\\r\\n/g, "\\n").trim() : "";
+              if (liveText !== expectedMsg.trim()) {
+                return { ok: false, errorCode: "MESSAGE_MODIFIED", errorMessage: "Composer content did not match exact approved message text." };
+              }
+              const sendBtn = mainEl.querySelector('#wa-send-btn, button[data-testid="send"], [data-testid="compose-btn-send"], button[aria-label="Send"], [role="button"][aria-label="Send"]');
+              if (!sendBtn || sendBtn.disabled || sendBtn.getAttribute("aria-disabled") === "true") {
+                return { ok: false, errorCode: "WHATSAPP_LAYOUT_CHANGED", errorMessage: "Send button not available or disabled." };
+              }
+              const sRect = sendBtn.getBoundingClientRect();
+              return {
+                ok: true,
+                sx: Math.max(2, Math.round(sRect.left + sRect.width / 2)),
+                sy: Math.max(2, Math.round(sRect.top + sRect.height / 2)),
+              };
+            })()`,
+          },
+        ],
+      )) as {
+        ok: boolean;
+        errorCode?: string;
+        errorMessage?: string;
+        sx?: number;
+        sy?: number;
+      };
+      assertAuthorized(expectedSession);
+      if (!dispatchCheck || !dispatchCheck.ok) {
+        return {
+          session: page.session,
+          ok: false,
+          uncertain: false,
+          origin: curOrigin,
+          docRevision,
+          verifiedChatId: req.verifiedChatId,
+          verifiedRecipientName: req.verifiedRecipientName,
+          conversationRevision:
+            prep.convRev || req.expectedConversationRevision,
+          messagePrepared: false,
+          messageSubmitted: false,
+          messageObserved: false,
+          verified: false,
+          deliveryStatus: "not_exposed",
+          observedDetail:
+            dispatchCheck?.errorMessage || "Pre-submit verification failed.",
+          errorCode: dispatchCheck?.errorCode || "APPROVAL_INVALIDATED",
+          errorMessage:
+            dispatchCheck?.errorMessage || "Pre-submit verification failed.",
+        };
+      }
+
+      try {
+        if (isBg) {
+          await page.executeJavaScriptInIsolatedWorld(
+            YASHNA_ISOLATED_WORLD_ID,
+            [
+              {
+                code: `(() => {
+                  const mainEl = document.querySelector("#main") || document;
+                  const sendBtn = mainEl.querySelector('#wa-send-btn, button[data-testid="send"], [data-testid="compose-btn-send"], button[aria-label="Send"], [role="button"][aria-label="Send"]');
+                  if (sendBtn) sendBtn.click();
+                })()`,
+              },
+            ],
+          );
+        } else {
+          page.focus();
+          const sx = Math.round(dispatchCheck.sx ?? 10);
+          const sy = Math.round(dispatchCheck.sy ?? 10);
+          page.sendInputEvent({ type: "mouseMove", x: sx, y: sy });
+          page.sendInputEvent({
+            type: "mouseDown",
+            x: sx,
+            y: sy,
+            button: "left",
+            clickCount: 1,
+          });
+          page.sendInputEvent({
+            type: "mouseUp",
+            x: sx,
+            y: sy,
+            button: "left",
+            clickCount: 1,
+          });
+        }
+      } catch {
+        return {
+          session: page.session,
+          ok: false,
+          uncertain: true,
+          origin: curOrigin,
+          docRevision,
+          verifiedChatId: req.verifiedChatId,
+          verifiedRecipientName: req.verifiedRecipientName,
+          conversationRevision:
+            prep.convRev || req.expectedConversationRevision,
+          messagePrepared: true,
+          messageSubmitted: true,
+          messageObserved: false,
+          verified: false,
+          deliveryStatus: "uncertain",
+          observedDetail:
+            "Submit event interrupted after dispatch; automatic retry disabled.",
+          errorCode: "UNCERTAIN_SEND_OUTCOME",
+          errorMessage:
+            "Send click interrupted after dispatch; message delivery status is uncertain.",
+        };
+      }
+
+      const verifyDeadline =
+        Date.now() +
+        Math.max(1000, Math.min(15000, req.verifyTimeoutMs ?? 5000));
+      while (Date.now() <= verifyDeadline) {
+        if (disposed || page.isDestroyed() || page.isCrashed()) {
+          return {
+            session: page.session,
+            ok: false,
+            uncertain: true,
+            origin: curOrigin,
+            docRevision,
+            verifiedChatId: req.verifiedChatId,
+            verifiedRecipientName: req.verifiedRecipientName,
+            conversationRevision:
+              prep.convRev || req.expectedConversationRevision,
+            messagePrepared: true,
+            messageSubmitted: true,
+            messageObserved: false,
+            verified: false,
+            deliveryStatus: "uncertain",
+            observedDetail:
+              "Tab closed or renderer stopped after submit dispatch; automatic retry disabled.",
+            errorCode: "UNCERTAIN_SEND_OUTCOME",
+            errorMessage:
+              "Message was submitted, then renderer stopped before verification.",
+          };
+        }
+        const poll = (await page.executeJavaScriptInIsolatedWorld(
+          YASHNA_ISOLATED_WORLD_ID,
+          [
+            {
+              code: `(() => {
+                const expectedChat = ${JSON.stringify(req.verifiedChatId)};
+                const expectedMsg = ${JSON.stringify(req.exactMessageText.trim())};
+                const baseCount = ${JSON.stringify(preOutCount)};
+                const mainEl = document.querySelector("#main") || document;
+                const headerEl = mainEl.querySelector('header, [data-testid="conversation-header"]');
+                const activeChatEl = mainEl.querySelector("[data-active-chat-id]") || document.querySelector("[data-active-chat-id]");
+                const normTxt = (s) => String(s || "").replace(/[^\\w\\s]/g, " ").replace(/\\s+/g, " ").trim().toLowerCase();
+                const titleNode = headerEl?.querySelector("[data-chat-title], span[dir='auto'], span[title]") || headerEl;
+                const chatName = (headerEl?.getAttribute("data-chat-name") || titleNode?.getAttribute?.("title") || (titleNode?.textContent || "")).replace(/\\s+/g, " ").trim();
+                const cid = (activeChatEl?.getAttribute("data-active-chat-id") || headerEl?.getAttribute("data-chat-id") || (chatName ? "chat:" + normTxt(chatName) : "")).trim();
+                if (cid && cid !== expectedChat) {
+                  return { status: "switched", cid, chatName };
+                }
+                const sendErr = mainEl.querySelector('[data-wa-send-error], [data-send-state="failed"], [data-testid="msg-error"]');
+                if (sendErr) {
+                  return { status: "uncertain_error", detail: (sendErr.textContent || "").trim().slice(0, 120) };
+                }
+                const outNodes = Array.from(mainEl.querySelectorAll('.message-out, [data-message-direction="out"]'));
+                if (outNodes.length > baseCount) {
+                  const fresh = outNodes.slice(baseCount);
+                  for (let i = fresh.length - 1; i >= 0; i--) {
+                    const node = fresh[i];
+                    const stateAttr = (node.getAttribute("data-send-state") || "").toLowerCase();
+                    if (stateAttr === "failed") {
+                      return { status: "uncertain_error", detail: "Message marked failed by client." };
+                    }
+                    const txtEl = node.querySelector('[data-testid="selectable-text"], .copyable-text, .wa-msg-text') || node;
+                    const txt = (txtEl.textContent || "").replace(/\\s+/g, " ").trim();
+                    if (txt.includes(expectedMsg) || txt === expectedMsg) {
+                      let delivery = "not_exposed";
+                      const st = (node.getAttribute("data-delivery-status") || "").toLowerCase();
+                      if (st === "read" || node.querySelector('[data-icon="msg-dblcheck-ack"], .wa-check-read')) delivery = "read_blue_check";
+                      else if (st === "delivered" || node.querySelector('[data-icon="msg-dblcheck"], .wa-check-delivered')) delivery = "delivered_double_check";
+                      else if (st === "sent" || node.querySelector('[data-icon="msg-check"], .wa-check-sent')) delivery = "sent_single_check";
+                      return { status: "observed", delivery, count: outNodes.length };
+                    }
+                  }
+                }
+                return { status: "pending" };
+              })()`,
+            },
+          ],
+        )) as {
+          status?: string;
+          cid?: string;
+          chatName?: string;
+          detail?: string;
+          delivery?: WhatsAppSendResult["deliveryStatus"];
+          count?: number;
+        };
+        assertAuthorized(expectedSession);
+        if (poll?.status === "switched") {
+          return {
+            session: page.session,
+            ok: false,
+            uncertain: true,
+            origin: curOrigin,
+            docRevision,
+            verifiedChatId: String(poll.cid || req.verifiedChatId),
+            verifiedRecipientName: String(
+              poll.chatName || req.verifiedRecipientName,
+            ),
+            conversationRevision:
+              prep.convRev || req.expectedConversationRevision,
+            messagePrepared: true,
+            messageSubmitted: true,
+            messageObserved: false,
+            verified: false,
+            deliveryStatus: "uncertain",
+            observedDetail: `Conversation switched to '${poll.chatName || poll.cid}' after dispatch; automatic retry disabled.`,
+            errorCode: "CONVERSATION_CHANGED",
+            errorMessage:
+              "Active conversation changed after Send dispatch; delivery outcome uncertain.",
+          };
+        }
+        if (poll?.status === "uncertain_error") {
+          return {
+            session: page.session,
+            ok: false,
+            uncertain: true,
+            origin: curOrigin,
+            docRevision,
+            verifiedChatId: req.verifiedChatId,
+            verifiedRecipientName: req.verifiedRecipientName,
+            conversationRevision:
+              prep.convRev || req.expectedConversationRevision,
+            messagePrepared: true,
+            messageSubmitted: true,
+            messageObserved: false,
+            verified: false,
+            deliveryStatus: "uncertain",
+            observedDetail:
+              poll.detail ||
+              "Network or client error reported after send dispatch; automatic retry disabled.",
+            errorCode: "UNCERTAIN_SEND_OUTCOME",
+            errorMessage:
+              "Submission failed or timed out after dispatch; outcome is uncertain.",
+          };
+        }
+        if (poll?.status === "observed") {
+          return {
+            session: page.session,
+            ok: true,
+            uncertain: false,
+            origin: curOrigin,
+            docRevision,
+            verifiedChatId: req.verifiedChatId,
+            verifiedRecipientName: req.verifiedRecipientName,
+            conversationRevision: `${docRevision}:${req.verifiedChatId}:out:${poll.count ?? preOutCount + 1}`,
+            messagePrepared: true,
+            messageSubmitted: true,
+            messageObserved: true,
+            verified: true,
+            deliveryStatus: poll.delivery || "not_exposed",
+            observedDetail: `Outgoing message observed in ${req.verifiedRecipientName}'s chat.`,
+          };
+        }
+        await new Promise((r) => setTimeout(r, 90));
+      }
+
+      return {
+        session: page.session,
+        ok: false,
+        uncertain: true,
+        origin: curOrigin,
+        docRevision,
+        verifiedChatId: req.verifiedChatId,
+        verifiedRecipientName: req.verifiedRecipientName,
+        conversationRevision: prep.convRev || req.expectedConversationRevision,
+        messagePrepared: true,
+        messageSubmitted: true,
+        messageObserved: false,
+        verified: false,
+        deliveryStatus: "uncertain",
+        observedDetail:
+          "Timed out waiting for outgoing message confirmation in conversation; automatic retry disabled.",
+        errorCode: "UNCERTAIN_SEND_OUTCOME",
+        errorMessage:
+          "Message was submitted, but outgoing appearance could not be confirmed within timeout.",
+      };
     },
   };
 }

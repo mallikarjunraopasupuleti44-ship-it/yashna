@@ -393,3 +393,57 @@ nav {
   align-items: center;
   gap: 6px;
 }
+.whatsapp-settings {
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border: 1px solid #353a46;
+  border-radius: 6px;
+  background: #1b1f27;
+  font-size: 12px;
+}
+.whatsapp-settings summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.whatsapp-settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.whatsapp-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.whatsapp-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid #4d5464;
+  background: #232834;
+}
+.whatsapp-badge[data-ready="true"] {
+  border-color: #2f8f5b;
+  color: #9ce6bd;
+}
+.whatsapp-badge[data-env="local_acceptance_fixture"] {
+  border-color: #b47a27;
+  color: #f6cd86;
+}
+.assistant-message-proposal {
+  border-color: #2f8f5b;
+}
+.whatsapp-exact-box {
+  margin: 4px 0;
+  padding: 6px 8px;
+  border-left: 3px solid #2f8f5b;
+  background: #141820;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+}

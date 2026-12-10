@@ -12,6 +12,7 @@ import type {
   TaskPersistencePrefsSnapshot,
   VoiceStatus,
   VoiceTranscriptionResult,
+  WhatsAppSettingsSnapshot,
   WorkflowSummarySnapshot,
 } from "./contract";
 import {
@@ -214,6 +215,7 @@ function Shell() {
           taskPrefs={state.taskPrefs ?? null}
           voiceReady={Boolean(state.voiceReady)}
           voiceStatus={state.voiceStatus ?? null}
+          whatsapp={state.whatsapp ?? null}
           globalMicOff={globalMicOff}
           onMicActivityChange={setMicActivity}
           shellError={shellError}
@@ -237,6 +239,7 @@ function Toolbar({
   taskPrefs,
   voiceReady,
   voiceStatus,
+  whatsapp,
   globalMicOff,
   onMicActivityChange,
   shellError,
@@ -253,6 +256,7 @@ function Toolbar({
   taskPrefs: TaskPersistencePrefsSnapshot | null;
   voiceReady: boolean;
   voiceStatus?: VoiceStatus | null;
+  whatsapp?: WhatsAppSettingsSnapshot | null;
   globalMicOff: boolean;
   onMicActivityChange: (label: MicActivityLabel) => void;
   shellError: string;
@@ -334,6 +338,7 @@ function Toolbar({
             taskPrefs={taskPrefs}
             voiceReady={voiceReady}
             voiceStatus={voiceStatus}
+            whatsapp={whatsapp}
             globalMicOff={globalMicOff}
             onMicActivityChange={onMicActivityChange}
           />
@@ -357,6 +362,7 @@ function AssistantSidebar({
   taskPrefs,
   voiceReady,
   voiceStatus,
+  whatsapp,
   globalMicOff,
   onMicActivityChange,
 }: {
@@ -373,6 +379,7 @@ function AssistantSidebar({
   taskPrefs: TaskPersistencePrefsSnapshot | null;
   voiceReady: boolean;
   voiceStatus?: VoiceStatus | null;
+  whatsapp?: WhatsAppSettingsSnapshot | null;
   globalMicOff: boolean;
   onMicActivityChange: (label: MicActivityLabel) => void;
 }) {
@@ -400,6 +407,15 @@ function AssistantSidebar({
   const [voiceNote, setVoiceNote] = useState("");
   const [voiceError, setVoiceError] = useState("");
   const [reviewBeforeRun, setReviewBeforeRun] = useState(false);
+  const [waBusy, setWaBusy] = useState(false);
+  const [waEnabledLocal, setWaEnabledLocal] = useState(
+    Boolean(whatsapp?.enabled),
+  );
+  useEffect(() => {
+    if (!waBusy) {
+      setWaEnabledLocal(Boolean(whatsapp?.enabled));
+    }
+  }, [whatsapp?.enabled, waBusy]);
 
   const [localVoiceStatus, setLocalVoiceStatus] = useState<VoiceStatus | null>(
     voiceStatus ?? null,
@@ -813,7 +829,8 @@ function AssistantSidebar({
         } else if (
           res.state === "FAILED" ||
           res.state === "REJECTED" ||
-          res.state === "TIMED_OUT"
+          res.state === "TIMED_OUT" ||
+          res.state === "UNCERTAIN"
         ) {
           await speakText(spoken, { afterState: "failed" });
         }
@@ -1384,6 +1401,101 @@ function AssistantSidebar({
           </p>
         )}
       </div>
+      {window.yashna.setWhatsAppEnabled && (
+        <details className="whatsapp-settings">
+          <summary>
+            WhatsApp Web ({whatsapp?.enabled ? "Enabled" : "Disabled"}
+            {whatsapp?.enabled && whatsapp.session_readiness
+              ? ` · ${whatsapp.session_readiness.replaceAll("_", " ")}`
+              : ""}
+            )
+          </summary>
+          <div className="whatsapp-settings-body">
+            <label className="voice-review-toggle">
+              <input
+                type="checkbox"
+                aria-label="Enable WhatsApp integration"
+                checked={waEnabledLocal}
+                disabled={!assistantReady || waBusy}
+                onChange={(e) => {
+                  const want = e.target.checked;
+                  setWaEnabledLocal(want);
+                  setWaBusy(true);
+                  setAssistantError("");
+                  void window.yashna.setWhatsAppEnabled!(want)
+                    .catch((err) => {
+                      setWaEnabledLocal(!want);
+                      setAssistantError(
+                        err instanceof Error
+                          ? err.message
+                          : "Unable to update WhatsApp integration setting.",
+                      );
+                    })
+                    .finally(() => setWaBusy(false));
+                }}
+              />
+              <span>Enable WhatsApp messaging (opt-in)</span>
+            </label>
+            <div className="whatsapp-status-row">
+              <span
+                className="whatsapp-badge"
+                data-ready={String(
+                  Boolean(whatsapp?.enabled && whatsapp?.open_tab_id),
+                )}
+                data-env={whatsapp?.open_environment ?? "none"}
+                data-whatsapp-readiness={
+                  whatsapp?.session_readiness ?? "disabled"
+                }
+              >
+                {!whatsapp?.enabled
+                  ? "Integration disabled"
+                  : whatsapp.open_environment === "local_acceptance_fixture"
+                    ? "Test Fixture tab open"
+                    : whatsapp.open_tab_id
+                      ? "WhatsApp Web tab open"
+                      : "WhatsApp not open"}
+              </span>
+              <div className="assistant-actions">
+                {window.yashna.openWhatsApp && (
+                  <button
+                    type="button"
+                    disabled={waBusy}
+                    onClick={() => {
+                      setWaBusy(true);
+                      void window.yashna.openWhatsApp!()
+                        .catch((err) =>
+                          setAssistantError(
+                            err instanceof Error
+                              ? err.message
+                              : "Could not open WhatsApp.",
+                          ),
+                        )
+                        .finally(() => setWaBusy(false));
+                    }}
+                  >
+                    Open WhatsApp
+                  </button>
+                )}
+                {window.yashna.clearWhatsAppContext && (
+                  <button
+                    type="button"
+                    disabled={!assistantReady || waBusy}
+                    onClick={() => {
+                      setWaBusy(true);
+                      void window.yashna.clearWhatsAppContext!()
+                        .then(() => setLocalResult(null))
+                        .catch(() => {})
+                        .finally(() => setWaBusy(false));
+                    }}
+                  >
+                    Clear context
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </details>
+      )}
       <form className="assistant-form" onSubmit={runCommand}>
         <input
           aria-label="Assistant command"
@@ -1467,6 +1579,9 @@ function AssistantSidebar({
           <p className="assistant-meta">
             State: <strong>{displayed.state}</strong>
             {displayed.capability ? ` · ${displayed.capability}` : ""}
+            {displayed.dispatch_stage
+              ? ` · Stage: ${displayed.dispatch_stage}`
+              : ""}
             {typeof displayed.duration_ms === "number"
               ? ` · ${displayed.duration_ms} ms`
               : ""}
@@ -1500,48 +1615,102 @@ function AssistantSidebar({
             </p>
           )}
           {awaitingApproval && displayed.proposal && (
-            <div className="assistant-proposal" aria-label="Action proposal">
-              <h3>Confirm browser action</h3>
-              <p>
-                <strong>Action:</strong> {displayed.proposal.action_label} (
-                {displayed.proposal.capability})
-              </p>
-              <p>
-                <strong>Target tab:</strong>{" "}
-                {displayed.proposal.target_tab_title ||
-                  displayed.proposal.target_tab_id}
-              </p>
-              <p>
-                <strong>Destination:</strong> {displayed.proposal.destination}
-              </p>
-              <p>
-                <strong>Expected effect:</strong>{" "}
-                {displayed.proposal.expected_effect}
-              </p>
-              {Array.isArray(displayed.proposal.approved_steps) &&
-                displayed.proposal.approved_steps.length > 0 && (
-                  <ol className="assistant-steps-detail">
-                    {displayed.proposal.approved_steps.map((s) => (
-                      <li key={s.step_id}>
-                        <code>{s.capability}</code>
-                        {s.target_element_id ? ` [${s.target_element_id}]` : ""}
-                        {s.verification_method
-                          ? ` · verify: ${s.verification_method}`
-                          : ""}
-                      </li>
-                    ))}
-                  </ol>
-                )}
-              <p className="assistant-proposal-meta">
-                Single-use · rev {displayed.proposal.document_revision}
-              </p>
+            <div
+              className={
+                displayed.message_proposal
+                  ? "assistant-proposal assistant-message-proposal"
+                  : "assistant-proposal"
+              }
+              aria-label="Action proposal"
+            >
+              {displayed.message_proposal ? (
+                <>
+                  <h3>Confirm external WhatsApp message</h3>
+                  <p>
+                    <span
+                      className="whatsapp-badge"
+                      data-env={displayed.message_proposal.environment_mode}
+                    >
+                      {displayed.message_proposal.environment_mode ===
+                      "local_acceptance_fixture"
+                        ? "LOCAL TEST FIXTURE"
+                        : "Live WhatsApp Web"}
+                    </span>
+                  </p>
+                  <p>
+                    <strong>Recipient:</strong>{" "}
+                    <span>
+                      {displayed.message_proposal.verified_recipient_name}
+                    </span>{" "}
+                    (Individual chat ·{" "}
+                    <code>{displayed.message_proposal.verified_chat_id}</code>)
+                  </p>
+                  <div>
+                    <strong>Message:</strong>
+                    <blockquote
+                      className="whatsapp-exact-box"
+                      data-whatsapp-exact-message="true"
+                    >
+                      {displayed.message_proposal.exact_message_text}
+                    </blockquote>
+                  </div>
+                  <p className="assistant-proposal-meta">
+                    Single-use · doc rev{" "}
+                    {displayed.message_proposal.document_revision}
+                    {displayed.message_proposal.replace_draft
+                      ? " · Replaces existing draft"
+                      : ""}
+                    {" · "}External communication
+                  </p>
+                </>
+              ) : (
+                <>
+                  <h3>Confirm browser action</h3>
+                  <p>
+                    <strong>Action:</strong> {displayed.proposal.action_label} (
+                    {displayed.proposal.capability})
+                  </p>
+                  <p>
+                    <strong>Target tab:</strong>{" "}
+                    {displayed.proposal.target_tab_title ||
+                      displayed.proposal.target_tab_id}
+                  </p>
+                  <p>
+                    <strong>Destination:</strong>{" "}
+                    {displayed.proposal.destination}
+                  </p>
+                  <p>
+                    <strong>Expected effect:</strong>{" "}
+                    {displayed.proposal.expected_effect}
+                  </p>
+                  {Array.isArray(displayed.proposal.approved_steps) &&
+                    displayed.proposal.approved_steps.length > 0 && (
+                      <ol className="assistant-steps-detail">
+                        {displayed.proposal.approved_steps.map((s) => (
+                          <li key={s.step_id}>
+                            <code>{s.capability}</code>
+                            {s.target_element_id
+                              ? ` [${s.target_element_id}]`
+                              : ""}
+                            {s.verification_method
+                              ? ` · verify: ${s.verification_method}`
+                              : ""}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  <p className="assistant-proposal-meta">
+                    Single-use · rev {displayed.proposal.document_revision}
+                  </p>
+                </>
+              )}
               <div className="assistant-actions">
                 <button
                   type="button"
                   disabled={deciding}
                   onClick={approveActive}
                 >
-                  Approve
+                  {displayed.message_proposal ? "Approve & Send" : "Approve"}
                 </button>
                 <button
                   type="button"
@@ -1637,6 +1806,36 @@ function AssistantOutputView({ output }: { output: Record<string, unknown> }) {
                   )}
                 </div>
               )}
+            {"verified" in item && "verified_recipient_name" in item && (
+              <div>
+                <p>
+                  WhatsApp send to{" "}
+                  <strong>{String(item.verified_recipient_name || "")}</strong>:{" "}
+                  <span>
+                    {item.message_observed
+                      ? `Observed (${String(item.delivery_status || "not_exposed").replaceAll("_", " ")})`
+                      : item.uncertain
+                        ? "Uncertain outcome — no retry"
+                        : "Not observed"}
+                  </span>
+                </p>
+                {Boolean(item.observed_detail) && (
+                  <p>{String(item.observed_detail)}</p>
+                )}
+              </div>
+            )}
+            {"login_state" in item && "environment_mode" in item && (
+              <div>
+                <p>
+                  WhatsApp session ({String(item.environment_mode)}):{" "}
+                  <strong>{String(item.page_state || "")}</strong> · login:{" "}
+                  {String(item.login_state || "unknown")}
+                </p>
+                {Boolean(item.observed_detail) && (
+                  <p>{String(item.observed_detail)}</p>
+                )}
+              </div>
+            )}
             {"verified" in item && "sanitized_final_url" in item && (
               <div>
                 <p>
@@ -2110,6 +2309,16 @@ function TasksPanel({
                     window.yashna.approveAssistant &&
                     window.yashna.rejectAssistant && (
                       <>
+                        {t.message_proposal && (
+                          <span className="task-msg-summary">
+                            To:{" "}
+                            <strong>
+                              {t.message_proposal.verified_recipient_name}
+                            </strong>{" "}
+                            &mdash; &ldquo;
+                            {t.message_proposal.exact_message_text}&rdquo;
+                          </span>
+                        )}
                         <button
                           type="button"
                           onClick={() =>
@@ -2121,7 +2330,9 @@ function TasksPanel({
                             )
                           }
                         >
-                          Confirm task
+                          {t.message_proposal
+                            ? "Approve & Send task"
+                            : "Confirm task"}
                         </button>
                         <button
                           type="button"

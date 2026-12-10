@@ -13,11 +13,17 @@ from .stubs import (
     CollegePortalAdapter,
     GmailWebAdapter,
     LocalAcceptancePortalAdapter,
+)
+from .whatsapp import (
+    WHATSAPP_READ_CAPABILITIES,
+    WHATSAPP_SEND_CAPABILITIES,
     WhatsAppWebAdapter,
 )
 
 __all__ = [
     "GENERIC_INTERACTION_CAPABILITIES",
+    "WHATSAPP_READ_CAPABILITIES",
+    "WHATSAPP_SEND_CAPABILITIES",
     "AdapterElementMatch",
     "AdapterLoginState",
     "AdapterPageIdentification",

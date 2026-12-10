@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import heapq
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -288,10 +289,48 @@ class _ManagedTask:
             snap.get("dispatched_side_effect") or self.dispatched_side_effect
         )
         was_uncertain = snap.get("state") == TaskState.UNCERTAIN.value
+        instr_lower = (self.request.instruction or "").lower()
+        looks_like_messaging = bool(
+            "whatsapp" in instr_lower
+            or re.search(
+                r"\b(?:message\s+\w+|send\s+.+\s+to\s+\w+|tell\s+\w+\s+that)\b",
+                instr_lower,
+            )
+        )
+        is_external_message = bool(
+            snap.get("capability") == "whatsapp.send_message"
+            or snap.get("messaging_intent") is not None
+            or snap.get("message_proposal") is not None
+            or any(
+                s.get("capability") == "whatsapp.send_message" for s in step_summaries
+            )
+            or looks_like_messaging
+        )
         recoverable = (
             snap.get("state") in _NON_TERMINAL_CHECKPOINT_STATES
             and not dispatched
             and not was_uncertain
+            and not is_external_message
+        )
+        # Never persist contact names, phone numbers, or message text in checkpoints
+        cp_title = (
+            "External messaging task"
+            if is_external_message
+            else sanitize_untrusted_title(
+                str(snap.get("interpretation") or self._title()), 120
+            )
+        )
+        cp_instruction = (
+            "External messaging task"
+            if is_external_message
+            else sanitize_untrusted_title(self.request.instruction or "", 256)
+        )
+        cp_page_title = (
+            "WhatsApp Web"
+            if is_external_message
+            else sanitize_untrusted_title(
+                str(snap.get("target_title") or self.target_title or ""), 160
+            )
         )
         return TaskCheckpointPayload(
             checkpoint_version=1,
@@ -300,20 +339,14 @@ class _ManagedTask:
             workflow_id=self.workflow_id,
             workflow_version=self.workflow_version,
             schedule_id=self.schedule_id,
-            title=sanitize_untrusted_title(
-                str(snap.get("interpretation") or self._title()), 120
-            ),
-            sanitized_instruction=sanitize_untrusted_title(
-                self.request.instruction or "", 256
-            ),
+            title=cp_title,
+            sanitized_instruction=cp_instruction,
             execution_mode=self.execution_mode,
             execution_scope="normal",
             authorized_tab_id=self.authorized_tab_id,
             target_origin=origin[:256],
             target_url=safe_url,
-            last_known_title=sanitize_untrusted_title(
-                str(snap.get("target_title") or self.target_title or ""), 160
-            ),
+            last_known_title=cp_page_title,
             state=str(snap.get("state") or self.state.value),
             outcome_status=str(snap.get("outcome_status") or "pending"),
             completed_step_ids=completed_ids,

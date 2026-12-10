@@ -16,6 +16,7 @@ from .models import (
     CommandSubmission,
     EffectClass,
     ExecutionPlan,
+    MessageProposal,
 )
 from .registry import CapabilityNotAllowedError, ToolDefinition, ToolRegistry
 
@@ -91,6 +92,72 @@ def verify_proposal_digest(proposal: ActionProposal) -> bool:
         session_id=proposal.session_id,
         expires_at=proposal.expires_at,
         approved_steps=steps_payload,
+    )
+    return hmac.compare_digest(expected, proposal.binding_digest)
+
+
+def compute_message_proposal_digest(
+    *,
+    proposal_id: str,
+    command_id: str,
+    session_id: str,
+    authorized_tab_id: str,
+    origin: str,
+    environment_mode: str,
+    verified_recipient_name: str,
+    verified_chat_id: str,
+    recipient_kind: str,
+    exact_message_text: str,
+    replace_draft: bool,
+    document_revision: int,
+    conversation_revision: str,
+    emergency_generation: int,
+    expires_at: str,
+) -> str:
+    """Compute canonical SHA-256 single-use authorization digest for external WhatsApp send."""
+    data: dict[str, Any] = {
+        "proposal_id": proposal_id,
+        "command_id": command_id,
+        "session_id": session_id,
+        "authorized_tab_id": authorized_tab_id,
+        "origin": origin,
+        "environment_mode": environment_mode,
+        "verified_recipient_name": verified_recipient_name,
+        "verified_chat_id": verified_chat_id,
+        "recipient_kind": recipient_kind,
+        "exact_message_text": exact_message_text,
+        "replace_draft": replace_draft,
+        "document_revision": document_revision,
+        "conversation_revision": conversation_revision,
+        "emergency_generation": emergency_generation,
+        "expires_at": expires_at,
+    }
+    payload = json.dumps(
+        data,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def verify_message_proposal_digest(proposal: MessageProposal) -> bool:
+    expected = compute_message_proposal_digest(
+        proposal_id=proposal.proposal_id,
+        command_id=proposal.command_id,
+        session_id=proposal.session_id,
+        authorized_tab_id=proposal.authorized_tab_id,
+        origin=proposal.origin,
+        environment_mode=proposal.environment_mode,
+        verified_recipient_name=proposal.verified_recipient_name,
+        verified_chat_id=proposal.verified_chat_id,
+        recipient_kind=proposal.recipient_kind,
+        exact_message_text=proposal.exact_message_text,
+        replace_draft=proposal.replace_draft,
+        document_revision=proposal.document_revision,
+        conversation_revision=proposal.conversation_revision,
+        emergency_generation=proposal.emergency_generation,
+        expires_at=proposal.expires_at,
     )
     return hmac.compare_digest(expected, proposal.binding_digest)
 
@@ -299,6 +366,17 @@ class CommandValidator:
                     "SCOPE_DENIED",
                     "Capability is not allowed in normal scope.",
                 )
+            if tool.effect_class == EffectClass.EXTERNAL_MESSAGE:
+                if not step.requires_approval or not plan.requires_approval:
+                    raise CommandValidationError(
+                        "APPROVAL_REQUIRED",
+                        "External WhatsApp messaging requires explicit user authorization.",
+                    )
+                if len(plan.steps) > 1:
+                    raise CommandValidationError(
+                        "INVALID_PLAN",
+                        "External messaging actions must be authorized individually without bundled writes.",
+                    )
             if tool.requires_approval:
                 if not step.requires_approval or not plan.requires_approval:
                     raise CommandValidationError(

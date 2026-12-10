@@ -2454,3 +2454,616 @@ test("TasksPanel renders active/queued/scheduled/recovered tasks and dispatches 
     window.close();
   }
 });
+
+test("ActionBroker Phase 5 Milestone 3 enforces opt-in WhatsApp MessageProposal digest, replay/expiry, concurrent chat locks, and TaskStore redaction", async (t) => {
+  const { createHash } = await import("node:crypto");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const { TaskStoreRepository } = await import("../src/task-store.ts");
+
+  const normal = { isPersistent: () => true };
+  const policy = new PrivacyPolicy(normal);
+  let sentCount = 0;
+  let closing = false;
+  let activeChatId = "chat-sathwika-1";
+  const tab = {
+    state: {
+      id: "tab-wa",
+      title: "WhatsApp",
+      url: "https://web.whatsapp.com/",
+      loading: false,
+      back: false,
+      forward: false,
+      error: "",
+    },
+    readTitle: (s) => ({ session: s, title: "WhatsApp" }),
+    show() {},
+    dispose() {},
+    readMetadata: (s) => ({
+      session: s,
+      title: "WhatsApp",
+      url: "https://web.whatsapp.com/",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      hasError: false,
+      docRevision: 4,
+      backUrl: "",
+      backTitle: "",
+      forwardUrl: "",
+      forwardTitle: "",
+    }),
+    whatsappSessionStatus: async (s) => ({
+      session: s,
+      ok: true,
+      origin: "https://web.whatsapp.com",
+      sanitizedUrl: "https://web.whatsapp.com/",
+      title: "WhatsApp",
+      docRevision: 4,
+      environmentMode: "live_whatsapp",
+      pageState: "ready",
+      loginState: "authenticated",
+      activeChatId,
+      activeChatName: "Sathwika",
+      activeRecipientKind: "individual",
+      hasUnsentDraft: false,
+      draftCharCount: 0,
+      preDispatchOutCount: sentCount,
+      conversationRevision: "4:chat-sathwika-1:out:0",
+      observedDetail: "WhatsApp Web ready.",
+    }),
+    whatsappResolveRecipient: async (s, req) => ({
+      session: s,
+      ok: true,
+      origin: "https://web.whatsapp.com",
+      sanitizedUrl: "https://web.whatsapp.com/",
+      title: "WhatsApp",
+      docRevision: 4,
+      pageState: "ready",
+      candidates: [
+        {
+          chat_id: "chat-sathwika-1",
+          display_name: "Sathwika",
+          recipient_kind: "individual",
+        },
+      ],
+      activeChatId,
+      activeChatName: "Sathwika",
+      activeRecipientKind: "individual",
+      hasUnsentDraft: false,
+      draftCharCount: 0,
+      preDispatchOutCount: sentCount,
+      lastOutgoingSignature: `out:${sentCount}`,
+      conversationRevision: "4:chat-sathwika-1:out:0",
+    }),
+    whatsappSendMessage: async (s, req) => {
+      sentCount += 1;
+      return {
+        session: s,
+        ok: true,
+        uncertain: false,
+        origin: "https://web.whatsapp.com",
+        docRevision: 4,
+        verifiedChatId: req.verifiedChatId,
+        verifiedRecipientName: req.verifiedRecipientName,
+        conversationRevision: `4:${req.verifiedChatId}:out:${sentCount}`,
+        messagePrepared: true,
+        messageSubmitted: true,
+        messageObserved: true,
+        verified: true,
+        deliveryStatus: "sent_single_check",
+        observedDetail: "Message observed.",
+      };
+    },
+  };
+  const tabs = new TabManager(
+    () => tab,
+    () => {},
+  );
+  const tabId = tabs.create();
+  tabs.get(tabId).state.id = tabId;
+
+  const broker = new ActionBroker({
+    privacy: policy,
+    normalSession: normal,
+    tabs,
+    sessionId: "session-wa-test-1234",
+    isClosing: () => closing,
+  });
+
+  // Disabled by default: resolve_recipient and send_message must reject
+  assert.equal(broker.isWhatsAppEnabled(), false);
+  const disResolve = await broker.execute({
+    action_id: randomUUID(),
+    command_id: "cmd-dis",
+    capability: "whatsapp.resolve_recipient",
+    tab_id: tabId,
+    authorized_tab_id: tabId,
+    execution_scope: "normal",
+    session_id: "session-wa-test-1234",
+    deadline_ms: 5000,
+    arguments: { recipient_query: "Sathwika" },
+  });
+  assert.equal(disResolve.ok, false);
+  assert.equal(disResolve.error_code, "CAPABILITY_NOT_ALLOWED");
+
+  const makeDigest = (obj) => {
+    const ordered = {};
+    for (const k of Object.keys(obj).sort()) ordered[k] = obj[k];
+    const json = JSON.stringify(ordered).replace(
+      /[\u007f-\uffff]/g,
+      (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    );
+    return createHash("sha256").update(json, "utf8").digest("hex");
+  };
+  const canonicalJson = (v) => {
+    if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+    if (v && typeof v === "object") {
+      const keys = Object.keys(v).sort();
+      return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(",")}}`;
+    }
+    return JSON.stringify(v);
+  };
+
+  const cmdId = randomUUID();
+  const propId = randomUUID();
+  const expiresAt = new Date(Date.now() + 20000).toISOString();
+  const msgArgs = {
+    verified_chat_id: "chat-sathwika-1",
+    verified_recipient_name: "Sathwika",
+    recipient_kind: "individual",
+    exact_message_text: "hi",
+    replace_draft: false,
+    target_origin: "https://web.whatsapp.com",
+    document_revision: 4,
+    conversation_revision: "4:chat-sathwika-1:out:0",
+    pre_dispatch_out_count: 0,
+    expected_last_signature: "",
+  };
+  const propDigest = createHash("sha256")
+    .update(
+      JSON.stringify({
+        proposal_id: propId,
+        command_id: cmdId,
+        step_id: "s1",
+        capability: "whatsapp.send_message",
+        target_tab_id: tabId,
+        destination_tab_id: null,
+        destination: "https://web.whatsapp.com",
+        parameters: canonicalJson(msgArgs),
+        document_revision: 4,
+        page_url: "https://web.whatsapp.com/",
+        session_id: "session-wa-test-1234",
+        expires_at: expiresAt,
+      }),
+    )
+    .digest("hex");
+  const mpCore = {
+    authorized_tab_id: tabId,
+    command_id: cmdId,
+    conversation_revision: "4:chat-sathwika-1:out:0",
+    document_revision: 4,
+    emergency_generation: 0,
+    environment_mode: "live_whatsapp",
+    exact_message_text: "hi",
+    expires_at: expiresAt,
+    origin: "https://web.whatsapp.com",
+    proposal_id: propId,
+    recipient_kind: "individual",
+    replace_draft: false,
+    session_id: "session-wa-test-1234",
+    verified_chat_id: "chat-sathwika-1",
+    verified_recipient_name: "Sathwika",
+  };
+  const msgDigest = makeDigest(mpCore);
+  const actionProposal = {
+    proposal_id: propId,
+    command_id: cmdId,
+    step_id: "s1",
+    capability: "whatsapp.send_message",
+    action_label: "Send WhatsApp message to Sathwika",
+    target_tab_id: tabId,
+    target_tab_title: "WhatsApp",
+    target_scope: "normal",
+    destination: "https://web.whatsapp.com",
+    destination_tab_id: null,
+    expected_effect: 'Send "hi"',
+    parameters: msgArgs,
+    document_revision: 4,
+    page_url: "https://web.whatsapp.com/",
+    session_id: "session-wa-test-1234",
+    binding_digest: propDigest,
+    created_at: new Date().toISOString(),
+    expires_at: expiresAt,
+    single_use: true,
+    status: "pending",
+  };
+  const msgProposal = {
+    ...mpCore,
+    created_at: new Date().toISOString(),
+    single_use: true,
+    binding_digest: msgDigest,
+    status: "pending",
+  };
+
+  // Refuses authorizing when integration disabled
+  assert.throws(
+    () => broker.authorizeApproval(actionProposal, msgProposal),
+    /disabled/,
+  );
+
+  // Enable WhatsApp integration, then refuse tampered message digest
+  broker.setWhatsAppEnabled(true);
+  assert.throws(
+    () =>
+      broker.authorizeApproval(actionProposal, {
+        ...msgProposal,
+        exact_message_text: "tampered",
+      }),
+    /Invalid external WhatsApp message/,
+  );
+
+  // Valid grant succeeds once and enforces replay + duplicate prevention
+  broker.authorizeApproval(actionProposal, msgProposal);
+  const sendReq = {
+    action_id: randomUUID(),
+    command_id: cmdId,
+    step_id: "s1",
+    capability: "whatsapp.send_message",
+    tab_id: tabId,
+    authorized_tab_id: tabId,
+    execution_scope: "normal",
+    session_id: "session-wa-test-1234",
+    deadline_ms: 8000,
+    arguments: msgArgs,
+    approval_token: {
+      proposal_id: propId,
+      binding_digest: propDigest,
+      message_proposal_id: propId,
+      message_digest: msgDigest,
+    },
+  };
+  const sentOk = await broker.execute(sendReq);
+  assert.equal(sentOk.ok, true);
+  assert.equal(sentOk.data.verified, true);
+  assert.equal(sentOk.data.message_observed, true);
+  assert.equal(sentOk.data.exact_message_length, 2);
+  assert.equal(sentCount, 1);
+
+  const replayFail = await broker.execute({
+    ...sendReq,
+    action_id: randomUUID(),
+  });
+  assert.equal(replayFail.ok, false);
+  assert.equal(replayFail.error_code, "APPROVAL_REPLAYED");
+  assert.equal(sentCount, 1);
+
+  // Disabling integration revokes any awaiting grant immediately
+  const p2 = randomUUID();
+  const mp2Core = { ...mpCore, proposal_id: p2 };
+  const d2 = makeDigest(mp2Core);
+  broker.authorizeApproval(
+    { ...actionProposal, proposal_id: p2 },
+    { ...msgProposal, proposal_id: p2, binding_digest: d2 },
+  );
+  broker.setWhatsAppEnabled(false);
+  const revokedRes = await broker.execute({
+    ...sendReq,
+    action_id: randomUUID(),
+    approval_token: {
+      proposal_id: p2,
+      binding_digest: propDigest,
+      message_proposal_id: p2,
+      message_digest: d2,
+    },
+  });
+  assert.equal(revokedRes.ok, false);
+  assert.equal(revokedRes.error_code, "CAPABILITY_NOT_ALLOWED");
+
+  // TaskStore rejects PII/message keys and marks external send checkpoints non-recoverable
+  const dir = mkdtempSync(path.join(tmpdir(), "yashna-wa-store-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const protector = {
+    wrap: (s) => Buffer.from(s, "utf8"),
+    unwrap: (b) => Buffer.from(b).toString("utf8"),
+  };
+  const store = new TaskStoreRepository(
+    path.join(dir, "tasks.sqlite"),
+    protector,
+  );
+  store.configureTaskPersistence(true, 7);
+  assert.throws(
+    () =>
+      store.saveTaskCheckpoint({
+        checkpoint_version: 1,
+        task_id: "t-bad",
+        command_id: "c-bad",
+        title: "msg",
+        sanitized_instruction: "msg",
+        execution_mode: "background",
+        execution_scope: "normal",
+        authorized_tab_id: tabId,
+        target_origin: "https://web.whatsapp.com",
+        target_url: "https://web.whatsapp.com/",
+        last_known_title: "WhatsApp",
+        state: "AWAITING_APPROVAL",
+        outcome_status: "pending",
+        completed_step_ids: [],
+        total_steps: 1,
+        next_step_index: 0,
+        step_summaries: [{ exact_message_text: "private chat secret" }],
+        dispatched_side_effect: false,
+        was_uncertain: false,
+        recoverable: false,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }),
+    /Disallowed secret or private key/,
+  );
+  store.saveTaskCheckpoint({
+    checkpoint_version: 1,
+    task_id: "t-wa-interrupted",
+    command_id: "t-wa-interrupted",
+    title: "External messaging task",
+    sanitized_instruction: "External messaging task",
+    execution_mode: "background",
+    execution_scope: "normal",
+    authorized_tab_id: tabId,
+    target_origin: "https://web.whatsapp.com",
+    target_url: "https://web.whatsapp.com/",
+    last_known_title: "WhatsApp Web",
+    state: "AWAITING_APPROVAL",
+    outcome_status: "pending",
+    completed_step_ids: [],
+    total_steps: 1,
+    next_step_index: 0,
+    step_summaries: [
+      {
+        step_id: "s1",
+        capability: "whatsapp.send_message",
+        state: "AWAITING_APPROVAL",
+        outcome_status: "pending",
+        requires_approval: true,
+      },
+    ],
+    dispatched_side_effect: false,
+    was_uncertain: false,
+    recoverable: false,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  });
+  store.close();
+  const reopened = new TaskStoreRepository(
+    path.join(dir, "tasks.sqlite"),
+    protector,
+  );
+  const restored = reopened.listTaskCheckpoints(Date.now(), true);
+  assert.equal(restored[0].recoverable, false);
+  assert.equal(restored[0].state, "INTERRUPTED");
+  reopened.close();
+});
+
+test("Assistant UI renders opt-in WhatsApp settings, specialized Confirm external WhatsApp message card, and hides from Private shell", async () => {
+  const dom = new JSDOM(await readFile("dist/index.html", "utf8"), {
+    runScripts: "outside-only",
+  });
+  const { window } = dom;
+  const doc = window.document;
+
+  let toggledValue = null;
+  let openClicked = false;
+  let changedCb = () => {};
+  const normalState = {
+    tabs: [
+      {
+        id: "t1",
+        title: "WhatsApp Acceptance Fixture",
+        url: "http://127.0.0.1:41234/",
+        loading: false,
+        back: false,
+        forward: false,
+        error: "",
+      },
+    ],
+    active: "t1",
+    backend: "Online",
+    assistantReady: true,
+    whatsapp: {
+      enabled: false,
+      open_tab_id: "t1",
+      open_environment: "local_acceptance_fixture",
+      session_readiness: "disabled",
+    },
+    assistant: null,
+  };
+  window.yashna = {
+    showDownloads: async () => {},
+    openPrivate: async () => {},
+    showLibrary: async () => {},
+    tab: async () => {},
+    navigate: async () => {},
+    action: async () => {},
+    runAssistant: async () => normalState.assistant,
+    approveAssistant: async () => normalState.assistant,
+    rejectAssistant: async () => normalState.assistant,
+    setWhatsAppEnabled: async (en) => {
+      toggledValue = en;
+      changedCb({
+        ...normalState,
+        whatsapp: {
+          enabled: en,
+          open_tab_id: "t1",
+          open_environment: "local_acceptance_fixture",
+          session_readiness: en ? "fixture_open" : "disabled",
+        },
+      });
+      return { enabled: en };
+    },
+    openWhatsApp: async () => {
+      openClicked = true;
+      return { ok: true, tab_id: "t1" };
+    },
+    clearWhatsAppContext: async () => {},
+    state: async () => normalState,
+    listen: (cb) => {
+      changedCb = cb;
+      return () => {};
+    },
+  };
+  try {
+    window.eval(await readFile("dist/ui.js", "utf8"));
+    const waitEl = async (pred) => {
+      for (let i = 0; i < 40; i++) {
+        const res = pred();
+        if (res) return res;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw Error("Element wait timeout");
+    };
+    const waToggle = await waitEl(() =>
+      doc.querySelector("[aria-label='Enable WhatsApp integration']"),
+    );
+    assert.equal(waToggle.checked, false);
+    waToggle.click();
+    const openBtn = await waitEl(() => {
+      const btn = Array.from(doc.querySelectorAll("button")).find((b) =>
+        b.textContent.includes("Open WhatsApp"),
+      );
+      return toggledValue === true && waToggle.checked && btn && !btn.disabled
+        ? btn
+        : null;
+    });
+    openBtn.click();
+    await waitEl(() => openClicked === true);
+
+    changedCb({
+      ...normalState,
+      whatsapp: {
+        enabled: true,
+        open_tab_id: "t1",
+        open_environment: "local_acceptance_fixture",
+        session_readiness: "fixture_open",
+      },
+      assistant: {
+        command_id: "cmd-wa-ui",
+        task_id: "cmd-wa-ui",
+        state: "AWAITING_APPROVAL",
+        dispatch_stage: "AWAITING_APPROVAL",
+        capability: "whatsapp.send_message",
+        intent_source: "deterministic",
+        authorized_tab_id: "t1",
+        execution_scope: "normal",
+        proposal: {
+          proposal_id: "p-wa-1",
+          command_id: "cmd-wa-ui",
+          step_id: "s1",
+          capability: "whatsapp.send_message",
+          action_label:
+            "Send WhatsApp message to Sathwika Sharma [TEST FIXTURE]",
+          target_tab_id: "t1",
+          target_tab_title: "WhatsApp",
+          target_scope: "normal",
+          destination: "http://127.0.0.1:41234",
+          expected_effect: "Send hi",
+          parameters: {},
+          document_revision: 1,
+          page_url: "http://127.0.0.1:41234/",
+          session_id: "sess-1234",
+          binding_digest: "a".repeat(64),
+          created_at: "2026-12-10T00:00:00Z",
+          expires_at: "2026-12-10T00:01:00Z",
+          single_use: true,
+          status: "pending",
+        },
+        message_proposal: {
+          proposal_id: "p-wa-1",
+          command_id: "cmd-wa-ui",
+          session_id: "sess-1234",
+          authorized_tab_id: "t1",
+          origin: "http://127.0.0.1:41234",
+          environment_mode: "local_acceptance_fixture",
+          verified_recipient_name: "Sathwika Sharma",
+          verified_chat_id: "chat-sathwika-a",
+          recipient_kind: "individual",
+          exact_message_text: "hi there!",
+          replace_draft: false,
+          document_revision: 1,
+          conversation_revision: "1:chat-sathwika-a:out:0",
+          emergency_generation: 0,
+          created_at: "2026-12-10T00:00:00Z",
+          expires_at: "2026-12-10T00:01:00Z",
+          single_use: true,
+          binding_digest: "b".repeat(64),
+          status: "pending",
+        },
+        started_at: "2026-12-10T00:00:00Z",
+      },
+    });
+    const card = await waitEl(() =>
+      doc.querySelector(".assistant-message-proposal"),
+    );
+    assert.match(card.textContent, /Confirm external WhatsApp message/);
+    assert.match(card.textContent, /LOCAL TEST FIXTURE/);
+    assert.match(card.textContent, /Sathwika Sharma/);
+    assert.equal(
+      doc.querySelector("[data-whatsapp-exact-message='true']").textContent,
+      "hi there!",
+    );
+    assert.ok(
+      Array.from(card.querySelectorAll("button")).some((b) =>
+        b.textContent.includes("Approve & Send"),
+      ),
+    );
+  } finally {
+    window.close();
+  }
+
+  // Private shell must hide Assistant sidebar, WhatsApp settings, and message proposals completely
+  const privDom = new JSDOM(await readFile("dist/index.html", "utf8"), {
+    runScripts: "outside-only",
+  });
+  const privWin = privDom.window;
+  privWin.document.body.classList.add("private");
+  privWin.yashna = {
+    openPrivate: async () => {},
+    tab: async () => {},
+    navigate: async () => {},
+    action: async () => {},
+    state: async () => ({
+      tabs: [
+        {
+          id: "tp1",
+          title: "Private Tab",
+          url: "about:blank",
+          loading: false,
+          back: false,
+          forward: false,
+          error: "",
+        },
+      ],
+      active: "tp1",
+      backend: "Offline",
+      assistantReady: false,
+      assistant: null,
+    }),
+    listen: () => () => {},
+  };
+  try {
+    privWin.eval(await readFile("dist/ui.js", "utf8"));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(privWin.document.querySelector(".whatsapp-settings"), null);
+    assert.equal(
+      privWin.document.querySelector(
+        "[aria-label='Enable WhatsApp integration']",
+      ),
+      null,
+    );
+    assert.equal(
+      privWin.document.querySelector(".assistant-message-proposal"),
+      null,
+    );
+  } finally {
+    privWin.close();
+  }
+});

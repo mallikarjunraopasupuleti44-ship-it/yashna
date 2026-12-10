@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import re
 import time
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 from yashna.adapters import AdapterRegistry
 from yashna.ai.provider import DisabledLocalModelProvider, LocalModelProvider
 from yashna.automation.resources import ResourceManager
+from yashna.config import WhatsAppSettings
 
 from .conversation import ConversationSession, ConversationStore, PendingClarification
 from .intent import (
@@ -37,6 +39,9 @@ from .models import (
     ConversationActionOutput,
     ExecutionMetrics,
     ExecutionPlan,
+    MessageDispatchStage,
+    MessageProposal,
+    MessagingIntent,
     PageStructureOutput,
     PlanStep,
     PlanStepResult,
@@ -50,7 +55,9 @@ from .registry import _BLOCKED_ACTION_LABEL_RE, ToolDefinition, ToolRegistry
 from .validator import (
     CommandValidationError,
     CommandValidator,
+    compute_message_proposal_digest,
     compute_proposal_digest,
+    verify_message_proposal_digest,
     verify_proposal_digest,
 )
 
@@ -253,6 +260,17 @@ def _describe_proposal(
         tgt = args.get("target_checked")
         verb = "Check" if tgt is True else ("Uncheck" if tgt is False else "Toggle")
         return (f"{verb} control", origin, None, f"{verb} visible control '{el_name}'")
+    if cap == "whatsapp.send_message":
+        recipient = str(args.get("verified_recipient_name") or "contact")
+        msg_preview = str(args.get("exact_message_text") or "")
+        wa_origin = str(args.get("target_origin") or origin)
+        env_tag = "" if wa_origin == "https://web.whatsapp.com" else " [TEST FIXTURE]"
+        return (
+            f"Send WhatsApp message to {recipient}{env_tag}",
+            origin,
+            None,
+            f"Send WhatsApp message to individual chat '{recipient}'{env_tag}: \"{msg_preview}\"",
+        )
     direction = str(args.get("direction") or "down")
     return (
         "Scroll webpage",
@@ -267,6 +285,8 @@ class _ApprovalEntry:
     proposal: ActionProposal
     expires_mono: float
     session_id: str
+    message_proposal: MessageProposal | None = None
+    dedup_key: str | None = None
     consumed: bool = False
     decision_event: asyncio.Event = field(default_factory=asyncio.Event)
     decision: Literal["approve", "reject", "cancel"] | None = None
@@ -316,6 +336,9 @@ class _CommandRecord:
     plan: ExecutionPlan | None = None
     steps: list[PlanStepResult] = field(default_factory=list)
     proposal: ActionProposal | None = None
+    message_proposal: MessageProposal | None = None
+    dispatch_stage: MessageDispatchStage | None = None
+    messaging_intent: MessagingIntent | None = None
     output: dict[str, Any] | None = None
     error: CommandError | None = None
     clarification: str | None = None
@@ -400,6 +423,9 @@ class _CommandRecord:
             plan=self.plan,
             steps=list(self.steps),
             proposal=self.proposal,
+            message_proposal=self.message_proposal,
+            dispatch_stage=self.dispatch_stage,
+            messaging_intent=self.messaging_intent,
             output=self.output,
             error=self.error,
             clarification=self.clarification,
@@ -425,24 +451,102 @@ class CommandCoordinator:
         conversations: ConversationStore | None = None,
         adapters: AdapterRegistry | None = None,
         resource_manager: ResourceManager | None = None,
+        whatsapp_settings: WhatsAppSettings | None = None,
         max_retained_commands: int = 200,
     ) -> None:
         self.registry = registry or ToolRegistry()
         self.local_model = local_model or DisabledLocalModelProvider()
+        self.whatsapp_settings = whatsapp_settings or WhatsAppSettings.from_env()
         self.recognizer = recognizer or IntentRecognizer(
-            self.registry, local_model=self.local_model
+            self.registry,
+            local_model=self.local_model,
+            whatsapp_enabled=self.whatsapp_settings.enabled,
         )
         self.validator = validator or CommandValidator(self.registry)
         self.dispatcher: ActionDispatcher = dispatcher or HttpBrokerDispatcher()
         self.conversations = conversations or ConversationStore()
-        self.adapters = adapters or AdapterRegistry()
+        self.adapters = adapters or AdapterRegistry(
+            whatsapp_enabled=self.whatsapp_settings.enabled,
+            allow_whatsapp_fixture=self.whatsapp_settings.allow_local_fixture,
+        )
+        self.adapters.whatsapp.set_enabled(self.whatsapp_settings.enabled)
+        self.recognizer.set_whatsapp_enabled(self.whatsapp_settings.enabled)
         self.resource_manager = resource_manager or ResourceManager()
         self._records: dict[str, _CommandRecord] = {}
         self._approvals: dict[str, _ApprovalEntry] = {}
+        self._in_flight_message_keys: set[str] = set()
+        self._recent_message_keys: dict[str, float] = {}
         self._max_retained = max(10, max_retained_commands)
         self._emergency_generation = 0
         self._record_observer: Callable[[CommandResult], None] | None = None
         self._task_controller: Any | None = None
+
+    @staticmethod
+    def _message_dedup_key(
+        session_id: str, verified_chat_id: str, exact_message_text: str
+    ) -> str:
+        raw = f"{session_id}|{verified_chat_id}|{exact_message_text}".encode()
+        return hashlib.sha256(raw).hexdigest()
+
+    @property
+    def whatsapp_enabled(self) -> bool:
+        return self.adapters.whatsapp.enabled
+
+    def get_whatsapp_settings(self) -> dict[str, Any]:
+        return {
+            "enabled": self.whatsapp_enabled,
+            "allow_local_fixture": self.whatsapp_settings.allow_local_fixture,
+            "max_message_chars": self.whatsapp_settings.max_message_chars,
+            "approval_ttl_ms": self.whatsapp_settings.approval_ttl_ms,
+            "send_verify_timeout_ms": self.whatsapp_settings.send_verify_timeout_ms,
+            "default_background": self.whatsapp_settings.default_background,
+            "adapter_version": self.adapters.whatsapp.adapter_version,
+            "supported_origins": list(self.adapters.whatsapp.supported_origins),
+        }
+
+    async def configure_whatsapp(self, *, enabled: bool) -> dict[str, Any]:
+        want = bool(enabled)
+        self.adapters.whatsapp.set_enabled(want)
+        self.recognizer.set_whatsapp_enabled(want)
+        if not want:
+            for cid, rec in list(self._records.items()):
+                if rec.state not in TERMINAL_TASK_STATES and (
+                    rec.message_proposal is not None
+                    or rec.messaging_intent is not None
+                    or (rec.capability or "").startswith("whatsapp.")
+                ):
+                    await self.cancel(cid)
+            for entry in self._approvals.values():
+                if not entry.consumed and (
+                    entry.message_proposal is not None
+                    or entry.proposal.capability.startswith("whatsapp.")
+                ):
+                    entry.consumed = True
+                    entry.decision = "cancel"
+                    entry.proposal = entry.proposal.model_copy(
+                        update={"status": "rejected"}
+                    )
+                    if entry.message_proposal is not None:
+                        entry.message_proposal = entry.message_proposal.model_copy(
+                            update={"status": "rejected"}
+                        )
+                    entry.decision_event.set()
+            for conv in self.conversations._sessions.values():
+                if conv.pending_clarification is not None and (
+                    conv.pending_clarification.pending_messaging
+                    or conv.pending_clarification.clarification_kind
+                    in {
+                        "ambiguous_contact",
+                        "missing_message_text",
+                        "missing_recipient",
+                        "missing_messaging_app",
+                        "confirm_replace_draft",
+                        "whatsapp_not_logged_in",
+                    }
+                ):
+                    conv.pending_clarification = None
+            self._in_flight_message_keys.clear()
+        return self.get_whatsapp_settings()
 
     @property
     def emergency_generation(self) -> int:
@@ -810,10 +914,50 @@ class CommandCoordinator:
                 "APPROVAL_NOT_PENDING", "Command is no longer awaiting approval."
             )
 
+        if entry.message_proposal is not None:
+            if not self.whatsapp_enabled:
+                raise CommandValidationError(
+                    "CAPABILITY_NOT_ALLOWED",
+                    "WhatsApp Web integration is disabled.",
+                )
+            mp = entry.message_proposal
+            if mp.emergency_generation != self._emergency_generation:
+                entry.consumed = True
+                entry.decision = "cancel"
+                entry.decision_event.set()
+                raise CommandValidationError(
+                    "EMERGENCY_STOPPED",
+                    "Message proposal was invalidated by Emergency Stop.",
+                )
+            if not verify_message_proposal_digest(mp):
+                entry.consumed = True
+                entry.decision = "reject"
+                entry.decision_event.set()
+                raise CommandValidationError(
+                    "APPROVAL_INVALIDATED",
+                    "Message proposal integrity check failed.",
+                )
+            if entry.dedup_key:
+                now_m = time.monotonic()
+                if entry.dedup_key in self._in_flight_message_keys or (
+                    now_m - self._recent_message_keys.get(entry.dedup_key, -999.0) < 4.0
+                ):
+                    raise CommandValidationError(
+                        "DUPLICATE_MESSAGE_PREVENTED",
+                        "Duplicate message dispatch prevented for active or just-sent identical request.",
+                    )
+                self._in_flight_message_keys.add(entry.dedup_key)
+
         entry.consumed = True
         entry.decision = "approve"
         entry.proposal = entry.proposal.model_copy(update={"status": "approved"})
         record.proposal = entry.proposal
+        if entry.message_proposal is not None:
+            entry.message_proposal = entry.message_proposal.model_copy(
+                update={"status": "approved"}
+            )
+            record.message_proposal = entry.message_proposal
+            record.dispatch_stage = "AUTHORIZED"
         entry.decision_event.set()
         await asyncio.sleep(0)
         return record.snapshot()
@@ -857,6 +1001,12 @@ class CommandCoordinator:
         entry.decision = "reject"
         entry.proposal = entry.proposal.model_copy(update={"status": "rejected"})
         record.proposal = entry.proposal
+        if entry.message_proposal is not None:
+            entry.message_proposal = entry.message_proposal.model_copy(
+                update={"status": "rejected"}
+            )
+            record.message_proposal = entry.message_proposal
+            record.dispatch_stage = "REJECTED"
         entry.decision_event.set()
         await asyncio.sleep(0)
         return record.snapshot()
@@ -900,7 +1050,12 @@ class CommandCoordinator:
                 entry.proposal = entry.proposal.model_copy(
                     update={"status": "rejected"}
                 )
+                if entry.message_proposal is not None:
+                    entry.message_proposal = entry.message_proposal.model_copy(
+                        update={"status": "rejected"}
+                    )
                 entry.decision_event.set()
+        self._in_flight_message_keys.clear()
         if session_id:
             conv = self.conversations.get_or_create(session_id)
             conv.pending_clarification = None
@@ -1110,6 +1265,7 @@ class CommandCoordinator:
         tab_id: str,
         session_id: str,
         timeout_ms: int,
+        arguments: dict[str, Any] | None = None,
     ) -> BrokerActionResult:
         req = BrokerActionRequest(
             action_id=str(uuid4()),
@@ -1121,7 +1277,7 @@ class CommandCoordinator:
             execution_scope="normal",
             session_id=session_id,
             deadline_ms=max(100, min(timeout_ms, 8000)),
-            arguments={},
+            arguments=dict(arguments or {}),
         )
         record.pending_action = req
         self._emit(record)
@@ -1695,6 +1851,502 @@ class CommandCoordinator:
             source="deterministic",
         )
 
+    async def _resolve_whatsapp_workflow(
+        self,
+        record: _CommandRecord,
+        submission: CommandSubmission,
+        resolution: PlanResolution,
+        conv: ConversationSession,
+        session_id: str,
+        remaining_ms: int,
+    ) -> tuple[PlanResolution, CommandSubmission]:
+        wa_act = resolution.whatsapp_action
+        if wa_act is None:
+            return (
+                PlanResolution(
+                    status="unsupported",
+                    reason="Missing WhatsApp workflow action details.",
+                ),
+                submission,
+            )
+        if not self.whatsapp_enabled:
+            return (
+                PlanResolution(
+                    status="disallowed",
+                    error_code="CAPABILITY_NOT_ALLOWED",
+                    reason="WhatsApp Web integration is disabled. Enable it in Assistant WhatsApp settings to proceed.",
+                ),
+                submission,
+            )
+        if submission.execution_scope != "normal":
+            return (
+                PlanResolution(
+                    status="disallowed",
+                    error_code="PRIVATE_WINDOW_REJECTED",
+                    reason="WhatsApp Web integration is disabled in private browsing windows.",
+                ),
+                submission,
+            )
+
+        target_tab_id = submission.authorized_tab_id
+        bctx = submission.browser_context
+        if bctx and bctx.open_tabs:
+            active_match = next(
+                (
+                    t
+                    for t in bctx.open_tabs
+                    if t.tab_id == target_tab_id
+                    and not t.is_blank
+                    and self.adapters.whatsapp.matches_origin(
+                        "/".join(t.sanitized_url.split("/")[:3]), t.title
+                    )
+                ),
+                None,
+            )
+            if active_match is None:
+                wa_tab = next(
+                    (
+                        t
+                        for t in bctx.open_tabs
+                        if not t.is_blank
+                        and self.adapters.whatsapp.matches_origin(
+                            "/".join(t.sanitized_url.split("/")[:3]), t.title
+                        )
+                    ),
+                    None,
+                )
+                if wa_tab is not None:
+                    target_tab_id = wa_tab.tab_id
+                elif wa_act.kind == "send_message":
+                    return (
+                        PlanResolution(
+                            status="ambiguous",
+                            reason="WhatsApp Web is not open in an authorized normal tab.",
+                            error_code="WHATSAPP_NOT_OPEN",
+                            clarification="WhatsApp is not open. Open WhatsApp Web, sign in, and say 'continue'.",
+                            clarification_kind="whatsapp_not_logged_in",
+                            clarification_subject="whatsapp",
+                            pending_messaging={
+                                "recipient_query": wa_act.recipient_query,
+                                "exact_message_text": wa_act.exact_message_text,
+                                "selected_chat_id": wa_act.selected_chat_id,
+                                "replace_draft": wa_act.replace_draft,
+                            },
+                        ),
+                        submission,
+                    )
+
+        exec_mode = submission.execution_mode
+        if (
+            wa_act.kind == "send_message"
+            and target_tab_id != submission.authorized_tab_id
+            and self.whatsapp_settings.default_background
+        ):
+            exec_mode = "background"
+
+        if (
+            target_tab_id != submission.authorized_tab_id
+            or exec_mode != submission.execution_mode
+        ):
+            submission = submission.model_copy(
+                update={
+                    "authorized_tab_id": target_tab_id,
+                    "execution_mode": exec_mode,
+                }
+            )
+            record.authorized_tab_id = target_tab_id
+            record.execution_mode = exec_mode
+
+        t_sess = time.perf_counter()
+        sess_res = await self._dispatch_read_preflight(
+            record,
+            "whatsapp.session_status",
+            target_tab_id,
+            session_id,
+            max(100, remaining_ms),
+        )
+        record.inspect_ms += max(0, int((time.perf_counter() - t_sess) * 1000))
+        if not sess_res.ok:
+            return (
+                PlanResolution(
+                    status="failed",
+                    error_code=sess_res.error_code or "WHATSAPP_SESSION_UNAVAILABLE",
+                    reason=sess_res.error_message
+                    or "Could not inspect WhatsApp Web session in authorized tab.",
+                ),
+                submission,
+            )
+        s_data = dict(sess_res.data or {})
+        origin = str(s_data.get("origin") or "")
+        if not origin and str(s_data.get("sanitized_url", "")).startswith("http"):
+            origin = "/".join(str(s_data["sanitized_url"]).split("/")[:3])
+        title = str(
+            s_data.get("title")
+            or (
+                "WhatsApp"
+                if origin == "https://web.whatsapp.com"
+                else "WhatsApp Acceptance Fixture"
+            )
+        )
+        doc_rev = int(s_data.get("document_revision", s_data.get("doc_revision", 0)))
+        page_state = str(s_data.get("page_state") or "not_whatsapp")
+        login_state = str(s_data.get("login_state") or "unknown")
+        if s_data.get("sanitized_url"):
+            record.target_url = str(s_data["sanitized_url"])
+        if origin:
+            record.target_origin = origin
+        if title:
+            record.target_title = title
+
+        if (
+            not self.adapters.whatsapp.matches_origin(origin, title)
+            or page_state == "not_whatsapp"
+        ):
+            return (
+                PlanResolution(
+                    status="failed",
+                    error_code="ORIGIN_MISMATCH",
+                    reason="Active target tab is not an authorized WhatsApp Web session.",
+                ),
+                submission,
+            )
+
+        if wa_act.kind == "session_status":
+            step = PlanStep(
+                step_id="s1",
+                action_id=f"{record.command_id}-s1",
+                capability="whatsapp.session_status",
+                authorized_tab_id=target_tab_id,
+                execution_scope="normal",
+                expected_output="WhatsAppSessionOutput",
+                arguments={},
+                target_origin=origin,
+                expected_doc_revision=doc_rev,
+                verification_method="whatsapp_session_state",
+            )
+            return (
+                PlanResolution(
+                    status="matched",
+                    plan=ExecutionPlan(
+                        command_id=record.command_id,
+                        authorized_tab_id=target_tab_id,
+                        execution_scope="normal",
+                        interpretation="Check WhatsApp Web session readiness",
+                        source=resolution.source,
+                        model_name=resolution.model_name,
+                        requires_approval=False,
+                        steps=[step],
+                    ),
+                    source=resolution.source,
+                    model_name=resolution.model_name,
+                    model_latency_ms=resolution.model_latency_ms,
+                ),
+                submission,
+            )
+
+        record.messaging_intent = wa_act.messaging_intent
+        record.dispatch_stage = "PREPARED"
+
+        if len(wa_act.exact_message_text) > self.whatsapp_settings.max_message_chars:
+            return (
+                PlanResolution(
+                    status="disallowed",
+                    error_code="MESSAGE_TOO_LONG",
+                    reason=(
+                        f"Message exceeds maximum allowed length of "
+                        f"{self.whatsapp_settings.max_message_chars} characters."
+                    ),
+                ),
+                submission,
+            )
+
+        if page_state == "qr_login_required" or login_state == "logged_out":
+            return (
+                PlanResolution(
+                    status="ambiguous",
+                    error_code="WHATSAPP_NOT_LOGGED_IN",
+                    reason="WhatsApp is not logged in. Please sign in.",
+                    clarification="WhatsApp is not logged in. Please sign in.",
+                    clarification_kind="whatsapp_not_logged_in",
+                    clarification_subject="whatsapp",
+                    pending_messaging={
+                        "recipient_query": wa_act.recipient_query,
+                        "exact_message_text": wa_act.exact_message_text,
+                        "selected_chat_id": wa_act.selected_chat_id,
+                        "replace_draft": wa_act.replace_draft,
+                    },
+                ),
+                submission,
+            )
+        if page_state == "expired" or login_state == "expired":
+            return (
+                PlanResolution(
+                    status="failed",
+                    error_code="WHATSAPP_SESSION_EXPIRED",
+                    reason="WhatsApp session expired. Please reconnect WhatsApp Web manually before sending.",
+                ),
+                submission,
+            )
+        if page_state == "layout_changed":
+            return (
+                PlanResolution(
+                    status="failed",
+                    error_code="WHATSAPP_LAYOUT_CHANGED",
+                    reason="WhatsApp Web layout changed and expected controls could not be verified.",
+                ),
+                submission,
+            )
+
+        t_res = time.perf_counter()
+        res_rec = await self._dispatch_read_preflight(
+            record,
+            "whatsapp.resolve_recipient",
+            target_tab_id,
+            session_id,
+            max(100, remaining_ms),
+            arguments={
+                "recipient_query": wa_act.recipient_query,
+                "selected_chat_id": wa_act.selected_chat_id or None,
+            },
+        )
+        record.resolution_ms += max(0, int((time.perf_counter() - t_res) * 1000))
+        if not res_rec.ok:
+            return (
+                PlanResolution(
+                    status="failed",
+                    error_code=res_rec.error_code or "WHATSAPP_RESOLVE_FAILED",
+                    reason=res_rec.error_message
+                    or f"Failed to resolve WhatsApp recipient '{wa_act.recipient_query}'.",
+                ),
+                submission,
+            )
+        rdata = dict(res_rec.data or {})
+        r_page_state = str(rdata.get("page_state") or page_state)
+        if r_page_state == "expired":
+            return (
+                PlanResolution(
+                    status="failed",
+                    error_code="WHATSAPP_SESSION_EXPIRED",
+                    reason="WhatsApp session expired during contact lookup.",
+                ),
+                submission,
+            )
+        if r_page_state == "qr_login_required":
+            return (
+                PlanResolution(
+                    status="ambiguous",
+                    error_code="WHATSAPP_NOT_LOGGED_IN",
+                    reason="WhatsApp is not logged in. Please sign in.",
+                    clarification="WhatsApp is not logged in. Please sign in.",
+                    clarification_kind="whatsapp_not_logged_in",
+                    clarification_subject="whatsapp",
+                    pending_messaging={
+                        "recipient_query": wa_act.recipient_query,
+                        "exact_message_text": wa_act.exact_message_text,
+                        "selected_chat_id": wa_act.selected_chat_id,
+                        "replace_draft": wa_act.replace_draft,
+                    },
+                ),
+                submission,
+            )
+        if r_page_state == "layout_changed":
+            return (
+                PlanResolution(
+                    status="failed",
+                    error_code="WHATSAPP_LAYOUT_CHANGED",
+                    reason="WhatsApp Web layout changed unexpectedly; message preparation halted.",
+                ),
+                submission,
+            )
+
+        dis = self.adapters.whatsapp.disambiguate_candidates(
+            wa_act.recipient_query,
+            list(rdata.get("candidates") or []),
+            selected_chat_id=wa_act.selected_chat_id or None,
+        )
+        dis_status = dis["status"]
+        if dis_status == "group_only":
+            return (
+                PlanResolution(
+                    status="disallowed",
+                    error_code="WHATSAPP_GROUP_REJECTED",
+                    reason=str(
+                        dis.get("reason")
+                        or "Group and broadcast chats are disabled; select an individual conversation."
+                    ),
+                ),
+                submission,
+            )
+        if dis_status == "not_found":
+            return (
+                PlanResolution(
+                    status="failed",
+                    error_code="WHATSAPP_CONTACT_NOT_FOUND",
+                    reason=str(
+                        dis.get("reason")
+                        or f"No WhatsApp contact matched '{wa_act.recipient_query}'."
+                    ),
+                ),
+                submission,
+            )
+        if dis_status == "ambiguous":
+            cands = [
+                {
+                    "label": str(c["display_name"]),
+                    "chat_id": str(c["chat_id"]),
+                    "kind": str(c.get("recipient_kind", "individual")),
+                    "match_type": str(c.get("match_type", "partial")),
+                }
+                for c in (dis.get("candidates") or [])
+            ]
+            names = ", ".join(
+                f"{idx}. {c['label']}" for idx, c in enumerate(cands, start=1)
+            )
+            base_reason = str(
+                dis.get("reason")
+                or f"Multiple contacts match '{wa_act.recipient_query}'."
+            )
+            return (
+                PlanResolution(
+                    status="ambiguous",
+                    reason=(
+                        f"{base_reason} Options: {names}."
+                        if names and names not in base_reason
+                        else base_reason
+                    ),
+                    clarification=f"Which {wa_act.recipient_query} do you mean?",
+                    clarification_kind="ambiguous_contact",
+                    clarification_subject=wa_act.recipient_query,
+                    candidates=cands,
+                    pending_messaging={
+                        "recipient_query": wa_act.recipient_query,
+                        "exact_message_text": wa_act.exact_message_text,
+                        "selected_chat_id": "",
+                        "replace_draft": wa_act.replace_draft,
+                    },
+                ),
+                submission,
+            )
+
+        selected = dis["selected"]
+        verified_chat_id = str(selected["chat_id"])
+        verified_name = str(selected["display_name"])
+        active_chat_id = str(rdata.get("active_chat_id") or "")
+        active_kind = str(
+            rdata.get("active_recipient_kind")
+            or selected.get("recipient_kind")
+            or "individual"
+        )
+        if active_chat_id and active_chat_id != verified_chat_id:
+            return (
+                PlanResolution(
+                    status="failed",
+                    error_code="WRONG_RECIPIENT_PREVENTED",
+                    reason=(
+                        f"Active conversation '{active_chat_id}' did not match intended "
+                        f"recipient '{verified_name}'."
+                    ),
+                ),
+                submission,
+            )
+        if active_kind != "individual":
+            return (
+                PlanResolution(
+                    status="disallowed",
+                    error_code="WHATSAPP_GROUP_REJECTED",
+                    reason="Group and broadcast chats are disabled; individual contact required.",
+                ),
+                submission,
+            )
+
+        has_draft = bool(rdata.get("has_unsent_draft"))
+        if has_draft and not wa_act.replace_draft:
+            draft_chars = int(rdata.get("draft_char_count", 0))
+            return (
+                PlanResolution(
+                    status="ambiguous",
+                    reason="Target WhatsApp conversation already contains an unsent draft.",
+                    clarification=(
+                        f"There is already an unsent draft ({draft_chars} chars) in "
+                        f"{verified_name}'s chat. Should I replace it?"
+                    ),
+                    clarification_kind="confirm_replace_draft",
+                    clarification_subject=verified_name,
+                    pending_messaging={
+                        "recipient_query": verified_name,
+                        "exact_message_text": wa_act.exact_message_text,
+                        "selected_chat_id": verified_chat_id,
+                        "replace_draft": True,
+                    },
+                ),
+                submission,
+            )
+
+        resolved_doc_rev = int(rdata.get("doc_revision", doc_rev))
+        conv_rev = str(
+            rdata.get("conversation_revision")
+            or f"doc-{resolved_doc_rev}-chat-{verified_chat_id}"
+        )
+        pre_out_count = int(rdata.get("pre_dispatch_out_count", 0))
+        last_out_sig = str(rdata.get("last_outgoing_signature") or "")
+        resolved_origin = str(rdata.get("origin") or origin)
+
+        step = PlanStep(
+            step_id="s1",
+            action_id=f"{record.command_id}-s1",
+            capability="whatsapp.send_message",
+            authorized_tab_id=target_tab_id,
+            execution_scope="normal",
+            expected_output="WhatsAppMessageSendOutput",
+            requires_approval=True,
+            arguments={
+                "verified_chat_id": verified_chat_id,
+                "verified_recipient_name": verified_name,
+                "recipient_kind": "individual",
+                "exact_message_text": wa_act.exact_message_text,
+                "replace_draft": wa_act.replace_draft,
+                "target_origin": resolved_origin,
+                "document_revision": resolved_doc_rev,
+                "conversation_revision": conv_rev,
+                "pre_dispatch_out_count": pre_out_count,
+                "expected_last_signature": last_out_sig,
+            },
+            target_origin=resolved_origin,
+            expected_doc_revision=resolved_doc_rev,
+            preconditions=[
+                f"origin:{resolved_origin}",
+                f"doc_revision:{resolved_doc_rev}",
+                f"verified_chat:{verified_chat_id}",
+                f"conversation_revision:{conv_rev}",
+                "recipient_kind:individual",
+                "single_use_message_proposal:true",
+            ],
+            expected_postconditions=[
+                f"outgoing_message_observed:{verified_chat_id}",
+                "non_retry_on_uncertain:true",
+            ],
+            verification_method="whatsapp_outgoing_dom",
+        )
+        return (
+            PlanResolution(
+                status="matched",
+                plan=ExecutionPlan(
+                    command_id=record.command_id,
+                    authorized_tab_id=target_tab_id,
+                    execution_scope="normal",
+                    interpretation=f"Send WhatsApp message to {verified_name}",
+                    source=resolution.source,
+                    model_name=resolution.model_name,
+                    requires_approval=True,
+                    steps=[step],
+                ),
+                source=resolution.source,
+                model_name=resolution.model_name,
+                model_latency_ms=resolution.model_latency_ms,
+            ),
+            submission,
+        )
+
     async def _handle_task_control_resolution(
         self,
         record: _CommandRecord,
@@ -1992,6 +2644,10 @@ class CommandCoordinator:
             resolution = await self._resolve_page_inspection(
                 record, submission, resolution, conv, session_id, remaining_ms
             )
+        elif resolution.status == "needs_whatsapp_workflow":
+            resolution, submission = await self._resolve_whatsapp_workflow(
+                record, submission, resolution, conv, session_id, remaining_ms
+            )
         record.planning_ms = max(0, int((time.perf_counter() - t_plan) * 1000))
 
         record.intent_source = resolution.source
@@ -2078,11 +2734,34 @@ class CommandCoordinator:
             return
 
         if resolution.status != "matched" or resolution.plan is None:
-            code = {
-                "disallowed": "CAPABILITY_NOT_ALLOWED",
-                "ambiguous": "AMBIGUOUS_INTENT",
-                "unsupported": "UNSUPPORTED_INTENT",
-            }[resolution.status]
+            if resolution.status == "failed":
+                err = CommandError(
+                    code=resolution.error_code or "COMMAND_FAILED",
+                    message=resolution.reason or "Command could not be completed.",
+                )
+                conv.add_turn(
+                    "assistant",
+                    err.message,
+                    command_id=record.command_id,
+                    tab_id=submission.authorized_tab_id,
+                    state=TaskState.FAILED.value,
+                )
+                self._transition(
+                    record,
+                    TaskState.FAILED,
+                    "Workflow failed closed",
+                    error=err,
+                    clarification=resolution.clarification,
+                )
+                return
+            code = (
+                resolution.error_code
+                or {
+                    "disallowed": "CAPABILITY_NOT_ALLOWED",
+                    "ambiguous": "AMBIGUOUS_INTENT",
+                    "unsupported": "UNSUPPORTED_INTENT",
+                }[resolution.status]
+            )
             if resolution.status == "ambiguous":
                 pending_actions_raw = [
                     item
@@ -2115,6 +2794,7 @@ class CommandCoordinator:
                     page_url=conv.last_url,
                     pending_page_actions=pending_actions_raw,
                     ambiguous_action_index=ambiguous_idx,
+                    pending_messaging=dict(resolution.pending_messaging),
                 )
             elif resolution.status == "disallowed":
                 conv.pending_clarification = None
@@ -2361,6 +3041,29 @@ class CommandCoordinator:
                             broker_result = await self.dispatcher.dispatch(
                                 action, timeout_seconds=remaining_ms / 1000.0
                             )
+                    elif step.capability == "whatsapp.send_message":
+                        chat_id = str(step.arguments.get("verified_chat_id", ""))
+                        msg_text = str(step.arguments.get("exact_message_text", ""))
+                        dedup_key = self._message_dedup_key(
+                            session_id, chat_id, msg_text
+                        )
+                        async with self.resource_manager.tab_guard(
+                            f"wa_chat:{chat_id}", exclusive=True
+                        ):
+                            record.dispatched_side_effect = True
+                            record.dispatch_stage = "DISPATCHING"
+                            self._update_step(
+                                record, idx, TaskState.EXECUTING, pending_action=action
+                            )
+                            try:
+                                broker_result = await self.dispatcher.dispatch(
+                                    action, timeout_seconds=remaining_ms / 1000.0
+                                )
+                            finally:
+                                self._in_flight_message_keys.discard(dedup_key)
+                                self._recent_message_keys[dedup_key] = time.monotonic()
+                            record.dispatch_stage = "VERIFYING"
+                            self._emit(record)
                     else:
                         record.dispatched_side_effect = True
                         self._update_step(
@@ -2373,8 +3076,18 @@ class CommandCoordinator:
                 step_dur = max(0, int((time.monotonic() - step_start) * 1000))
                 record.exec_ms += step_dur
                 if not broker_result.ok:
-                    is_uncertain = broker_result.error_code == "UNCERTAIN_OUTCOME"
+                    is_uncertain = broker_result.error_code in {
+                        "UNCERTAIN_OUTCOME",
+                        "UNCERTAIN_SEND_OUTCOME",
+                    }
                     term_st = TaskState.UNCERTAIN if is_uncertain else TaskState.FAILED
+                    if step.capability == "whatsapp.send_message":
+                        record.dispatch_stage = (
+                            "UNCERTAIN" if is_uncertain else "FAILED"
+                        )
+                        record.recoverable = False
+                    else:
+                        record.dispatched_side_effect = is_uncertain
                     err = CommandError(
                         code=broker_result.error_code or "BROKER_ERROR",
                         message=broker_result.error_message
@@ -2439,11 +3152,31 @@ class CommandCoordinator:
                     return
 
                 t_ver = time.perf_counter()
-                v_res = active_adapter.verify_action(
-                    step.capability,
-                    broker_data=validated,
-                    before_doc_revision=step.expected_doc_revision,
-                )
+                if step.capability == "whatsapp.send_message":
+                    v_res = self.adapters.whatsapp.verify_message_send(
+                        broker_data=validated,
+                        expected_chat_id=str(
+                            step.arguments.get("verified_chat_id", "")
+                        ),
+                        expected_recipient_name=str(
+                            step.arguments.get("verified_recipient_name", "")
+                        ),
+                        expected_message_text=str(
+                            step.arguments.get("exact_message_text", "")
+                        ),
+                        pre_doc_revision=int(
+                            step.arguments.get("document_revision", 0)
+                        ),
+                        pre_conv_revision=str(
+                            step.arguments.get("conversation_revision", "")
+                        ),
+                    )
+                else:
+                    v_res = active_adapter.verify_action(
+                        step.capability,
+                        broker_data=validated,
+                        before_doc_revision=step.expected_doc_revision,
+                    )
                 ver_ms = max(0, int((time.perf_counter() - t_ver) * 1000))
                 record.verify_ms += ver_ms
                 step_verif = ActionVerificationReport(
@@ -2459,6 +3192,11 @@ class CommandCoordinator:
                     term_st = (
                         TaskState.UNCERTAIN if v_res.uncertain else TaskState.FAILED
                     )
+                    if step.capability == "whatsapp.send_message":
+                        record.dispatch_stage = (
+                            "UNCERTAIN" if v_res.uncertain else "FAILED"
+                        )
+                        record.recoverable = False
                     err = CommandError(
                         code="UNCERTAIN_OUTCOME"
                         if v_res.uncertain
@@ -2505,6 +3243,12 @@ class CommandCoordinator:
                             update={"status": "consumed"}
                         )
                         record.proposal = entry.proposal
+                        if entry.message_proposal is not None:
+                            entry.message_proposal = entry.message_proposal.model_copy(
+                                update={"status": "consumed"}
+                            )
+                            record.message_proposal = entry.message_proposal
+                            record.dispatch_stage = "SENT"
             else:
                 recheck_res = await self._dispatch_read_preflight(
                     record,
@@ -2801,6 +3545,96 @@ class CommandCoordinator:
                 else None
             ),
         )
+        if step.capability == "whatsapp.send_message":
+            ttl_ms = max(100, min(remaining_ms, self.whatsapp_settings.approval_ttl_ms))
+            expires_at = (
+                datetime.now(UTC) + timedelta(milliseconds=ttl_ms)
+            ).isoformat()
+            digest = compute_proposal_digest(
+                proposal_id=proposal_id,
+                command_id=record.command_id,
+                step_id=step.step_id,
+                capability=step.capability,
+                target_tab_id=step.authorized_tab_id,
+                destination_tab_id=dest_tab_id,
+                destination=destination,
+                parameters=step.arguments,
+                document_revision=doc_rev,
+                page_url=page_url,
+                session_id=session_id,
+                expires_at=expires_at,
+                approved_steps=(
+                    [s.model_dump() for s in approved_steps_list]
+                    if approved_steps_list
+                    else None
+                ),
+            )
+            wa_origin = str(
+                step.arguments.get("target_origin")
+                or step.arguments.get("origin")
+                or step.target_origin
+                or (
+                    "/".join(page_url.split("/")[:3])
+                    if page_url.startswith("http")
+                    else ""
+                )
+            )
+            wa_env = self.adapters.whatsapp.classify_environment(wa_origin)
+            wa_name = str(step.arguments.get("verified_recipient_name") or "")
+            wa_chat_id = str(step.arguments.get("verified_chat_id") or "")
+            wa_text = str(step.arguments.get("exact_message_text") or "")
+            wa_replace_draft = bool(step.arguments.get("replace_draft", False))
+            wa_conv_rev = str(
+                step.arguments.get("conversation_revision")
+                or f"doc-{doc_rev}-chat-{wa_chat_id}"
+            )
+            wa_digest = compute_message_proposal_digest(
+                proposal_id=proposal_id,
+                command_id=record.command_id,
+                session_id=session_id,
+                authorized_tab_id=step.authorized_tab_id,
+                origin=wa_origin,
+                environment_mode=wa_env,
+                verified_recipient_name=wa_name,
+                verified_chat_id=wa_chat_id,
+                recipient_kind="individual",
+                exact_message_text=wa_text,
+                replace_draft=wa_replace_draft,
+                document_revision=doc_rev,
+                conversation_revision=wa_conv_rev,
+                emergency_generation=record.emergency_generation,
+                expires_at=expires_at,
+            )
+            msg_proposal: MessageProposal | None = MessageProposal(
+                proposal_id=proposal_id,
+                command_id=record.command_id,
+                session_id=session_id,
+                authorized_tab_id=step.authorized_tab_id,
+                origin=wa_origin,
+                environment_mode=(
+                    "live_whatsapp"
+                    if wa_env == "live_whatsapp"
+                    else "local_acceptance_fixture"
+                ),
+                verified_recipient_name=wa_name,
+                verified_chat_id=wa_chat_id,
+                recipient_kind="individual",
+                exact_message_text=wa_text,
+                replace_draft=wa_replace_draft,
+                document_revision=doc_rev,
+                conversation_revision=wa_conv_rev,
+                emergency_generation=record.emergency_generation,
+                created_at=created_at,
+                expires_at=expires_at,
+                binding_digest=wa_digest,
+            )
+            dedup_key = self._message_dedup_key(session_id, wa_chat_id, wa_text)
+            record.message_proposal = msg_proposal
+            record.dispatch_stage = "AWAITING_APPROVAL"
+        else:
+            msg_proposal = None
+            dedup_key = None
+
         proposal = ActionProposal(
             proposal_id=proposal_id,
             command_id=record.command_id,
@@ -2826,6 +3660,8 @@ class CommandCoordinator:
             proposal=proposal,
             expires_mono=time.monotonic() + (ttl_ms / 1000.0),
             session_id=session_id,
+            message_proposal=msg_proposal,
+            dedup_key=dedup_key,
         )
         self._approvals[proposal_id] = entry
 
@@ -2857,6 +3693,14 @@ class CommandCoordinator:
             entry.consumed = True
             entry.proposal = entry.proposal.model_copy(update={"status": "expired"})
             record.proposal = entry.proposal
+            if entry.message_proposal is not None:
+                entry.message_proposal = entry.message_proposal.model_copy(
+                    update={"status": "expired"}
+                )
+                record.message_proposal = entry.message_proposal
+                record.dispatch_stage = "CANCELLED"
+            if entry.dedup_key:
+                self._in_flight_message_keys.discard(entry.dedup_key)
             return (
                 CommandError(
                     code="APPROVAL_EXPIRED",
@@ -2870,6 +3714,14 @@ class CommandCoordinator:
             or record.state == TaskState.CANCELLED
             or record.emergency_generation != self._emergency_generation
         ):
+            if entry.message_proposal is not None:
+                entry.message_proposal = entry.message_proposal.model_copy(
+                    update={"status": "rejected"}
+                )
+                record.message_proposal = entry.message_proposal
+                record.dispatch_stage = "CANCELLED"
+            if entry.dedup_key:
+                self._in_flight_message_keys.discard(entry.dedup_key)
             return (
                 CommandError(
                     code="CANCELLED",
@@ -2879,6 +3731,14 @@ class CommandCoordinator:
             )
 
         if entry.decision != "approve":
+            if entry.message_proposal is not None:
+                entry.message_proposal = entry.message_proposal.model_copy(
+                    update={"status": "rejected"}
+                )
+                record.message_proposal = entry.message_proposal
+                record.dispatch_stage = "REJECTED"
+            if entry.dedup_key:
+                self._in_flight_message_keys.discard(entry.dedup_key)
             return (
                 CommandError(
                     code="ACTION_REJECTED_BY_USER",
@@ -2953,19 +3813,129 @@ class CommandCoordinator:
                 ),
                 None,
             )
+        if (
+            step.capability == "whatsapp.send_message"
+            and entry.message_proposal is not None
+        ):
+            mp = entry.message_proposal
+            if not self.whatsapp_enabled:
+                record.dispatch_stage = "CANCELLED"
+                if entry.dedup_key:
+                    self._in_flight_message_keys.discard(entry.dedup_key)
+                return (
+                    CommandError(
+                        code="CAPABILITY_NOT_ALLOWED",
+                        message="WhatsApp Web integration was disabled before dispatch.",
+                    ),
+                    None,
+                )
+            if mp.emergency_generation != self._emergency_generation:
+                record.dispatch_stage = "CANCELLED"
+                if entry.dedup_key:
+                    self._in_flight_message_keys.discard(entry.dedup_key)
+                return (
+                    CommandError(
+                        code="EMERGENCY_STOPPED",
+                        message="Message proposal was revoked by Emergency Stop.",
+                    ),
+                    None,
+                )
+            re_res = await self._dispatch_read_preflight(
+                record,
+                "whatsapp.resolve_recipient",
+                step.authorized_tab_id,
+                session_id,
+                post_remaining_ms,
+                arguments={
+                    "recipient_query": mp.verified_recipient_name,
+                    "selected_chat_id": mp.verified_chat_id,
+                },
+            )
+            if not re_res.ok:
+                record.dispatch_stage = "FAILED"
+                if entry.dedup_key:
+                    self._in_flight_message_keys.discard(entry.dedup_key)
+                return (
+                    CommandError(
+                        code=re_res.error_code or "APPROVAL_INVALIDATED",
+                        message=re_res.error_message
+                        or "Could not revalidate WhatsApp conversation before sending.",
+                    ),
+                    None,
+                )
+            rd = dict(re_res.data or {})
+            r_state = str(rd.get("page_state") or "ready")
+            if r_state in {
+                "qr_login_required",
+                "expired",
+                "layout_changed",
+                "not_whatsapp",
+            }:
+                record.dispatch_stage = "FAILED"
+                if entry.dedup_key:
+                    self._in_flight_message_keys.discard(entry.dedup_key)
+                return (
+                    CommandError(
+                        code="WHATSAPP_SESSION_EXPIRED"
+                        if r_state == "expired"
+                        else "APPROVAL_INVALIDATED",
+                        message=f"WhatsApp Web session entered state '{r_state}' before dispatch.",
+                    ),
+                    None,
+                )
+            got_chat = str(rd.get("active_chat_id") or "")
+            got_kind = str(rd.get("active_recipient_kind") or "individual")
+            got_conv_rev = str(
+                rd.get("conversation_revision") or mp.conversation_revision
+            )
+            if (
+                got_chat != mp.verified_chat_id
+                or got_kind != "individual"
+                or got_conv_rev != mp.conversation_revision
+            ):
+                entry.proposal = entry.proposal.model_copy(update={"status": "expired"})
+                entry.message_proposal = mp.model_copy(update={"status": "expired"})
+                record.proposal = entry.proposal
+                record.message_proposal = entry.message_proposal
+                record.dispatch_stage = "CANCELLED"
+                if entry.dedup_key:
+                    self._in_flight_message_keys.discard(entry.dedup_key)
+                return (
+                    CommandError(
+                        code="CONVERSATION_CHANGED",
+                        message="Active WhatsApp conversation changed before dispatch; send halted without retry.",
+                    ),
+                    None,
+                )
 
         self._transition(record, TaskState.EXECUTING, "User approved action; executing")
-        return (
-            None,
-            {
-                "proposal_id": proposal.proposal_id,
-                "binding_digest": proposal.binding_digest,
-                "document_revision": proposal.document_revision,
-                "page_url": proposal.page_url,
-                "expires_at": proposal.expires_at,
-                "session_id": proposal.session_id,
-            },
-        )
+        token_payload: dict[str, Any] = {
+            "proposal_id": proposal.proposal_id,
+            "binding_digest": proposal.binding_digest,
+            "document_revision": proposal.document_revision,
+            "page_url": proposal.page_url,
+            "expires_at": proposal.expires_at,
+            "session_id": proposal.session_id,
+        }
+        if entry.message_proposal is not None:
+            entry.message_proposal = entry.message_proposal.model_copy(
+                update={"status": "consumed"}
+            )
+            record.message_proposal = entry.message_proposal
+            token_payload.update(
+                {
+                    "message_proposal_id": entry.message_proposal.proposal_id,
+                    "message_digest": entry.message_proposal.binding_digest,
+                    "verified_chat_id": entry.message_proposal.verified_chat_id,
+                    "verified_recipient_name": entry.message_proposal.verified_recipient_name,
+                    "exact_message_text": entry.message_proposal.exact_message_text,
+                    "replace_draft": entry.message_proposal.replace_draft,
+                    "conversation_revision": entry.message_proposal.conversation_revision,
+                    "environment_mode": entry.message_proposal.environment_mode,
+                    "emergency_generation": entry.message_proposal.emergency_generation,
+                }
+            )
+        return (None, token_payload)
 
     @staticmethod
     def _update_conversation_after_step(

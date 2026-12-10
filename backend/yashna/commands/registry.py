@@ -22,6 +22,9 @@ from .models import (
     TabTextOutput,
     TabTitleOutput,
     TabUrlOutput,
+    WhatsAppMessageSendOutput,
+    WhatsAppRecipientResolveOutput,
+    WhatsAppSessionOutput,
     sanitize_http_url,
     sanitize_untrusted_text,
     sanitize_untrusted_title,
@@ -183,6 +186,67 @@ class PageWaitArgs(BaseModel):
     @field_validator("target_origin", mode="before")
     @classmethod
     def _v_wait_origin(cls, value: str) -> str:
+        return _validate_target_origin(value if isinstance(value, str) else "")
+
+
+class WhatsAppResolveArgs(BaseModel):
+    """Scoped WhatsApp contact search arguments (never harvests all contacts)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    recipient_query: str = Field(min_length=1, max_length=160)
+    selected_chat_id: str = Field(default="", max_length=160)
+    replace_draft: bool = False
+    target_origin: str = Field(default="", max_length=256)
+
+    @field_validator("recipient_query", "selected_chat_id", mode="before")
+    @classmethod
+    def _v_wa_q(cls, value: str) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+
+    @field_validator("target_origin", mode="before")
+    @classmethod
+    def _v_wa_res_origin(cls, value: str) -> str:
+        return _validate_target_origin(value if isinstance(value, str) else "")
+
+
+class WhatsAppSendArgs(BaseModel):
+    """Exact single-message dispatch arguments bound to verified individual conversation identity."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    verified_chat_id: str = Field(min_length=1, max_length=160)
+    verified_recipient_name: str = Field(min_length=1, max_length=160)
+    recipient_kind: Literal["individual"] = "individual"
+    exact_message_text: str = Field(min_length=1, max_length=500)
+    replace_draft: bool = False
+    target_origin: str = Field(min_length=8, max_length=256)
+    document_revision: int = Field(ge=0)
+    conversation_revision: str = Field(min_length=1, max_length=128)
+    pre_dispatch_out_count: int = Field(default=0, ge=0)
+    expected_last_signature: str = Field(default="", max_length=128)
+
+    @field_validator(
+        "verified_chat_id",
+        "verified_recipient_name",
+        "conversation_revision",
+        mode="before",
+    )
+    @classmethod
+    def _v_wa_id(cls, value: str) -> str:
+        return sanitize_untrusted_title(value if isinstance(value, str) else "", 160)
+
+    @field_validator("exact_message_text")
+    @classmethod
+    def _v_exact_msg(cls, value: str) -> str:
+        cleaned = sanitize_untrusted_text(value, 500)
+        if not cleaned.strip():
+            raise ValueError("Outgoing message text cannot be empty")
+        return cleaned
+
+    @field_validator("target_origin", mode="before")
+    @classmethod
+    def _v_wa_send_origin(cls, value: str) -> str:
         return _validate_target_origin(value if isinstance(value, str) else "")
 
 
@@ -575,6 +639,45 @@ class ToolRegistry:
                     output_model=PageActionOutput,
                     requires_approval=True,
                 ),
+                ToolDefinition(
+                    name="whatsapp.session_status",
+                    description="Inspect authorized WhatsApp Web session login/QR readiness without exposing credentials.",
+                    effect_class=EffectClass.READ_ONLY,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=8000,
+                    max_deadline_ms=20000,
+                    input_model=ReadOnlyTabArgs,
+                    output_model=WhatsAppSessionOutput,
+                    requires_approval=False,
+                ),
+                ToolDefinition(
+                    name="whatsapp.resolve_recipient",
+                    description="Search WhatsApp Web for a single recipient, distinguish individual vs group chats, and inspect draft state.",
+                    effect_class=EffectClass.READ_ONLY,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=12000,
+                    max_deadline_ms=25000,
+                    input_model=WhatsAppResolveArgs,
+                    output_model=WhatsAppRecipientResolveOutput,
+                    requires_approval=False,
+                ),
+                ToolDefinition(
+                    name="whatsapp.send_message",
+                    description="Enter and submit an explicitly approved individual plain-text WhatsApp message and verify outgoing evidence.",
+                    effect_class=EffectClass.EXTERNAL_MESSAGE,
+                    allowed_scopes=frozenset({"normal"}),
+                    requires_authorized_tab=True,
+                    requires_broker=True,
+                    default_deadline_ms=15000,
+                    max_deadline_ms=35000,
+                    input_model=WhatsAppSendArgs,
+                    output_model=WhatsAppMessageSendOutput,
+                    requires_approval=True,
+                ),
             ):
                 self.register(tool)
 
@@ -583,9 +686,12 @@ class ToolRegistry:
             raise CapabilityNotAllowedError(
                 f"Write or privileged capability '{tool.name}' is disabled in this milestone"
             )
-        if tool.effect_class == EffectClass.USER_ACTION and not tool.requires_approval:
+        if (
+            tool.effect_class in {EffectClass.USER_ACTION, EffectClass.EXTERNAL_MESSAGE}
+            and not tool.requires_approval
+        ):
             raise CapabilityNotAllowedError(
-                f"User action capability '{tool.name}' must require explicit user approval"
+                f"Capability '{tool.name}' must require explicit user approval"
             )
         if tool.allowed_scopes != frozenset({"normal"}):
             raise CapabilityNotAllowedError(
@@ -638,4 +744,6 @@ __all__ = [
     "SwitchTabArgs",
     "ToolDefinition",
     "ToolRegistry",
+    "WhatsAppResolveArgs",
+    "WhatsAppSendArgs",
 ]

@@ -30,6 +30,7 @@ import type {
   VoiceSettingsUpdatePayload,
   VoiceStatus,
   WakeChunkPayload,
+  WhatsAppSettingsSnapshot,
   WorkflowSummarySnapshot,
 } from "./contract";
 import { ShellMicGate, VoiceClient } from "./voice-client";
@@ -61,12 +62,14 @@ else
       nodeIntegration: false,
       devTools: false,
     };
+    const isolatedTestWindow = process.env.YASHNA_TEST_WINDOW_ISOLATED === "1";
     const win = new BrowserWindow({
       title: "YASHNA",
       width: 1180,
       height: 780,
       minWidth: 760,
       minHeight: 460,
+      ...(isolatedTestWindow ? { x: -3200, y: 0, skipTaskbar: true } : {}),
       backgroundColor: "#15181d",
       webPreferences: {
         ...prefs,
@@ -99,7 +102,9 @@ else
       schedulesState: ScheduleSummarySnapshot[] = [],
       runtimeMetricsState: RuntimeMetricsSnapshot | null = null,
       taskPrefsState: TaskPersistencePrefsSnapshot | null = null,
-      voiceStatusState: VoiceStatus | null = null;
+      voiceStatusState: VoiceStatus | null = null,
+      whatsappState: WhatsAppSettingsSnapshot | null = { enabled: false },
+      activeBroker: ActionBroker<Session> | null = null;
     const assistant = new AssistantClient();
     const voice = new VoiceClient();
     const micGate = new ShellMicGate({
@@ -153,7 +158,11 @@ else
           const match = nextTasks.find(
             (t) => t.command_id === assistantState!.command_id,
           );
-          if (match && match.execution_mode !== "background") {
+          if (
+            match &&
+            (match.execution_mode !== "background" ||
+              assistantState?.command_id === match.command_id)
+          ) {
             assistantState = match;
           }
         }
@@ -254,6 +263,39 @@ else
       trusted(e);
       return downloads.show();
     });
+    function buildWhatsAppStatusSnapshot(): WhatsAppSettingsSnapshot {
+      const base: WhatsAppSettingsSnapshot = whatsappState ?? {
+        enabled: false,
+      };
+      const waTab = tabs.states().find((t) => {
+        const u = (t.url || "").toLowerCase();
+        const title = (t.title || "").toLowerCase();
+        return (
+          u.startsWith("https://web.whatsapp.com") ||
+          ((u.startsWith("http://127.0.0.1") ||
+            u.startsWith("http://localhost")) &&
+            title.includes("whatsapp"))
+        );
+      });
+      const openEnv = waTab
+        ? waTab.url.toLowerCase().startsWith("https://web.whatsapp.com")
+          ? "live_whatsapp"
+          : "local_acceptance_fixture"
+        : null;
+      const readiness = !base.enabled
+        ? "disabled"
+        : waTab
+          ? openEnv === "local_acceptance_fixture"
+            ? "fixture_open"
+            : "open"
+          : "not_open";
+      return {
+        ...base,
+        open_tab_id: waTab?.id ?? null,
+        open_environment: openEnv,
+        session_readiness: readiness,
+      };
+    }
     function snapshot() {
       return {
         active: tabs.active,
@@ -269,6 +311,7 @@ else
         taskPrefs: taskPrefsState,
         voiceReady: voice.ready,
         voiceStatus: voiceStatusState,
+        whatsapp: buildWhatsAppStatusSnapshot(),
         storageProblem,
         workspaceIssue,
       };
@@ -376,7 +419,10 @@ else
         )
           throw Error("Invalid approval request.");
         const res = await assistant.approve(commandId, proposalId);
-        if (res.execution_mode !== "background") {
+        if (
+          res.execution_mode !== "background" ||
+          assistantState?.command_id === res.command_id
+        ) {
           assistantState = res;
         }
         const listed = await assistant.listTasks().catch(() => null);
@@ -402,7 +448,10 @@ else
         )
           throw Error("Invalid rejection request.");
         const res = await assistant.reject(commandId, proposalId);
-        if (res.execution_mode !== "background") {
+        if (
+          res.execution_mode !== "background" ||
+          assistantState?.command_id === res.command_id
+        ) {
           assistantState = res;
         }
         const listed = await assistant.listTasks().catch(() => null);
@@ -442,6 +491,8 @@ else
           state: "CANCELLED",
           outcome_status: "cancelled",
           proposal: null,
+          message_proposal: null,
+          dispatch_stage: "CANCELLED",
           error: { code: "CANCELLED", message: "Halted by emergency stop." },
         };
       }
@@ -752,6 +803,68 @@ else
       publish();
       return st;
     });
+    win.webContents.ipc.handle("whatsapp-settings", async (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true)) return null;
+      const cfg = await assistant.whatsappSettings();
+      if (cfg) {
+        whatsappState = cfg;
+        activeBroker?.setWhatsAppEnabled(Boolean(cfg.enabled));
+      }
+      publish();
+      return buildWhatsAppStatusSnapshot();
+    });
+    win.webContents.ipc.handle(
+      "whatsapp-configure",
+      async (e, enabled: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("WhatsApp integration is disabled for this session.");
+        const want = Boolean(enabled);
+        const cfg = await assistant.configureWhatsApp(want);
+        if (cfg) whatsappState = cfg;
+        activeBroker?.setWhatsAppEnabled(want);
+        const listed = await assistant.listTasks().catch(() => null);
+        if (listed) {
+          tasksState = listed.tasks;
+          runtimeMetricsState = listed.metrics;
+        }
+        publish();
+        return buildWhatsAppStatusSnapshot();
+      },
+    );
+    win.webContents.ipc.handle("whatsapp-open", async (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("WhatsApp integration is disabled for this session.");
+      const existing = tabs
+        .states()
+        .find((t) =>
+          t.url.toLowerCase().startsWith("https://web.whatsapp.com"),
+        );
+      if (existing) {
+        tabs.select(existing.id);
+        publish();
+        return { ok: true, tab_id: existing.id };
+      }
+      const id = tabs.create();
+      tabs.select(id);
+      await tabs.get(id).navigate("https://web.whatsapp.com/");
+      publish();
+      return { ok: true, tab_id: id };
+    });
+    win.webContents.ipc.handle("whatsapp-reset-context", async (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true)) return;
+      await assistant.resetConversation();
+      if (
+        assistantState?.capability?.startsWith("whatsapp.") ||
+        assistantState?.message_proposal
+      ) {
+        assistantState = null;
+      }
+      publish();
+    });
     win.webContents.ipc.handle("voice-settings", async (e, update: unknown) => {
       trusted(e);
       if (!privacy.permits(profile, "ai", true))
@@ -908,6 +1021,7 @@ else
         parent: win,
         width: 850,
         height: 680,
+        ...(isolatedTestWindow ? { x: -3200, y: 0, skipTaskbar: true } : {}),
         title: "History & bookmarks",
         webPreferences: {
           ...prefs,
@@ -996,8 +1110,19 @@ else
             sessionId: channel.sessionId,
             isClosing: () => closing,
           });
+          activeBroker = broker;
           assistant.setChannel(channel, broker);
           voice.setChannel(channel);
+          void assistant
+            .whatsappSettings()
+            .then((cfg) => {
+              if (cfg) {
+                whatsappState = cfg;
+                broker.setWhatsAppEnabled(Boolean(cfg.enabled));
+                publish();
+              }
+            })
+            .catch(() => {});
           void (async () => {
             try {
               if (taskStore && taskStore.taskPrefs().enabled) {
@@ -1043,6 +1168,7 @@ else
             })
             .catch(() => {});
         } else {
+          activeBroker = null;
           assistant.setChannel(null, null);
           voice.setChannel(null);
           voiceStatusState = null;

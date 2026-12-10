@@ -312,28 +312,54 @@ class WorkflowRegistry:
         self.register(
             WorkflowDefinition(
                 workflow_id="whatsapp_session_check_v1",
-                version="1.0.0",
+                version="1.0.1",
                 compatible_min_version="1.0.0",
-                name="WhatsApp Web Session Check (Read-Only Scaffold)",
+                name="WhatsApp Web Session Check (Read-Only)",
                 description=(
-                    "Read-only WhatsApp Web page-state and QR login verification preparing Phase 5 Milestone 3. "
-                    "Messaging remains disabled."
+                    "Read-only WhatsApp Web session and QR login verification. "
+                    "Sending messages remains disabled by default unless opted in and explicitly confirmed."
                 ),
                 allowed_origins=["https://web.whatsapp.com"],
                 read_only=True,
                 requires_opt_in=True,
-                required_capabilities=["page.inspect", "tab.read_title"],
+                required_capabilities=["whatsapp.session_status"],
                 default_deadline_ms=25000,
                 steps=[
                     WorkflowStepTemplate(
                         step_id="w1",
-                        capability="page.inspect",
+                        capability="whatsapp.session_status",
                         preconditions=[
                             "normal_scope",
                             "origin:https://web.whatsapp.com",
                         ],
                         expected_postconditions=["login_state_identified"],
-                        verification_method="dom_snapshot_schema",
+                        verification_method="whatsapp_session_state",
+                    )
+                ],
+            )
+        )
+
+        self.register(
+            WorkflowDefinition(
+                workflow_id="local_whatsapp_session_check_v1",
+                version="1.0.0",
+                compatible_min_version="1.0.0",
+                name="Local WhatsApp Acceptance Fixture Session Check",
+                description=(
+                    "Read-only session check for the controlled local WhatsApp acceptance test fixture."
+                ),
+                allowed_origins=["http://127.0.0.1:*", "http://localhost:*"],
+                read_only=True,
+                requires_opt_in=True,
+                required_capabilities=["whatsapp.session_status"],
+                default_deadline_ms=20000,
+                steps=[
+                    WorkflowStepTemplate(
+                        step_id="w1",
+                        capability="whatsapp.session_status",
+                        preconditions=["normal_scope", "local_acceptance_fixture"],
+                        expected_postconditions=["login_state_identified"],
+                        verification_method="whatsapp_session_state",
                     )
                 ],
             )
@@ -472,6 +498,7 @@ class WorkflowRegistry:
                 "tab.read_headings_links": "TabHeadingsLinksOutput",
                 "tab.read_metadata": "TabMetadataOutput",
                 "tab.summarize": "TabSummaryOutput",
+                "whatsapp.session_status": "WhatsAppSessionOutput",
             }
             steps = [
                 PlanStep(

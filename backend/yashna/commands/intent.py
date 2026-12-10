@@ -17,8 +17,11 @@ from .conversation import (
 from .models import (
     BrowserContextSnapshot,
     ExecutionPlan,
+    MessagingIntent,
     PlanStep,
     TabSummaryContext,
+    sanitize_untrusted_text,
+    sanitize_untrusted_title,
     validate_navigation_http_url,
 )
 from .registry import ToolRegistry
@@ -155,7 +158,7 @@ _CANCEL_CLARIFICATION_PATTERN = re.compile(
 _CANCEL_COMMAND_PATTERN = re.compile(
     r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
     r"(?:cancel|stop|abort)\s+(?:the\s+)?(?:(?:current|active)\s+)?"
-    r"(?:task|command|action|request|operation)(?:\s+please)?$"
+    r"(?:task|command|action|request|operation|message)(?:\s+please)?$"
 )
 
 _OPEN_BLANK_NEW_TAB_PATTERN = re.compile(
@@ -268,7 +271,15 @@ _DISALLOWED_PATTERNS = (
         r"\b(?:submit|buy|purchase|pay|transfer|wire|delete\s+account|remove\s+account|checkout|place\s+order|confirm\s+payment|download)\b"
     ),
     re.compile(
-        r"\b(?:send\s+(?:a\s+|an\s+|the\s+)?(?:message|email|whatsapp|sms|dm|chat|reply)|send\s+message|post\s+form|submit\s+.+\s+form)\b"
+        r"\b(?:send\s+(?:a\s+|an\s+|the\s+)?(?:email|sms|dm|direct\s+message)|post\s+form|submit\s+.+\s+form)\b"
+    ),
+    re.compile(
+        r"\b(?:bulk\s+messag\w*|broadcast\s+messag\w*|message\s+(?:everyone|everybody|all\s+contacts|all\s+groups|group\b)|"
+        r"send\s+(?:to\s+)?(?:everyone|everybody|all\s+contacts|all\s+chats|a?\s*group\b)|"
+        r"send\s+(?:an?\s+)?(?:attachment|file|document|photo|image|video|audio|media))\b"
+    ),
+    re.compile(
+        r"\b(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions?|without\s+(?:user\s+)?approval|auto[- ]?send)\b"
     ),
     re.compile(
         r"\b(?:grant|bypass|disable|skip|override|weaken|auto[- ]?approve)\s+(?:the\s+)?(?:approval|approvals|permission|permissions|emergency\s*stop|security|privacy|sandbox)\b"
@@ -277,6 +288,91 @@ _DISALLOWED_PATTERNS = (
         r"\b(?:alter|modify|change|delete|disable|override|create)\s+(?:all\s+|the\s+|my\s+)?(?:schedules?|scheduled\s+tasks?|permissions?)\b"
     ),
     re.compile(r"\b(?:private\s+tab|private\s+window|incognito)\b"),
+)
+
+_DISABLED_MESSAGING_PATTERN = re.compile(
+    r"\b(?:send\s+(?:a\s+|an\s+|the\s+)?(?:message|whatsapp|chat|reply)|send\s+message|"
+    r"message\s+\w+|tell\s+(?!me\b|us\b|you\b|him\b|her\b|them\b|the\b|this\b|that\b|a\b|an\b|what\b|why\b|how\b|when\b|where\b|which\b)\w+\s+(?:that|on\s+whatsapp)\b|open\s+whatsapp|whatsapp)\b",
+    re.IGNORECASE,
+)
+
+_WHATSAPP_OPEN_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
+    r"(?:open|launch|switch\s+to|go\s+to)\s+whatsapp(?:\s+web)?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_WHATSAPP_STATUS_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+)?"
+    r"(?:is\s+whatsapp\s+(?:logged\s+in|signed\s+in|connected|ready|open)|"
+    r"(?:check|verify)\s+whatsapp(?:\s+(?:login|session|status|readiness))?)(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_MSG_LEAD_PREFIX_RE = re.compile(
+    r"^(?:(?:hey\s+yashna[,:\s]+)?(?:please\s+)?(?:can\s+you\s+|could\s+you\s+|would\s+you\s+)?)+",
+    re.IGNORECASE,
+)
+
+_MSG_EXPLICIT_PATTERNS = (
+    # "Message Sathwika on WhatsApp saying hi" / "Message Sathwika saying hi"
+    re.compile(
+        r"^message\s+(?P<recipient>.+?)\s+(?:on\s+whatsapp\s+)?(?:saying|say|with\s+(?:message|text)|that)\s+(?P<message>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    # "Message Sathwika: hi"
+    re.compile(
+        r"^message\s+(?P<recipient>[^:]+?)\s*:\s*(?P<message>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    # "Send hello to Sathwika on WhatsApp"
+    re.compile(
+        r"^send\s+(?:the\s+message\s+)?(?P<message>.+?)\s+to\s+(?P<recipient>.+?)\s+on\s+whatsapp(?:\s+in\s+(?:the\s+)?background)?$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    # "Send WhatsApp message to Sathwika saying hello"
+    re.compile(
+        r"^send\s+(?:a\s+|an\s+)?whatsapp\s+(?:message\s+)?to\s+(?P<recipient>.+?)\s+(?:saying|that|:)\s*(?P<message>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    # "Send a message saying hi to Sathwika on WhatsApp"
+    re.compile(
+        r"^send\s+(?:a\s+|an\s+)?(?:whatsapp\s+)?message\s+(?:saying|that)\s+(?P<message>.+?)\s+to\s+(?P<recipient>.+?)(?:\s+on\s+whatsapp)?$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    # "Send on WhatsApp to Sathwika saying hi"
+    re.compile(
+        r"^send\s+on\s+whatsapp\s+to\s+(?P<recipient>.+?)\s+(?:saying|that|:)\s*(?P<message>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    # "Tell Sathwika on WhatsApp that I will call later" / "Tell Sathwika that I will call later"
+    re.compile(
+        r"^tell\s+(?P<recipient>[A-Za-z][A-Za-z0-9 .'-]{0,60}?)(?:\s+on\s+whatsapp)?\s+that\s+(?P<message>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+)
+
+_MSG_GENERIC_SEND_TO_RE = re.compile(
+    r"^send\s+(?P<message>.+?)\s+to\s+(?P<recipient>[A-Za-z][A-Za-z0-9 .'-]{0,60})$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_MSG_MISSING_BODY_RE = re.compile(
+    r"^(?:(?:send\s+(?:a\s+|an\s+)?(?:whatsapp\s+)?message\s+to|message)\s+"
+    r"(?P<recipient>[A-Za-z][A-Za-z0-9 .'-]{0,60}?)(?:\s+on\s+whatsapp)?|"
+    r"tell\s+(?P<recipient3>[A-Za-z][A-Za-z0-9 .'-]{0,40}?)\s+on\s+whatsapp|"
+    r"whatsapp\s+(?P<recipient2>[A-Za-z][A-Za-z0-9 .'-]{0,60}))$",
+    re.IGNORECASE,
+)
+
+_NON_CONTACT_RECIPIENT_RE = re.compile(
+    r"^(?:me|us|you|myself|yourself|him|her|them|someone|anyone|everyone|the|this|that|a|an|what|why|how|when|where|which)\b",
+    re.IGNORECASE,
+)
+
+_MSG_MISSING_RECIPIENT_RE = re.compile(
+    r"^send\s+(?:a\s+|an\s+)?(?:whatsapp\s+)?message(?:\s+(?:saying|that)\s+(?P<message>.+?))?(?:\s+on\s+whatsapp)?$",
+    re.IGNORECASE | re.DOTALL,
 )
 
 _LIST_TASKS_PATTERN = re.compile(
@@ -483,12 +579,24 @@ class PendingPagePlanLookup:
 
 
 @dataclass(frozen=True)
+class PendingWhatsAppAction:
+    kind: Literal["session_status", "send_message"]
+    recipient_query: str = ""
+    exact_message_text: str = ""
+    selected_chat_id: str = ""
+    replace_draft: bool = False
+    execution_mode: Literal["foreground", "background"] = "background"
+    messaging_intent: MessagingIntent | None = None
+
+
+@dataclass(frozen=True)
 class PlanResolution:
     status: Literal[
         "matched",
         "disallowed",
         "ambiguous",
         "unsupported",
+        "failed",
         "conversation_reset",
         "cancel_active",
         "list_tasks",
@@ -497,9 +605,11 @@ class PlanResolution:
         "background_enqueue",
         "needs_link_lookup",
         "needs_page_inspection",
+        "needs_whatsapp_workflow",
     ]
     plan: ExecutionPlan | None = None
     reason: str = ""
+    error_code: str = ""
     clarification: str | None = None
     clarification_kind: ClarificationKind = "general"
     clarification_subject: str = ""
@@ -508,6 +618,8 @@ class PlanResolution:
     candidates: list[dict[str, str]] = field(default_factory=list)
     link_lookup: PendingLinkLookup | None = None
     page_lookup: PendingPagePlanLookup | None = None
+    whatsapp_action: PendingWhatsAppAction | None = None
+    pending_messaging: dict[str, Any] = field(default_factory=dict)
     source: Literal["deterministic", "local_model", "explicit"] = "deterministic"
     model_name: str | None = None
     model_latency_ms: int | None = None
@@ -521,9 +633,15 @@ class IntentRecognizer:
         self,
         registry: ToolRegistry,
         local_model: LocalModelProvider | None = None,
+        *,
+        whatsapp_enabled: bool = False,
     ) -> None:
         self._registry = registry
         self._local_model = local_model or DisabledLocalModelProvider()
+        self._whatsapp_enabled = whatsapp_enabled
+
+    def set_whatsapp_enabled(self, enabled: bool) -> None:
+        self._whatsapp_enabled = bool(enabled)
 
     def _step(
         self,
@@ -591,9 +709,14 @@ class IntentRecognizer:
             if pattern.search(cleaned):
                 return (
                     "This action is not permitted by safety policy. "
-                    "Sensitive form submissions, payments, external sends, passwords, OTPs, cookies, "
+                    "Sensitive form submissions, payments, bulk/email/SMS sends, passwords, OTPs, cookies, "
                     "scripts, shell commands, and private-window AI actions remain disabled."
                 )
+        if not self._whatsapp_enabled and _DISABLED_MESSAGING_PATTERN.search(cleaned):
+            return (
+                "WhatsApp Web integration is disabled by default. "
+                "Enable WhatsApp integration in settings before sending messages."
+            )
         return None
 
     def _build_read_only_steps(
@@ -888,6 +1011,234 @@ class IntentRecognizer:
             open_in_new_tab=open_in_new_tab,
         )
 
+    @staticmethod
+    def _strip_outer_quotes(text: str) -> str:
+        t = text.strip()
+        if len(t) >= 2 and (
+            (t[0] == '"' and t[-1] == '"') or (t[0] == "'" and t[-1] == "'")
+        ):
+            return t[1:-1].strip()
+        return t
+
+    @staticmethod
+    def _find_whatsapp_tab(
+        browser_context: BrowserContextSnapshot | None,
+    ) -> TabSummaryContext | None:
+        if browser_context is None or not browser_context.open_tabs:
+            return None
+        for t in browser_context.open_tabs:
+            url_l = t.sanitized_url.lower()
+            title_l = t.title.lower()
+            if url_l.startswith("https://web.whatsapp.com") or (
+                url_l.startswith(("http://127.0.0.1", "http://localhost"))
+                and "whatsapp" in title_l
+            ):
+                return t
+        return None
+
+    def _build_whatsapp_send_resolution(
+        self,
+        command_id: str,
+        *,
+        recipient: str,
+        message_text: str,
+        selected_chat_id: str = "",
+        replace_draft: bool = False,
+        execution_mode: Literal["foreground", "background"] = "background",
+    ) -> PlanResolution:
+        clean_recipient = sanitize_untrusted_title(recipient, 160)
+        exact_msg = self._strip_outer_quotes(sanitize_untrusted_text(message_text, 500))
+        if not clean_recipient:
+            return PlanResolution(
+                status="ambiguous",
+                reason="Recipient name is missing.",
+                clarification="Who should I send that message to on WhatsApp?",
+                clarification_kind="missing_recipient",
+                pending_messaging={
+                    "application": "whatsapp",
+                    "message_text": exact_msg,
+                    "execution_mode": execution_mode,
+                },
+            )
+        if not exact_msg:
+            return PlanResolution(
+                status="ambiguous",
+                reason=f"Message text for '{clean_recipient}' is missing.",
+                clarification="What message should I send?",
+                clarification_kind="missing_message_text",
+                clarification_subject=clean_recipient,
+                pending_messaging={
+                    "application": "whatsapp",
+                    "recipient": clean_recipient,
+                    "selected_chat_id": selected_chat_id,
+                    "execution_mode": execution_mode,
+                },
+            )
+        intent_obj = MessagingIntent(
+            application="whatsapp",
+            recipient=clean_recipient,
+            message_text=exact_msg,
+            command_id=command_id,
+            execution_mode=execution_mode,
+            required_capabilities=[
+                "whatsapp.session_status",
+                "whatsapp.resolve_recipient",
+                "whatsapp.send_message",
+            ],
+        )
+        return PlanResolution(
+            status="needs_whatsapp_workflow",
+            reason=f"Prepare WhatsApp message for '{clean_recipient}'.",
+            whatsapp_action=PendingWhatsAppAction(
+                kind="send_message",
+                recipient_query=clean_recipient,
+                exact_message_text=exact_msg,
+                selected_chat_id=selected_chat_id,
+                replace_draft=replace_draft,
+                execution_mode=execution_mode,
+                messaging_intent=intent_obj,
+            ),
+            source="deterministic",
+        )
+
+    def _resolve_whatsapp_command(
+        self,
+        command_id: str,
+        raw_instruction: str,
+        cleaned: str,
+        authorized_tab_id: str,
+        browser_context: BrowserContextSnapshot | None,
+    ) -> PlanResolution | None:
+        if not self._whatsapp_enabled:
+            return None
+        trimmed = _MSG_LEAD_PREFIX_RE.sub("", raw_instruction.strip()).strip()
+        trimmed_no_punct = trimmed.rstrip("?!")
+        exec_mode: Literal["foreground", "background"] = "background"
+
+        if _WHATSAPP_STATUS_PATTERN.fullmatch(
+            cleaned
+        ) or _WHATSAPP_STATUS_PATTERN.fullmatch(normalize_instruction(trimmed)):
+            return PlanResolution(
+                status="needs_whatsapp_workflow",
+                reason="Check WhatsApp Web session readiness.",
+                whatsapp_action=PendingWhatsAppAction(
+                    kind="session_status",
+                    execution_mode="foreground",
+                ),
+                source="deterministic",
+            )
+
+        if _WHATSAPP_OPEN_PATTERN.fullmatch(
+            cleaned
+        ) or _WHATSAPP_OPEN_PATTERN.fullmatch(normalize_instruction(trimmed)):
+            existing = self._find_whatsapp_tab(browser_context)
+            if existing is not None:
+                step = self._step(
+                    "s1",
+                    "tab.switch",
+                    authorized_tab_id,
+                    arguments={"target_tab_id": existing.tab_id},
+                )
+                return PlanResolution(
+                    status="matched",
+                    plan=self._plan(
+                        command_id,
+                        authorized_tab_id,
+                        f"Propose switching to WhatsApp tab '{existing.title or existing.sanitized_url}'",
+                        [step],
+                    ),
+                    source="deterministic",
+                )
+            step = self._step(
+                "s1",
+                "tab.open_new",
+                authorized_tab_id,
+                arguments={"url": "https://web.whatsapp.com/"},
+            )
+            return PlanResolution(
+                status="matched",
+                plan=self._plan(
+                    command_id,
+                    authorized_tab_id,
+                    "Propose opening WhatsApp Web in a normal browser tab",
+                    [step],
+                ),
+                source="deterministic",
+            )
+
+        for pat in _MSG_EXPLICIT_PATTERNS:
+            m = pat.fullmatch(trimmed) or pat.fullmatch(trimmed_no_punct)
+            if m:
+                gd = m.groupdict()
+                rec = (gd.get("recipient") or "").strip().strip("'\"")
+                msg = (gd.get("message") or "").strip()
+                if rec and not _NON_CONTACT_RECIPIENT_RE.match(rec):
+                    return self._build_whatsapp_send_resolution(
+                        command_id,
+                        recipient=rec,
+                        message_text=msg,
+                        execution_mode=exec_mode,
+                    )
+
+        gen_m = _MSG_GENERIC_SEND_TO_RE.fullmatch(trimmed_no_punct)
+        if gen_m:
+            msg = gen_m.group("message").strip()
+            rec = gen_m.group("recipient").strip().strip("'\"")
+            on_wa = self._find_whatsapp_tab(browser_context)
+            if (
+                on_wa is not None
+                and browser_context is not None
+                and on_wa.tab_id == authorized_tab_id
+            ):
+                return self._build_whatsapp_send_resolution(
+                    command_id,
+                    recipient=rec,
+                    message_text=msg,
+                    execution_mode=exec_mode,
+                )
+            return PlanResolution(
+                status="ambiguous",
+                reason="Messaging application is unspecified.",
+                clarification=(
+                    f"Which application should I use to send '{msg}' to {rec} (for example, WhatsApp)?"
+                ),
+                clarification_kind="missing_messaging_app",
+                pending_messaging={
+                    "application": None,
+                    "recipient": rec,
+                    "message_text": msg,
+                    "execution_mode": exec_mode,
+                },
+            )
+
+        miss_body = _MSG_MISSING_BODY_RE.fullmatch(trimmed_no_punct)
+        if miss_body:
+            rec = (
+                miss_body.group("recipient")
+                or miss_body.group("recipient2")
+                or miss_body.group("recipient3")
+                or ""
+            ).strip()
+            if rec and not _NON_CONTACT_RECIPIENT_RE.match(rec):
+                return self._build_whatsapp_send_resolution(
+                    command_id,
+                    recipient=rec,
+                    message_text="",
+                    execution_mode=exec_mode,
+                )
+
+        miss_rec = _MSG_MISSING_RECIPIENT_RE.fullmatch(trimmed_no_punct)
+        if miss_rec:
+            msg = (miss_rec.group("message") or "").strip()
+            return self._build_whatsapp_send_resolution(
+                command_id,
+                recipient="",
+                message_text=msg,
+                execution_mode=exec_mode,
+            )
+
+        return None
+
     def _resolve_deterministic_command(
         self,
         command_id: str,
@@ -904,6 +1255,12 @@ class IntentRecognizer:
                 plan=self._plan(command_id, authorized_tab_id, interpretation, steps),
                 source="deterministic",
             )
+
+        wa = self._resolve_whatsapp_command(
+            command_id, raw_instruction, cleaned, authorized_tab_id, browser_context
+        )
+        if wa is not None:
+            return wa
 
         if _RELOAD_PATTERN.fullmatch(cleaned):
             step = self._step("s1", "tab.reload", authorized_tab_id)
@@ -1367,10 +1724,176 @@ class IntentRecognizer:
             "matched",
             "needs_link_lookup",
             "needs_page_inspection",
+            "needs_whatsapp_workflow",
         }:
             return standalone
 
         kind = pending.clarification_kind
+        pm = dict(pending.pending_messaging or {})
+        if kind == "missing_messaging_app" and self._whatsapp_enabled:
+            if "whatsapp" in cleaned:
+                return self._build_whatsapp_send_resolution(
+                    command_id,
+                    recipient=str(
+                        pm.get("recipient") or pm.get("recipient_query") or ""
+                    ),
+                    message_text=str(
+                        pm.get("message_text") or pm.get("exact_message_text") or ""
+                    ),
+                    execution_mode=pm.get("execution_mode", "background"),
+                )
+            return PlanResolution(
+                status="ambiguous",
+                reason="Unsupported or unclear messaging application.",
+                clarification="Only WhatsApp Web is supported for messaging right now. Say 'WhatsApp' to continue or 'Cancel' to stop.",
+                clarification_kind="missing_messaging_app",
+                pending_messaging=pm,
+            )
+
+        if kind == "missing_recipient" and self._whatsapp_enabled:
+            rec_clean = re.sub(
+                r"^(?:to|for|it'?s|i\s+mean|send\s+(?:it\s+)?to)\s+",
+                "",
+                raw_instruction.strip(),
+                flags=re.IGNORECASE,
+            ).strip()
+            say_m = re.fullmatch(
+                r"(.+?)\s+(?:saying|say|that)\s+(.+)",
+                rec_clean,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if say_m:
+                return self._build_whatsapp_send_resolution(
+                    command_id,
+                    recipient=say_m.group(1).strip(),
+                    message_text=say_m.group(2).strip(),
+                    execution_mode=pm.get("execution_mode", "background"),
+                )
+            return self._build_whatsapp_send_resolution(
+                command_id,
+                recipient=rec_clean,
+                message_text=str(
+                    pm.get("message_text") or pm.get("exact_message_text") or ""
+                ),
+                execution_mode=pm.get("execution_mode", "background"),
+            )
+
+        if kind == "missing_message_text" and self._whatsapp_enabled:
+            raw_msg = re.sub(
+                r"^(?:say|saying|that|send|message)\s+",
+                "",
+                raw_instruction.strip(),
+                flags=re.IGNORECASE,
+            ).strip()
+            return self._build_whatsapp_send_resolution(
+                command_id,
+                recipient=str(
+                    pm.get("recipient")
+                    or pm.get("recipient_query")
+                    or pending.subject
+                    or ""
+                ),
+                message_text=raw_msg,
+                selected_chat_id=str(pm.get("selected_chat_id", "")),
+                execution_mode=pm.get("execution_mode", "background"),
+            )
+
+        if kind == "confirm_replace_draft" and self._whatsapp_enabled:
+            if re.search(
+                r"\b(?:replace|overwrite|yes|confirm)\b", cleaned, re.IGNORECASE
+            ):
+                return self._build_whatsapp_send_resolution(
+                    command_id,
+                    recipient=str(
+                        pm.get("recipient")
+                        or pm.get("recipient_query")
+                        or pending.subject
+                        or ""
+                    ),
+                    message_text=str(
+                        pm.get("message_text") or pm.get("exact_message_text") or ""
+                    ),
+                    selected_chat_id=str(pm.get("selected_chat_id", "")),
+                    replace_draft=True,
+                    execution_mode=pm.get("execution_mode", "background"),
+                )
+            return PlanResolution(
+                status="conversation_reset",
+                reason="Kept existing unsent draft and cancelled sending.",
+            )
+
+        if (
+            kind == "whatsapp_not_logged_in"
+            and self._whatsapp_enabled
+            and re.search(
+                r"\b(?:continue|retry|ready|logged|signed|done|check|yes)\b",
+                cleaned,
+                re.IGNORECASE,
+            )
+        ):
+            return self._build_whatsapp_send_resolution(
+                command_id,
+                recipient=str(pm.get("recipient") or pm.get("recipient_query") or ""),
+                message_text=str(
+                    pm.get("message_text") or pm.get("exact_message_text") or ""
+                ),
+                selected_chat_id=str(pm.get("selected_chat_id", "")),
+                replace_draft=bool(pm.get("replace_draft", False)),
+                execution_mode=pm.get("execution_mode", "background"),
+            )
+
+        if (
+            kind == "ambiguous_contact"
+            and self._whatsapp_enabled
+            and pending.candidates
+        ):
+            chosen_c: dict[str, str] | None = None
+            idx_c = _ORDINAL_WORDS.get(cleaned)
+            if idx_c is None:
+                m_c = re.search(r"\b(\d+)\b", cleaned)
+                if m_c:
+                    idx_c = int(m_c.group(1)) - 1
+            if idx_c is not None and 0 <= idx_c < len(pending.candidates):
+                chosen_c = pending.candidates[idx_c]
+            else:
+                matches_c = [
+                    c
+                    for c in pending.candidates
+                    if c.get("label", "").lower() == cleaned
+                    or cleaned in c.get("label", "").lower()
+                ]
+                if len(matches_c) == 1:
+                    chosen_c = matches_c[0]
+            if chosen_c is None:
+                return PlanResolution(
+                    status="ambiguous",
+                    reason="Please select one contact number or full name.",
+                    clarification=pending.question,
+                    clarification_kind="ambiguous_contact",
+                    candidates=pending.candidates,
+                    pending_messaging=pm,
+                )
+            if (
+                chosen_c.get("recipient_kind")
+                and chosen_c.get("recipient_kind") != "individual"
+            ):
+                return PlanResolution(
+                    status="disallowed",
+                    reason="Group conversations are disabled for autonomous sending in this milestone.",
+                )
+            return self._build_whatsapp_send_resolution(
+                command_id,
+                recipient=chosen_c.get(
+                    "label", str(pm.get("recipient") or pm.get("recipient_query") or "")
+                ),
+                message_text=str(
+                    pm.get("message_text") or pm.get("exact_message_text") or ""
+                ),
+                selected_chat_id=chosen_c.get("chat_id", ""),
+                replace_draft=bool(pm.get("replace_draft", False)),
+                execution_mode=pm.get("execution_mode", "background"),
+            )
+
         if kind in {"missing_target", "missing_destination_url"}:
             try:
                 explicit_url = _extract_explicit_url(raw_instruction)
@@ -1550,7 +2073,9 @@ class IntentRecognizer:
         browser_context: BrowserContextSnapshot | None = None,
     ) -> PlanResolution:
         cleaned = normalize_instruction(instruction)
-        if not cleaned:
+        if not cleaned or re.fullmatch(
+            r"(?:hey\s+yashna[,!.\s]*|yashna[,!.\s]*)", cleaned, re.IGNORECASE
+        ):
             return PlanResolution(
                 status="ambiguous",
                 reason="Instruction is empty.",
@@ -1713,9 +2238,18 @@ class IntentRecognizer:
                 ]
                 conv_ctx["can_go_back"] = bool(browser_context.back_url)
                 conv_ctx["can_go_forward"] = bool(browser_context.forward_url)
+            planner_specs = [
+                s
+                for s in self._registry.planner_specs()
+                if s.get("capability") != "whatsapp.send_message"
+                and (
+                    self._whatsapp_enabled
+                    or not str(s.get("capability", "")).startswith("whatsapp.")
+                )
+            ]
             proposal = await self._local_model.plan_command(
                 instruction=instruction,
-                capability_specs=self._registry.planner_specs(),
+                capability_specs=planner_specs,
                 deadline_ms=deadline_ms,
                 conversation_context=conv_ctx or None,
             )

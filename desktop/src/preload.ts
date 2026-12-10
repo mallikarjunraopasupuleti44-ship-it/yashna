@@ -52,6 +52,11 @@ const api: Bridge = {
   reportSpeechPlayback: (speaking, tailCooldownMs) =>
     ipcRenderer.invoke("voice-tts-playback", speaking, tailCooldownMs),
   getSpokenText: (commandId) => ipcRenderer.invoke("voice-spoken", commandId),
+  whatsappSettings: () => ipcRenderer.invoke("whatsapp-settings"),
+  setWhatsAppEnabled: (enabled) =>
+    ipcRenderer.invoke("whatsapp-configure", enabled),
+  openWhatsApp: () => ipcRenderer.invoke("whatsapp-open"),
+  clearWhatsAppContext: () => ipcRenderer.invoke("whatsapp-reset-context"),
   state: () => ipcRenderer.invoke("state"),
   listen: (handler) => {
     const listener = (_event: unknown, state: Snapshot) => handler(state);

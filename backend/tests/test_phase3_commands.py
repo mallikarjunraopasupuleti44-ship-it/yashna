@@ -348,6 +348,9 @@ def test_desktop_channel_authentication_and_no_secret_logs(caplog):
             "tab.reload",
             "tab.summarize",
             "tab.switch",
+            "whatsapp.resolve_recipient",
+            "whatsapp.send_message",
+            "whatsapp.session_status",
         ]
 
     joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
@@ -380,6 +383,9 @@ def test_tool_registry_blocks_writes_and_private_scope():
         "tab.reload",
         "tab.summarize",
         "tab.switch",
+        "whatsapp.resolve_recipient",
+        "whatsapp.send_message",
+        "whatsapp.session_status",
     ]
     with pytest.raises(CapabilityNotAllowedError):
         registry.register(

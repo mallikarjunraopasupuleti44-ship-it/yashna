@@ -42,6 +42,8 @@ def format_spoken_command_response(result: dict[str, Any]) -> str:
         return sanitize_transcript_text(clarification, 280)
 
     if state == "AWAITING_APPROVAL":
+        if isinstance(result.get("message_proposal"), dict):
+            return "Please confirm the recipient and message."
         prop = result.get("proposal")
         if isinstance(prop, dict):
             steps = prop.get("approved_steps")
@@ -66,6 +68,10 @@ def format_spoken_command_response(result: dict[str, Any]) -> str:
         return "Action confirmation required. Click Approve or Reject in the panel."
 
     if state == "UNCERTAIN":
+        if result.get("capability") == "whatsapp.send_message" or isinstance(
+            result.get("message_proposal"), dict
+        ):
+            return "I couldn't verify whether the message was sent. I won't retry automatically."
         err = result.get("error")
         if isinstance(err, dict) and err.get("message"):
             return sanitize_transcript_text(
@@ -104,6 +110,32 @@ def format_spoken_command_response(result: dict[str, Any]) -> str:
             "resume",
         } and item.get("message"):
             return sanitize_transcript_text(str(item["message"]), 200)
+
+        if item.get("verified_recipient_name") and item.get("message_observed"):
+            recipient = sanitize_transcript_text(
+                str(item["verified_recipient_name"]), 80
+            )
+            return f"Your message was sent to {recipient}."
+
+        if (
+            item.get("page_state")
+            in {
+                "ready",
+                "qr_login_required",
+                "expired",
+                "layout_changed",
+                "not_whatsapp",
+            }
+            and "elements" not in item
+        ):
+            pstate = str(item.get("page_state") or "")
+            if pstate == "qr_login_required" or item.get("login_state") == "logged_out":
+                return "WhatsApp is not logged in. Please sign in."
+            if pstate == "expired" or item.get("login_state") == "expired":
+                return "WhatsApp session expired. Please reconnect manually."
+            if pstate == "ready":
+                return "WhatsApp is logged in and ready."
+            return "WhatsApp session status checked."
 
         if "summary" in item and isinstance(item["summary"], str):
             return f"Here is the summary. {_truncate_sentences(item['summary'], 320)}"

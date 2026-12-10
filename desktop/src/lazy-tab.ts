@@ -5,6 +5,10 @@ import type {
   DomInteractionResult,
   DomWaitResult,
   VerifiedNavigationResult,
+  WhatsAppResolveRecipientResult,
+  WhatsAppSendRequest,
+  WhatsAppSendResult,
+  WhatsAppSessionStatusResult,
 } from "./guest";
 import { restoreAddress } from "./workspace.ts";
 export interface TabMetadataSnapshot<TSession> {
@@ -70,6 +74,18 @@ interface LiveTab<TSession = unknown> {
     expectedSession: TSession,
     direction: "back" | "forward",
   ): Promise<VerifiedNavigationResult>;
+  whatsappSessionStatus?(
+    expectedSession: TSession,
+  ): Promise<WhatsAppSessionStatusResult<TSession>>;
+  whatsappResolveRecipient?(
+    expectedSession: TSession,
+    req: { recipientQuery: string; selectedChatId?: string },
+  ): Promise<WhatsAppResolveRecipientResult<TSession>>;
+  whatsappSendMessage?(
+    expectedSession: TSession,
+    req: WhatsAppSendRequest,
+    signal?: AbortSignal,
+  ): Promise<WhatsAppSendResult<TSession>>;
   prepareBackground?(): void;
   show(visible: boolean): void;
   navigate(url: unknown): Promise<void>;
@@ -227,6 +243,31 @@ export function lazyTab<TSession = unknown>(
       if (typeof tab.goHistoryVerified !== "function")
         throw Error("Verified history navigation unavailable");
       return tab.goHistoryVerified(expectedSession, direction);
+    },
+    async whatsappSessionStatus(expectedSession: TSession) {
+      const tab = requireLive();
+      if (typeof tab.whatsappSessionStatus !== "function")
+        throw Error("WhatsApp session inspection unavailable");
+      return tab.whatsappSessionStatus(expectedSession);
+    },
+    async whatsappResolveRecipient(
+      expectedSession: TSession,
+      req: { recipientQuery: string; selectedChatId?: string },
+    ) {
+      const tab = requireLive();
+      if (typeof tab.whatsappResolveRecipient !== "function")
+        throw Error("WhatsApp recipient resolution unavailable");
+      return tab.whatsappResolveRecipient(expectedSession, req);
+    },
+    async whatsappSendMessage(
+      expectedSession: TSession,
+      req: WhatsAppSendRequest,
+      signal?: AbortSignal,
+    ) {
+      const tab = requireLive();
+      if (typeof tab.whatsappSendMessage !== "function")
+        throw Error("WhatsApp message dispatch unavailable");
+      return tab.whatsappSendMessage(expectedSession, req, signal);
     },
     prepareBackground() {
       if (!normal || closed) return;

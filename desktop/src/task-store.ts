@@ -96,6 +96,17 @@ const BANNED_SECRET_KEYS = new Set([
   "credit_card",
   "cvv",
   "headers",
+  "exact_message_text",
+  "message_text",
+  "verified_chat_id",
+  "verified_recipient_name",
+  "phone_number",
+  "phone",
+  "message_proposal",
+  "messaging_intent",
+  "contact_list",
+  "contacts",
+  "draft_text",
 ]);
 
 function assertNoBannedKeys(value: unknown, depth = 0): void {
@@ -255,6 +266,9 @@ export function classifyCheckpointOnRestart(
     "VERIFYING",
     "PAUSED",
   ]);
+  const isExternalMessage = cp.step_summaries.some(
+    (s) => s.capability === "whatsapp.send_message",
+  );
   if (
     cp.dispatched_side_effect ||
     cp.was_uncertain ||
@@ -265,6 +279,16 @@ export function classifyCheckpointOnRestart(
       state: "UNCERTAIN",
       outcome_status: "uncertain",
       was_uncertain: true,
+      recoverable: false,
+    };
+  }
+  if (isExternalMessage) {
+    return {
+      ...cp,
+      state: nonTerminalStates.has(cp.state) ? "INTERRUPTED" : cp.state,
+      outcome_status: nonTerminalStates.has(cp.state)
+        ? "interrupted"
+        : cp.outcome_status,
       recoverable: false,
     };
   }

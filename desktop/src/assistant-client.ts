@@ -3,10 +3,12 @@ import type {
   ActionProposalSnapshot,
   AssistantCommandResult,
   BrowserContextSnapshot,
+  MessageProposalSnapshot,
   RuntimeMetricsSnapshot,
   ScheduleCreatePayload,
   ScheduleSummarySnapshot,
   TaskSubmitPayload,
+  WhatsAppSettingsSnapshot,
   WorkflowSummarySnapshot,
 } from "./contract";
 import type { BackendChannel } from "./backend";
@@ -45,9 +47,13 @@ export interface BrokerExecutor {
     action: BrokerActionRequest,
     signal?: AbortSignal,
   ): BrokerActionResult | Promise<BrokerActionResult>;
-  authorizeApproval?(proposal: ActionProposalSnapshot): void;
+  authorizeApproval?(
+    proposal: ActionProposalSnapshot,
+    messageProposal?: MessageProposalSnapshot | null,
+  ): void;
   revokeApproval?(proposalId: string): void;
-  revokeAllApprovals?(): void;
+  revokeAllApprovals?(exactGeneration?: number): void;
+  setWhatsAppEnabled?(enabled: boolean): void;
   allocateTaskTab?(options: {
     taskId: string;
     sessionId: string;
@@ -81,6 +87,7 @@ export class AssistantClient {
   private activeControllers = new Map<string, AbortController>();
   private handledActions = new Set<string>();
   private pendingProposals = new Map<string, ActionProposalSnapshot>();
+  private pendingMessageProposals = new Map<string, MessageProposalSnapshot>();
   private decidingProposals = new Set<string>();
   private tasksMap = new Map<string, AssistantCommandResult>();
   private runtimeMetricsState: RuntimeMetricsSnapshot | null = null;
@@ -193,8 +200,15 @@ export class AssistantClient {
         task.proposal.status === "pending"
       ) {
         this.pendingProposals.set(task.command_id, task.proposal);
+        if (task.message_proposal) {
+          this.pendingMessageProposals.set(
+            task.command_id,
+            task.message_proposal,
+          );
+        }
       } else if (TERMINAL.has(task.state)) {
         this.pendingProposals.delete(task.command_id);
+        this.pendingMessageProposals.delete(task.command_id);
       }
       if (ev.checkpoint && this.onCheckpointReceived) {
         this.onCheckpointReceived(ev.checkpoint);
@@ -296,8 +310,13 @@ export class AssistantClient {
       return;
     }
     if (ev.type === "emergency_stop") {
-      broker.revokeAllApprovals?.();
+      broker.revokeAllApprovals?.(
+        typeof ev.emergency_generation === "number"
+          ? ev.emergency_generation
+          : undefined,
+      );
       this.pendingProposals.clear();
+      this.pendingMessageProposals.clear();
       this.onTasksUpdated?.(this.snapshotTasks(), this.runtimeMetricsState);
     }
   }
@@ -418,8 +437,15 @@ export class AssistantClient {
                   snapshot.command_id,
                   snapshot.proposal,
                 );
+                if (snapshot.message_proposal) {
+                  this.pendingMessageProposals.set(
+                    snapshot.command_id,
+                    snapshot.message_proposal,
+                  );
+                }
               } else if (TERMINAL.has(snapshot.state)) {
                 this.pendingProposals.delete(snapshot.command_id);
+                this.pendingMessageProposals.delete(snapshot.command_id);
               }
               onUpdate(stripInternal(snapshot));
               if (
@@ -478,8 +504,37 @@ export class AssistantClient {
       throw err;
     } finally {
       this.pendingProposals.delete(latest.command_id);
+      this.pendingMessageProposals.delete(latest.command_id);
       this.activeControllers.delete(latest.command_id);
     }
+  }
+
+  async whatsappSettings(): Promise<WhatsAppSettingsSnapshot | null> {
+    if (!this.channel) return null;
+    try {
+      const resp = await this.channel.request("/v1/whatsapp/settings");
+      if (!resp.ok) return null;
+      const cfg = (await resp.json()) as WhatsAppSettingsSnapshot;
+      this.broker?.setWhatsAppEnabled?.(Boolean(cfg.enabled));
+      return cfg;
+    } catch {
+      return null;
+    }
+  }
+
+  async configureWhatsApp(
+    enabled: boolean,
+  ): Promise<WhatsAppSettingsSnapshot | null> {
+    if (!this.channel) throw Error("Backend channel is unavailable.");
+    const resp = await this.channel.request("/v1/whatsapp/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled, execution_scope: "normal" }),
+    });
+    if (!resp.ok) throw Error("Could not update WhatsApp integration setting.");
+    const cfg = (await resp.json()) as WhatsAppSettingsSnapshot;
+    this.broker?.setWhatsAppEnabled?.(Boolean(cfg.enabled));
+    return cfg;
   }
 
   async approve(
@@ -489,6 +544,7 @@ export class AssistantClient {
     if (!this.channel || !this.broker)
       throw Error("Backend channel is unavailable.");
     const proposal = this.pendingProposals.get(commandId);
+    const msgProposal = this.pendingMessageProposals.get(commandId) ?? null;
     if (
       !proposal ||
       proposal.proposal_id !== proposalId ||
@@ -498,7 +554,7 @@ export class AssistantClient {
     }
     this.decidingProposals.add(proposalId);
     if (typeof this.broker.authorizeApproval === "function") {
-      this.broker.authorizeApproval(proposal);
+      this.broker.authorizeApproval(proposal, msgProposal);
     }
     try {
       const resp = await this.channel.request(
@@ -527,6 +583,7 @@ export class AssistantClient {
         throw Error(msg);
       }
       this.pendingProposals.delete(commandId);
+      this.pendingMessageProposals.delete(commandId);
       return stripInternal((await resp.json()) as CoordinatorState);
     } catch (err) {
       this.broker.revokeApproval?.(proposalId);
@@ -621,6 +678,7 @@ export class AssistantClient {
       this.broker?.revokeApproval?.(proposal.proposal_id);
       this.pendingProposals.delete(commandId);
     }
+    this.pendingMessageProposals.delete(commandId);
     this.activeControllers.get(commandId)?.abort();
     if (!this.channel) throw Error("Backend channel is unavailable.");
     const resp = await this.channel.request(
@@ -641,6 +699,7 @@ export class AssistantClient {
       this.broker?.revokeApproval?.(proposal.proposal_id);
     }
     this.pendingProposals.clear();
+    this.pendingMessageProposals.clear();
     for (const ctrl of this.activeControllers.values()) {
       ctrl.abort();
     }
@@ -655,6 +714,9 @@ export class AssistantClient {
       uncertain_command_ids?: string[];
       emergency_generation?: number;
     };
+    if (typeof data.emergency_generation === "number") {
+      this.broker?.revokeAllApprovals?.(data.emergency_generation);
+    }
     return {
       stopped_command_ids: Array.isArray(data.stopped_command_ids)
         ? data.stopped_command_ids
@@ -943,6 +1005,7 @@ export class AssistantClient {
       }
     }
     this.pendingProposals.clear();
+    this.pendingMessageProposals.clear();
     this.activeControllers.clear();
   }
 }

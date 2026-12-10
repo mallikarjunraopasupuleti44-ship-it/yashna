@@ -15,6 +15,12 @@ ClarificationKind = Literal[
     "ambiguous_tab",
     "ambiguous_link",
     "ambiguous_element",
+    "ambiguous_contact",
+    "missing_message_text",
+    "missing_recipient",
+    "missing_messaging_app",
+    "confirm_replace_draft",
+    "whatsapp_not_logged_in",
     "general",
 ]
 
@@ -47,6 +53,7 @@ class PendingClarification:
     page_url: str = ""
     pending_page_actions: list[dict[str, Any]] = field(default_factory=list)
     ambiguous_action_index: int = 0
+    pending_messaging: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

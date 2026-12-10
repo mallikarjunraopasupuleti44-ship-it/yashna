@@ -1,8 +1,9 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { PrivacyPolicy } from "./privacy.ts";
 import type {
   ActionProposalSnapshot,
   ApprovedActionStepSnapshot,
+  MessageProposalSnapshot,
   TabState,
 } from "./contract";
 import type {
@@ -11,6 +12,10 @@ import type {
   DomInteractionResult,
   DomWaitResult,
   VerifiedNavigationResult,
+  WhatsAppResolveRecipientResult,
+  WhatsAppSendRequest,
+  WhatsAppSendResult,
+  WhatsAppSessionStatusResult,
 } from "./guest";
 import type { TabMetadataSnapshot, TabPageSnapshot } from "./lazy-tab";
 import { webURL } from "./policy.ts";
@@ -57,6 +62,18 @@ export interface BrokerReadableTab<TSession extends SessionIdentity> {
     expectedSession: TSession,
     direction: "back" | "forward",
   ): Promise<VerifiedNavigationResult>;
+  whatsappSessionStatus?(
+    expectedSession: TSession,
+  ): Promise<WhatsAppSessionStatusResult<TSession>>;
+  whatsappResolveRecipient?(
+    expectedSession: TSession,
+    req: { recipientQuery: string; selectedChatId?: string },
+  ): Promise<WhatsAppResolveRecipientResult<TSession>>;
+  whatsappSendMessage?(
+    expectedSession: TSession,
+    req: WhatsAppSendRequest,
+    signal?: AbortSignal,
+  ): Promise<WhatsAppSendResult<TSession>>;
 }
 
 export interface BrokerTabRegistry<TSession extends SessionIdentity> {
@@ -90,6 +107,15 @@ export interface BrokerActionRequest {
     session_id?: string;
     step_id?: string;
     action_id?: string;
+    message_proposal_id?: string;
+    message_digest?: string;
+    verified_chat_id?: string;
+    verified_recipient_name?: string;
+    exact_message_text?: string;
+    replace_draft?: boolean;
+    conversation_revision?: string;
+    environment_mode?: string;
+    emergency_generation?: number;
   } | null;
 }
 
@@ -99,6 +125,21 @@ export interface BrokerActionResult {
   data?: Record<string, unknown>;
   error_code?: string;
   error_message?: string;
+}
+
+interface MessageApprovalGrant {
+  messageProposalId: string;
+  messageDigest: string;
+  origin: string;
+  environmentMode: "live_whatsapp" | "local_acceptance_fixture";
+  verifiedRecipientName: string;
+  verifiedChatId: string;
+  recipientKind: "individual";
+  exactMessageText: string;
+  replaceDraft: boolean;
+  documentRevision: number;
+  conversationRevision: string;
+  emergencyGeneration: number;
 }
 
 interface SingleUseApprovalGrant {
@@ -118,6 +159,7 @@ interface SingleUseApprovalGrant {
   used: boolean;
   approvedSteps: Map<string, ApprovedActionStepSnapshot>;
   usedSteps: Set<string>;
+  messageGrant?: MessageApprovalGrant;
 }
 
 interface BoundElementEntry {
@@ -159,7 +201,11 @@ const READ_ONLY_CAPABILITIES = new Set([
   "tab.read_metadata",
   "page.inspect",
   "page.wait_for",
+  "whatsapp.session_status",
+  "whatsapp.resolve_recipient",
 ]);
+
+const EXTERNAL_MESSAGE_CAPABILITIES = new Set(["whatsapp.send_message"]);
 
 const USER_ACTION_CAPABILITIES = new Set([
   "tab.navigate",
@@ -176,6 +222,7 @@ const USER_ACTION_CAPABILITIES = new Set([
   "page.select_option",
   "page.toggle_checkbox",
   "page.scroll",
+  ...EXTERNAL_MESSAGE_CAPABILITIES,
 ]);
 
 const PAGE_ELEMENT_CAPABILITIES = new Set([
@@ -263,6 +310,46 @@ function canonicalParameters(
 
 const MAX_TASK_OWNED_TABS = 4;
 
+function computeMessageProposalDigest(mp: MessageProposalSnapshot): string {
+  const payload = {
+    authorized_tab_id: mp.authorized_tab_id,
+    command_id: mp.command_id,
+    conversation_revision: mp.conversation_revision,
+    document_revision: mp.document_revision,
+    emergency_generation: mp.emergency_generation,
+    environment_mode: mp.environment_mode,
+    exact_message_text: mp.exact_message_text,
+    expires_at: mp.expires_at,
+    origin: mp.origin,
+    proposal_id: mp.proposal_id,
+    recipient_kind: mp.recipient_kind,
+    replace_draft: Boolean(mp.replace_draft),
+    session_id: mp.session_id,
+    verified_chat_id: mp.verified_chat_id,
+    verified_recipient_name: mp.verified_recipient_name,
+  };
+  const keys = Object.keys(payload).sort();
+  const ordered: Record<string, unknown> = {};
+  for (const k of keys) ordered[k] = payload[k as keyof typeof payload];
+  const asciiJson = JSON.stringify(ordered).replace(
+    /[\u007f-\uffff]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+  return createHash("sha256").update(asciiJson, "utf8").digest("hex");
+}
+
+function isAuthorizedWhatsAppOrigin(origin: string, title = ""): boolean {
+  if (origin === "https://web.whatsapp.com") return true;
+  if (
+    (origin.startsWith("http://127.0.0.1") ||
+      origin.startsWith("http://localhost")) &&
+    title.toLowerCase().includes("whatsapp")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export class ActionBroker<TSession extends SessionIdentity> {
   private readonly privacy: PrivacyPolicy<TSession>;
   private readonly normalSession: TSession;
@@ -272,6 +359,9 @@ export class ActionBroker<TSession extends SessionIdentity> {
   private readonly grants = new Map<string, SingleUseApprovalGrant>();
   private readonly elementBindings = new Map<string, TabElementBindingCache>();
   private emergencyGeneration = 0;
+  private whatsappEnabled = false;
+  private readonly activeMessageDispatches = new Set<string>();
+  private readonly recentMessageDispatches = new Map<string, number>();
   private readonly tabWriteQueues = new Map<string, Promise<void>>();
   private readonly taskOwnedTabs = new Map<
     string,
@@ -280,6 +370,27 @@ export class ActionBroker<TSession extends SessionIdentity> {
 
   getEmergencyGeneration() {
     return this.emergencyGeneration;
+  }
+
+  isWhatsAppEnabled() {
+    return this.whatsappEnabled;
+  }
+
+  setWhatsAppEnabled(enabled: boolean) {
+    const next = Boolean(enabled);
+    this.whatsappEnabled = next;
+    if (!next) {
+      this.revokeWhatsAppApprovals();
+    }
+  }
+
+  revokeWhatsAppApprovals() {
+    for (const grant of this.grants.values()) {
+      if (grant.capability.startsWith("whatsapp.") || grant.messageGrant) {
+        grant.used = true;
+      }
+    }
+    this.activeMessageDispatches.clear();
   }
 
   listTaskOwnedTabs() {
@@ -541,7 +652,10 @@ export class ActionBroker<TSession extends SessionIdentity> {
   }
 
   /** Register a single-use approval grant from trusted main-process UI confirmation only. */
-  authorizeApproval(proposal: ActionProposalSnapshot) {
+  authorizeApproval(
+    proposal: ActionProposalSnapshot,
+    messageProposal?: MessageProposalSnapshot | null,
+  ) {
     if (
       !proposal ||
       typeof proposal !== "object" ||
@@ -558,6 +672,43 @@ export class ActionBroker<TSession extends SessionIdentity> {
     const existing = this.grants.get(proposal.proposal_id);
     if (existing)
       throw Error("Approval grant for this proposal was already registered.");
+
+    let messageGrant: MessageApprovalGrant | undefined;
+    if (EXTERNAL_MESSAGE_CAPABILITIES.has(proposal.capability)) {
+      if (!this.whatsappEnabled) {
+        throw Error("WhatsApp Web integration is disabled.");
+      }
+      if (
+        !messageProposal ||
+        messageProposal.proposal_id !== proposal.proposal_id ||
+        messageProposal.command_id !== proposal.command_id ||
+        messageProposal.session_id !== this.sessionId ||
+        messageProposal.authorized_tab_id !== proposal.target_tab_id ||
+        messageProposal.recipient_kind !== "individual" ||
+        !messageProposal.verified_chat_id ||
+        !messageProposal.verified_recipient_name ||
+        !messageProposal.exact_message_text ||
+        messageProposal.emergency_generation !== this.emergencyGeneration ||
+        computeMessageProposalDigest(messageProposal) !==
+          messageProposal.binding_digest
+      ) {
+        throw Error("Invalid external WhatsApp message proposal binding.");
+      }
+      messageGrant = {
+        messageProposalId: messageProposal.proposal_id,
+        messageDigest: messageProposal.binding_digest,
+        origin: messageProposal.origin,
+        environmentMode: messageProposal.environment_mode,
+        verifiedRecipientName: messageProposal.verified_recipient_name,
+        verifiedChatId: messageProposal.verified_chat_id,
+        recipientKind: "individual",
+        exactMessageText: messageProposal.exact_message_text,
+        replaceDraft: Boolean(messageProposal.replace_draft),
+        documentRevision: messageProposal.document_revision,
+        conversationRevision: messageProposal.conversation_revision,
+        emergencyGeneration: messageProposal.emergency_generation,
+      };
+    }
 
     const approvedStepsMap = new Map<string, ApprovedActionStepSnapshot>();
     const rawSteps = Array.isArray(proposal.approved_steps)
@@ -593,6 +744,7 @@ export class ActionBroker<TSession extends SessionIdentity> {
       used: false,
       approvedSteps: approvedStepsMap,
       usedSteps: new Set<string>(),
+      messageGrant,
     });
 
     while (this.grants.size > 100) {
@@ -610,11 +762,21 @@ export class ActionBroker<TSession extends SessionIdentity> {
     if (existing) existing.used = true;
   }
 
-  revokeAllApprovals() {
-    this.emergencyGeneration += 1;
+  revokeAllApprovals(exactGeneration?: number) {
+    if (
+      typeof exactGeneration === "number" &&
+      Number.isFinite(exactGeneration)
+    ) {
+      if (exactGeneration > this.emergencyGeneration) {
+        this.emergencyGeneration = exactGeneration;
+      }
+    } else {
+      this.emergencyGeneration += 1;
+    }
     for (const grant of this.grants.values()) {
       grant.used = true;
     }
+    this.activeMessageDispatches.clear();
   }
 
   async execute(
@@ -629,6 +791,20 @@ export class ActionBroker<TSession extends SessionIdentity> {
       typeof action.capability === "string" &&
       USER_ACTION_CAPABILITIES.has(action.capability)
     ) {
+      if (action.capability === "whatsapp.send_message") {
+        const chatKey =
+          typeof action.arguments?.verified_chat_id === "string" &&
+          action.arguments.verified_chat_id
+            ? `wa_chat:${action.arguments.verified_chat_id}`
+            : "";
+        return this.withTabWriteLock(action.tab_id, () =>
+          chatKey
+            ? this.withTabWriteLock(chatKey, () =>
+                this.executeUnlocked(action, signal),
+              )
+            : this.executeUnlocked(action, signal),
+        );
+      }
       return this.withTabWriteLock(action.tab_id, () =>
         this.executeUnlocked(action, signal),
       );
@@ -675,6 +851,16 @@ export class ActionBroker<TSession extends SessionIdentity> {
         "CAPABILITY_NOT_ALLOWED",
         "Requested capability is not enabled.",
       );
+    if (
+      (action.capability === "whatsapp.resolve_recipient" ||
+        action.capability === "whatsapp.send_message") &&
+      !this.whatsappEnabled
+    ) {
+      return fail(
+        "CAPABILITY_NOT_ALLOWED",
+        "WhatsApp Web integration is disabled.",
+      );
+    }
     if (
       typeof action.tab_id !== "string" ||
       !action.tab_id ||
@@ -815,6 +1001,34 @@ export class ActionBroker<TSession extends SessionIdentity> {
             "Action parameters, capability, or target do not match user approval.",
           );
         }
+        if (action.capability === "whatsapp.send_message") {
+          if (!this.whatsappEnabled) {
+            return fail(
+              "CAPABILITY_NOT_ALLOWED",
+              "WhatsApp Web integration is disabled.",
+            );
+          }
+          const mg = grant.messageGrant;
+          if (
+            !mg ||
+            mg.messageProposalId !== token.message_proposal_id ||
+            mg.messageDigest !== token.message_digest ||
+            mg.verifiedChatId !== action.arguments?.verified_chat_id ||
+            mg.verifiedRecipientName !==
+              action.arguments?.verified_recipient_name ||
+            mg.exactMessageText !== action.arguments?.exact_message_text ||
+            mg.conversationRevision !==
+              action.arguments?.conversation_revision ||
+            mg.origin !==
+              (action.arguments?.target_origin ?? action.arguments?.origin) ||
+            mg.emergencyGeneration !== this.emergencyGeneration
+          ) {
+            return fail(
+              "APPROVAL_INVALIDATED",
+              "External WhatsApp message parameters or identity do not match user confirmation.",
+            );
+          }
+        }
       }
     }
 
@@ -931,6 +1145,245 @@ export class ActionBroker<TSession extends SessionIdentity> {
             source: "normal_browser_tab",
           },
         };
+      }
+
+      if (action.capability === "whatsapp.session_status") {
+        if (typeof tab.whatsappSessionStatus !== "function") {
+          return fail(
+            "TAB_UNAVAILABLE",
+            "WhatsApp session status inspection is unavailable for this tab.",
+          );
+        }
+        const st = await tab.whatsappSessionStatus(this.normalSession);
+        const denied = verifySession(st.session);
+        if (denied) return denied;
+        if (signal?.aborted)
+          return fail("CANCELLED", "Command execution was cancelled.");
+        const validWa = isAuthorizedWhatsAppOrigin(st.origin, st.title);
+        const effPageState = validWa ? st.pageState : "not_whatsapp";
+        const effLoginState = validWa ? st.loginState : "unknown";
+        const mappedKind =
+          st.activeRecipientKind === "individual"
+            ? "individual"
+            : st.activeRecipientKind === "group" ||
+                st.activeRecipientKind === "broadcast"
+              ? "group"
+              : "none";
+        return {
+          action_id: actionId,
+          ok: true,
+          data: {
+            tab_id: action.tab_id,
+            sanitized_url: st.sanitizedUrl,
+            origin: st.origin,
+            environment_mode: st.environmentMode,
+            adapter_version: "1.0.0",
+            page_state: effPageState,
+            login_state: effLoginState,
+            active_chat_id: st.activeChatId,
+            active_recipient_name: sanitizeUntrustedTitle(
+              st.activeChatName,
+              120,
+            ),
+            active_recipient_kind: mappedKind,
+            has_unsent_draft: st.hasUnsentDraft,
+            draft_char_count: st.draftCharCount,
+            document_revision: st.docRevision,
+            conversation_revision: st.conversationRevision,
+            pre_dispatch_out_count: st.preDispatchOutCount,
+            blocked_reason: validWa
+              ? null
+              : "Not an authorized WhatsApp origin.",
+            untrusted: true,
+            source: "normal_browser_tab",
+          },
+        };
+      }
+
+      if (action.capability === "whatsapp.resolve_recipient") {
+        if (!this.whatsappEnabled) {
+          return fail(
+            "CAPABILITY_NOT_ALLOWED",
+            "WhatsApp Web integration is disabled.",
+          );
+        }
+        if (typeof tab.whatsappResolveRecipient !== "function") {
+          return fail(
+            "TAB_UNAVAILABLE",
+            "WhatsApp recipient lookup is unavailable for this tab.",
+          );
+        }
+        const qRec = sanitizeUntrustedTitle(
+          String(action.arguments?.recipient_query || ""),
+          160,
+        );
+        const selChatId =
+          typeof action.arguments?.selected_chat_id === "string"
+            ? sanitizeUntrustedTitle(action.arguments.selected_chat_id, 160)
+            : undefined;
+        const rr = await tab.whatsappResolveRecipient(this.normalSession, {
+          recipientQuery: qRec,
+          selectedChatId: selChatId,
+        });
+        const denied = verifySession(rr.session);
+        if (denied) return denied;
+        if (signal?.aborted)
+          return fail("CANCELLED", "Command execution was cancelled.");
+        if (!rr.ok) {
+          return fail(
+            rr.errorCode || "WHATSAPP_RESOLVE_FAILED",
+            rr.errorMessage || "Recipient lookup failed.",
+          );
+        }
+        if (!isAuthorizedWhatsAppOrigin(rr.origin, rr.title)) {
+          return fail(
+            "ORIGIN_MISMATCH",
+            "Active tab is not an authorized WhatsApp Web origin.",
+          );
+        }
+        return {
+          action_id: actionId,
+          ok: true,
+          data: {
+            tab_id: action.tab_id,
+            origin: rr.origin,
+            sanitized_url: rr.sanitizedUrl,
+            title: sanitizeUntrustedTitle(rr.title),
+            doc_revision: rr.docRevision,
+            page_state: rr.pageState,
+            candidates: (rr.candidates || []).slice(0, 10).map((c) => ({
+              chat_id: sanitizeUntrustedTitle(String(c.chat_id || ""), 160),
+              display_name: sanitizeUntrustedTitle(
+                String(c.display_name || ""),
+                140,
+              ),
+              recipient_kind: c.recipient_kind,
+            })),
+            active_chat_id: sanitizeUntrustedTitle(rr.activeChatId, 160),
+            active_chat_name: sanitizeUntrustedTitle(rr.activeChatName, 140),
+            active_recipient_kind: rr.activeRecipientKind,
+            has_unsent_draft: Boolean(rr.hasUnsentDraft),
+            draft_char_count: Number(rr.draftCharCount || 0),
+            pre_dispatch_out_count: Number(rr.preDispatchOutCount || 0),
+            last_outgoing_signature: sanitizeUntrustedTitle(
+              rr.lastOutgoingSignature || "",
+              120,
+            ),
+            conversation_revision: sanitizeUntrustedTitle(
+              rr.conversationRevision,
+              128,
+            ),
+            untrusted: true,
+            source: "normal_browser_tab",
+          },
+        };
+      }
+
+      if (action.capability === "whatsapp.send_message") {
+        if (!this.whatsappEnabled) {
+          return fail(
+            "CAPABILITY_NOT_ALLOWED",
+            "WhatsApp Web integration is disabled.",
+          );
+        }
+        if (typeof tab.whatsappSendMessage !== "function") {
+          return fail(
+            "TAB_UNAVAILABLE",
+            "WhatsApp message sending is unavailable for this tab.",
+          );
+        }
+        const liveMeta = readLiveMeta();
+        const sessionErr = verifySession(liveMeta.session);
+        if (sessionErr) return sessionErr;
+        const parsedLive = sanitizeHttpUrl(liveMeta.url, true);
+        if (!isAuthorizedWhatsAppOrigin(parsedLive.origin, liveMeta.title)) {
+          return fail(
+            "ORIGIN_MISMATCH",
+            "Active tab is no longer an authorized WhatsApp Web page.",
+          );
+        }
+        const mg = grant?.messageGrant;
+        if (!mg || parsedLive.origin !== mg.origin) {
+          return fail(
+            "APPROVAL_INVALIDATED",
+            "Page origin does not match approved WhatsApp message target.",
+          );
+        }
+        const dedupKey = `${this.sessionId}|${action.tab_id}|${mg.verifiedChatId}|${mg.exactMessageText}`;
+        const prevSentAt = this.recentMessageDispatches.get(dedupKey);
+        if (
+          this.activeMessageDispatches.has(dedupKey) ||
+          (typeof prevSentAt === "number" && Date.now() - prevSentAt < 4000)
+        ) {
+          return fail(
+            "DUPLICATE_MESSAGE_PREVENTED",
+            "Duplicate message dispatch prevented.",
+          );
+        }
+        this.activeMessageDispatches.add(dedupKey);
+        try {
+          const sendRes = await tab.whatsappSendMessage(
+            this.normalSession,
+            {
+              verifiedChatId: mg.verifiedChatId,
+              verifiedRecipientName: mg.verifiedRecipientName,
+              exactMessageText: mg.exactMessageText,
+              replaceDraft: mg.replaceDraft,
+              expectedOrigin: mg.origin,
+              expectedDocRevision: mg.documentRevision,
+              expectedConversationRevision: mg.conversationRevision,
+              verifyTimeoutMs: 5000,
+            },
+            signal,
+          );
+          const afterDenied = verifySession(sendRes.session);
+          if (afterDenied) return afterDenied;
+          if (!sendRes.ok && !sendRes.uncertain) {
+            return fail(
+              sendRes.errorCode || "WHATSAPP_SEND_FAILED",
+              sendRes.errorMessage || "Message could not be prepared or sent.",
+            );
+          }
+          if (sendRes.ok) {
+            this.recentMessageDispatches.set(dedupKey, Date.now());
+          }
+          return {
+            action_id: actionId,
+            ok: true,
+            data: {
+              tab_id: action.tab_id,
+              origin: sendRes.origin || mg.origin,
+              environment_mode: mg.environmentMode,
+              verified_chat_id: sendRes.verifiedChatId || mg.verifiedChatId,
+              verified_recipient_name:
+                sendRes.verifiedRecipientName || mg.verifiedRecipientName,
+              recipient_kind: "individual",
+              exact_message_length: mg.exactMessageText.length,
+              dispatch_stage: sendRes.uncertain
+                ? "UNCERTAIN"
+                : sendRes.ok
+                  ? "SENT"
+                  : "FAILED",
+              message_prepared: Boolean(sendRes.messagePrepared),
+              message_submitted: Boolean(sendRes.messageSubmitted),
+              message_observed: Boolean(sendRes.messageObserved),
+              delivery_status: sendRes.deliveryStatus || "not_exposed",
+              verified: Boolean(sendRes.verified),
+              uncertain: Boolean(sendRes.uncertain),
+              document_revision: sendRes.docRevision,
+              conversation_revision:
+                sendRes.conversationRevision || mg.conversationRevision,
+              observed_detail: sanitizeUntrustedTitle(
+                sendRes.observedDetail || "",
+                256,
+              ),
+              untrusted: true,
+              source: "normal_browser_tab",
+            },
+          };
+        } finally {
+          this.activeMessageDispatches.delete(dedupKey);
+        }
       }
 
       if (action.capability === "page.inspect") {

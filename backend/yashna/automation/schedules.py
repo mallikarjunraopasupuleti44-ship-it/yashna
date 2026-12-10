@@ -188,7 +188,9 @@ class ScheduleManager:
         except WorkflowError as exc:
             raise ScheduleError(exc.code, exc.message, status_code=400) from None
 
-        if not wf.read_only:
+        if not wf.read_only or any(
+            cap.startswith("whatsapp.") for cap in wf.required_capabilities
+        ):
             raise ScheduleError(
                 "SCHEDULE_READONLY_REQUIRED",
                 "Scheduled tasks in this milestone only support approved read-only workflows.",

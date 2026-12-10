@@ -110,6 +110,52 @@ export interface ActionProposalSnapshot {
   single_use: true;
   status: "pending" | "approved" | "rejected" | "expired" | "consumed";
 }
+export type MessageDispatchStage =
+  | "PREPARED"
+  | "AWAITING_APPROVAL"
+  | "AUTHORIZED"
+  | "DISPATCHING"
+  | "VERIFYING"
+  | "SENT"
+  | "REJECTED"
+  | "CANCELLED"
+  | "FAILED"
+  | "UNCERTAIN";
+export interface MessageProposalSnapshot {
+  proposal_id: string;
+  command_id: string;
+  session_id: string;
+  authorized_tab_id: string;
+  origin: string;
+  environment_mode: "live_whatsapp" | "local_acceptance_fixture";
+  verified_recipient_name: string;
+  verified_chat_id: string;
+  recipient_kind: "individual";
+  exact_message_text: string;
+  replace_draft: boolean;
+  document_revision: number;
+  conversation_revision: string;
+  emergency_generation: number;
+  created_at: string;
+  expires_at: string;
+  single_use: true;
+  binding_digest: string;
+  status: "pending" | "approved" | "rejected" | "expired" | "consumed";
+}
+export interface WhatsAppSettingsSnapshot {
+  enabled: boolean;
+  allow_local_fixture?: boolean;
+  max_message_chars?: number;
+  approval_ttl_ms?: number;
+  send_verify_timeout_ms?: number;
+  default_background?: boolean;
+  adapter_version?: string;
+  supported_origins?: string[];
+  session_readiness?: string;
+  environment_mode?: string;
+  open_tab_id?: string | null;
+  open_environment?: string | null;
+}
 export interface TabSummaryContext {
   tab_id: string;
   title: string;
@@ -167,6 +213,9 @@ export interface AssistantCommandResult {
   target_title?: string;
   steps?: AssistantPlanStepResult[];
   proposal?: ActionProposalSnapshot | null;
+  message_proposal?: MessageProposalSnapshot | null;
+  dispatch_stage?: MessageDispatchStage | null;
+  messaging_intent?: Record<string, unknown> | null;
   output?: AssistantTitleOutput | Record<string, unknown> | null;
   error?: AssistantCommandError | null;
   clarification?: string | null;
@@ -400,6 +449,7 @@ export interface Snapshot {
   taskPrefs?: TaskPersistencePrefsSnapshot | null;
   voiceReady?: boolean;
   voiceStatus?: VoiceStatus | null;
+  whatsapp?: WhatsAppSettingsSnapshot | null;
   storageProblem?: boolean;
   workspaceIssue?: boolean;
 }
@@ -486,6 +536,12 @@ export interface Bridge {
     tailCooldownMs?: number,
   ): Promise<void>;
   getSpokenText?(commandId: string): Promise<SpokenTextResult>;
+  whatsappSettings?(): Promise<WhatsAppSettingsSnapshot | null>;
+  setWhatsAppEnabled?(
+    enabled: boolean,
+  ): Promise<WhatsAppSettingsSnapshot | null>;
+  openWhatsApp?(): Promise<{ ok: boolean; tab_id?: string }>;
+  clearWhatsAppContext?(): Promise<void>;
   state(): Promise<Snapshot>;
   listen(handler: (state: Snapshot) => void): () => void;
 }

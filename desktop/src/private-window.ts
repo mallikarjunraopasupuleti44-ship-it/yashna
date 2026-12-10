@@ -28,11 +28,13 @@ export function newPrivateWindow(
     profile.setPermissionRequestHandler((_wc, _p, cb) => cb(false));
   }
   const file = path.join(__dirname, "private.html");
+  const isolatedWindow = process.env.YASHNA_TEST_WINDOW_ISOLATED === "1";
   const win = new BrowserWindow({
     width: 1180,
     height: 780,
     minWidth: 760,
     minHeight: 460,
+    ...(isolatedWindow ? { x: -3200, y: 0, skipTaskbar: true } : {}),
     title: "YASHNA · Private",
     backgroundColor: "#22182c",
     webPreferences: {

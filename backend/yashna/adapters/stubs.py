@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING
 
 from .base import AdapterElementMatch, AdapterPageIdentification
 from .generic import GenericWebAdapter
+from .whatsapp import (
+    WHATSAPP_READ_CAPABILITIES,
+    WHATSAPP_SEND_CAPABILITIES,
+    WhatsAppWebAdapter,
+)
+
+__all__ = [
+    "WHATSAPP_READ_CAPABILITIES",
+    "WHATSAPP_SEND_CAPABILITIES",
+    "CollegePortalAdapter",
+    "GenericWebAdapter",
+    "GmailWebAdapter",
+    "LocalAcceptancePortalAdapter",
+    "WhatsAppWebAdapter",
+]
 
 if TYPE_CHECKING:
     from yashna.commands.models import PageStructureOutput
@@ -83,61 +97,6 @@ class LocalAcceptancePortalAdapter(GenericWebAdapter):
                 }
             )
         return res
-
-
-class WhatsAppWebAdapter(GenericWebAdapter):
-    """Forward-looking read/login-detection scaffold for WhatsApp Web (live messaging disabled)."""
-
-    adapter_id = "whatsapp_web"
-    adapter_version = "0.1.0"
-    supported_origins = ("https://web.whatsapp.com",)
-    supported_capabilities = _READ_WAIT_CAPABILITIES
-
-    def matches_origin(self, origin: str, title: str = "") -> bool:
-        _ = title
-        return origin == "https://web.whatsapp.com"
-
-    def detect_page_state(
-        self, snapshot: PageStructureOutput
-    ) -> AdapterPageIdentification:
-        base = super().detect_page_state(snapshot)
-        text = (snapshot.visible_alert_text + " " + snapshot.title).lower()
-        if re.search(r"\b(?:scan\s+qr|link\s+with\s+phone|use\s+here)\b", text):
-            return base.model_copy(
-                update={
-                    "adapter_id": self.adapter_id,
-                    "adapter_version": self.adapter_version,
-                    "page_state": "qr_login_required",
-                    "login_state": "logged_out",
-                    "blocked_reason": "WhatsApp Web is waiting for manual QR or phone linking.",
-                }
-            )
-        return base.model_copy(
-            update={
-                "adapter_id": self.adapter_id,
-                "adapter_version": self.adapter_version,
-                "page_state": "whatsapp_scaffold",
-            }
-        )
-
-    def get_session_readiness(self, snapshot: PageStructureOutput) -> dict[str, object]:
-        """Structured Milestone-3 preparation hook reporting QR/login state without enabling sends."""
-        ident = self.detect_page_state(snapshot)
-        return {
-            "adapter_id": self.adapter_id,
-            "adapter_version": self.adapter_version,
-            "origin": snapshot.origin,
-            "page_state": ident.page_state,
-            "login_state": ident.login_state,
-            "live_messaging_enabled": False,
-            "blocked_reason": ident.blocked_reason,
-            "supported_capabilities": sorted(self.supported_capabilities),
-        }
-
-    @staticmethod
-    def verify_messaging_disabled() -> bool:
-        """Confirm outbound WhatsApp sends stay disabled until Phase 5 Milestone 3."""
-        return True
 
 
 class GmailWebAdapter(GenericWebAdapter):

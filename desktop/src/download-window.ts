@@ -102,10 +102,12 @@ export function installDownloads(
         panel.focus();
         return;
       }
+      const isolatedWindow = process.env.YASHNA_TEST_WINDOW_ISOLATED === "1";
       panel = new BrowserWindow({
         parent: win,
         width: 820,
         height: 570,
+        ...(isolatedWindow ? { x: -3200, y: 0, skipTaskbar: true } : {}),
         title: scope === "private" ? "Private downloads" : "Downloads",
         webPreferences: {
           session: win.webContents.session,

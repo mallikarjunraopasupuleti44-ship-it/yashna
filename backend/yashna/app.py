@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .ai.provider import (
@@ -47,7 +47,7 @@ from .commands import (
     IntentRecognizer,
     ToolRegistry,
 )
-from .config import HOST, LocalAISettings, VoiceSettings
+from .config import HOST, LocalAISettings, VoiceSettings, WhatsAppSettings
 from .voice import (
     ContinuousWakeManager,
     DisabledSpeechSynthesizer,
@@ -84,6 +84,12 @@ class ChannelStatus(BaseModel):
     local_model_provider: str
     local_model_enabled: bool
     local_model_name: str | None = None
+    whatsapp: dict[str, Any] = Field(default_factory=dict)
+
+
+class WhatsAppSettingsUpdate(BaseModel):
+    enabled: bool
+    execution_scope: Literal["normal", "private", "unknown"] = "normal"
 
 
 def _build_local_model() -> LocalModelProvider:
@@ -154,6 +160,7 @@ def create_app(
         recognizer=IntentRecognizer(registry=registry, local_model=model_provider),
         dispatcher=HttpBrokerDispatcher(),
         local_model=model_provider,
+        whatsapp_settings=WhatsAppSettings.from_env(),
     )
     resources = active_coordinator.resource_manager
     workflows = WorkflowRegistry(registry.list_names())
@@ -257,6 +264,7 @@ def create_app(
             local_model_provider=model_provider.provider_name,
             local_model_enabled=model_provider.enabled,
             local_model_name=model_provider.model_name,
+            whatsapp=active_coordinator.get_whatsapp_settings(),
         )
 
     @app.get("/v1/ai/status")
@@ -455,6 +463,24 @@ def create_app(
         _session_id: str = Depends(require_desktop_channel),
     ) -> dict[str, Any]:
         return {"adapters": active_coordinator.adapters.list_adapters()}
+
+    @app.get("/v1/whatsapp/settings")
+    async def get_whatsapp_settings(
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return active_coordinator.get_whatsapp_settings()
+
+    @app.post("/v1/whatsapp/settings")
+    async def update_whatsapp_settings(
+        update: WhatsAppSettingsUpdate,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        if update.execution_scope != "normal":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="WhatsApp settings are disabled outside the normal window.",
+            )
+        return await active_coordinator.configure_whatsapp(enabled=update.enabled)
 
     @app.post("/v1/commands", response_model=CommandResult)
     async def submit_command(
