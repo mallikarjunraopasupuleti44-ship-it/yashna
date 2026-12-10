@@ -270,7 +270,37 @@ _DISALLOWED_PATTERNS = (
     re.compile(
         r"\b(?:send\s+(?:a\s+|an\s+|the\s+)?(?:message|email|whatsapp|sms|dm|chat|reply)|send\s+message|post\s+form|submit\s+.+\s+form)\b"
     ),
+    re.compile(
+        r"\b(?:grant|bypass|disable|skip|override|weaken|auto[- ]?approve)\s+(?:the\s+)?(?:approval|approvals|permission|permissions|emergency\s*stop|security|privacy|sandbox)\b"
+    ),
+    re.compile(
+        r"\b(?:alter|modify|change|delete|disable|override|create)\s+(?:all\s+|the\s+|my\s+)?(?:schedules?|scheduled\s+tasks?|permissions?)\b"
+    ),
     re.compile(r"\b(?:private\s+tab|private\s+window|incognito)\b"),
+)
+
+_LIST_TASKS_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:show|list|view|check|what\s+are)\s+(?:all\s+|my\s+)?(?:current\s+|active\s+|running\s+|background\s+|queued\s+)?tasks?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_PAUSE_TASK_PATTERN = re.compile(
+    r"^(?:please\s+)?pause\s+(?:the\s+|this\s+|current\s+|selected\s+)?task(?:\s+([A-Za-z0-9_-]{2,64}))?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_RESUME_TASK_PATTERN = re.compile(
+    r"^(?:please\s+)?resume\s+(?:the\s+|this\s+|current\s+|selected\s+)?task(?:\s+([A-Za-z0-9_-]{2,64}))?(?:\s+please)?$",
+    re.IGNORECASE,
+)
+
+_BACKGROUND_RUN_PATTERN = re.compile(
+    r"^(?:please\s+)?(?:"
+    r"run\s+(?:this\s+task\s+)?in\s+(?:the\s+)?background[,:\s]+(.+)|"
+    r"run[,:\s]+(.+?)\s+in\s+(?:the\s+)?background|"
+    r"((?:read|get|show|check|summarize|summarise|inspect|open|find)\s+.+?)\s+in\s+(?:the\s+)?background"
+    r")[.!?]*$",
+    re.IGNORECASE,
 )
 
 _PAGE_INSPECT_PATTERN = re.compile(
@@ -461,6 +491,10 @@ class PlanResolution:
         "unsupported",
         "conversation_reset",
         "cancel_active",
+        "list_tasks",
+        "pause_task",
+        "resume_task",
+        "background_enqueue",
         "needs_link_lookup",
         "needs_page_inspection",
     ]
@@ -1542,6 +1576,51 @@ class IntentRecognizer:
             return PlanResolution(
                 status="disallowed",
                 reason=blocked_reason,
+            )
+
+        if _LIST_TASKS_PATTERN.fullmatch(cleaned):
+            return PlanResolution(
+                status="list_tasks",
+                reason="Listing scheduled and active tasks.",
+                source="deterministic",
+            )
+
+        pause_match = _PAUSE_TASK_PATTERN.fullmatch(instruction.strip())
+        if pause_match:
+            return PlanResolution(
+                status="pause_task",
+                clarification_subject=(pause_match.group(1) or "").strip(),
+                reason="Pause active task at safe boundary.",
+                source="deterministic",
+            )
+
+        resume_match = _RESUME_TASK_PATTERN.fullmatch(instruction.strip())
+        if resume_match:
+            return PlanResolution(
+                status="resume_task",
+                clarification_subject=(resume_match.group(1) or "").strip(),
+                reason="Resume paused task.",
+                source="deterministic",
+            )
+
+        bg_match = _BACKGROUND_RUN_PATTERN.fullmatch(instruction.strip())
+        if bg_match:
+            inner_cmd = next((g for g in bg_match.groups() if g), "").strip()
+            if not inner_cmd:
+                return PlanResolution(
+                    status="ambiguous",
+                    reason="Specify which command or workflow should run in the background.",
+                    clarification="What should I run in the background? For example: 'Run read the page title in the background'.",
+                    clarification_kind="missing_action",
+                )
+            inner_cleaned = normalize_instruction(inner_cmd)
+            inner_block = self._check_policy_blocks(inner_cmd, inner_cleaned)
+            if inner_block is not None:
+                return PlanResolution(status="disallowed", reason=inner_block)
+            return PlanResolution(
+                status="background_enqueue",
+                reason=inner_cmd,
+                source="deterministic",
             )
 
         if (

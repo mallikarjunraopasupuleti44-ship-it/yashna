@@ -17,6 +17,25 @@ const api: Bridge = {
     ipcRenderer.invoke("assistant-cancel", commandId),
   emergencyStopAssistant: () => ipcRenderer.invoke("assistant-emergency-stop"),
   resetAssistant: () => ipcRenderer.invoke("assistant-reset"),
+  listTasks: () => ipcRenderer.invoke("tasks-list"),
+  submitTask: (payload) => ipcRenderer.invoke("task-submit", payload),
+  pauseTask: (taskId) => ipcRenderer.invoke("task-pause", taskId),
+  resumeTask: (taskId) => ipcRenderer.invoke("task-resume", taskId),
+  cancelTask: (taskId) => ipcRenderer.invoke("task-cancel", taskId),
+  deleteTask: (taskId) => ipcRenderer.invoke("task-delete", taskId),
+  recoverTask: (taskId, tabId) =>
+    ipcRenderer.invoke("task-recover", taskId, tabId),
+  listWorkflows: () => ipcRenderer.invoke("workflows-list"),
+  runWorkflow: (payload) => ipcRenderer.invoke("workflow-run", payload),
+  listSchedules: () => ipcRenderer.invoke("schedules-list"),
+  createSchedule: (payload) => ipcRenderer.invoke("schedule-create", payload),
+  updateSchedule: (scheduleId, patch) =>
+    ipcRenderer.invoke("schedule-update", scheduleId, patch),
+  deleteSchedule: (scheduleId) =>
+    ipcRenderer.invoke("schedule-delete", scheduleId),
+  configureTaskPersistence: (enabled, retentionDays) =>
+    ipcRenderer.invoke("task-persistence-configure", enabled, retentionDays),
+  clearTaskCheckpoints: () => ipcRenderer.invoke("task-checkpoints-clear"),
   voiceStatus: () => ipcRenderer.invoke("voice-status"),
   updateVoiceSettings: (update) => ipcRenderer.invoke("voice-settings", update),
   armVoiceMic: (arm, continuous) =>

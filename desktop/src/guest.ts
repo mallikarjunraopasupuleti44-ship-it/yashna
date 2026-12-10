@@ -490,6 +490,9 @@ export function createGuest(
     state.loading = false;
     changed();
   });
+  let foregroundVisible = false,
+    backgroundPinned = false;
+  view.setBackgroundColor("#ffffffff");
   view.setVisible(false);
   win.contentView.addChildView(view);
   function resize() {
@@ -501,6 +504,46 @@ export function createGuest(
       height: Math.max(0, h - 138),
     });
   }
+  function ensureBackgroundLayout() {
+    if (
+      foregroundVisible ||
+      disposed ||
+      win.isDestroyed() ||
+      page.isDestroyed()
+    )
+      return;
+    backgroundPinned = true;
+    resize();
+    if (
+      win.contentView.children.length > 1 &&
+      win.contentView.children[0] !== view
+    ) {
+      win.contentView.addChildView(view, 0);
+    }
+    if (!view.getVisible()) {
+      view.setVisible(true);
+    }
+  }
+  async function ensureViewportLayout() {
+    if (disposed || win.isDestroyed() || page.isDestroyed()) return;
+    if (!foregroundVisible) ensureBackgroundLayout();
+    else if (view.getBounds().width < 50 || view.getBounds().height < 50) {
+      resize();
+    }
+    const deadline = Date.now() + 500;
+    while (!disposed && !page.isDestroyed() && Date.now() < deadline) {
+      const ready = await page
+        .executeJavaScriptInIsolatedWorld(YASHNA_ISOLATED_WORLD_ID, [
+          {
+            code: "(() => window.innerWidth > 10 && window.innerHeight > 10)()",
+          },
+        ])
+        .catch(() => true);
+      if (ready) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  resize();
 
   async function runVerifiedNavigation(
     expectedSession: Session,
@@ -772,6 +815,7 @@ export function createGuest(
     },
     async inspectPageDom(expectedSession: Session, epoch: string) {
       assertAuthorized(expectedSession);
+      await ensureViewportLayout();
       const url = page.getURL();
       const title = page.getTitle();
       const loading = page.isLoadingMainFrame();
@@ -821,6 +865,7 @@ export function createGuest(
       req: DomInteractionRequest,
     ): Promise<DomInteractionResult> {
       assertAuthorized(expectedSession);
+      await ensureViewportLayout();
       const curUrl = page.getURL();
       const startRev = docRevision;
       const curOrigin =
@@ -994,28 +1039,46 @@ export function createGuest(
 
       const x = Math.round(prep.x ?? 10);
       const y = Math.round(prep.y ?? 10);
+      const isBackgroundView = !foregroundVisible;
 
       try {
         if (
           req.action === "click" ||
           (req.action === "toggle_checkbox" && !prep.skipClick)
         ) {
-          page.focus();
-          page.sendInputEvent({ type: "mouseMove", x, y });
-          page.sendInputEvent({
-            type: "mouseDown",
-            x,
-            y,
-            button: "left",
-            clickCount: 1,
-          });
-          page.sendInputEvent({
-            type: "mouseUp",
-            x,
-            y,
-            button: "left",
-            clickCount: 1,
-          });
+          if (isBackgroundView) {
+            await page.executeJavaScriptInIsolatedWorld(
+              YASHNA_ISOLATED_WORLD_ID,
+              [
+                {
+                  code: `(() => {
+                    const el = globalThis.__yashnaDomStore?.refs?.get(${JSON.stringify(req.refKey)});
+                    if (el && el.isConnected) {
+                      el.scrollIntoView({ block: "center", inline: "nearest" });
+                      el.click();
+                    }
+                  })()`,
+                },
+              ],
+            );
+          } else {
+            page.focus();
+            page.sendInputEvent({ type: "mouseMove", x, y });
+            page.sendInputEvent({
+              type: "mouseDown",
+              x,
+              y,
+              button: "left",
+              clickCount: 1,
+            });
+            page.sendInputEvent({
+              type: "mouseUp",
+              x,
+              y,
+              button: "left",
+              clickCount: 1,
+            });
+          }
           await new Promise((r) => setTimeout(r, 140));
           const loadWaitDeadline = Date.now() + 2500;
           while (
@@ -1028,37 +1091,72 @@ export function createGuest(
             await new Promise((r) => setTimeout(r, 60));
           }
         } else if (req.action === "type") {
-          page.focus();
-          page.sendInputEvent({ type: "mouseMove", x, y });
-          page.sendInputEvent({
-            type: "mouseDown",
-            x,
-            y,
-            button: "left",
-            clickCount: 1,
-          });
-          page.sendInputEvent({
-            type: "mouseUp",
-            x,
-            y,
-            button: "left",
-            clickCount: 1,
-          });
-          await page.executeJavaScriptInIsolatedWorld(
-            YASHNA_ISOLATED_WORLD_ID,
-            [
-              {
-                code: `(() => {
-                  const el = globalThis.__yashnaDomStore?.refs?.get(${JSON.stringify(req.refKey)});
-                  if (el && el.isConnected) el.focus({ preventScroll: true });
-                })()`,
-              },
-            ],
-          );
-          await page.insertText(String(req.text || ""));
-          await new Promise((r) => setTimeout(r, 40));
+          if (isBackgroundView) {
+            await page.executeJavaScriptInIsolatedWorld(
+              YASHNA_ISOLATED_WORLD_ID,
+              [
+                {
+                  code: `(() => {
+                    const el = globalThis.__yashnaDomStore?.refs?.get(${JSON.stringify(req.refKey)});
+                    if (!el || !el.isConnected) return;
+                    const text = ${JSON.stringify(String(req.text || ""))};
+                    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+                    if (setter) setter.call(el, text);
+                    else el.value = text;
+                    el.dispatchEvent(new Event("input", { bubbles: true }));
+                    el.dispatchEvent(new Event("change", { bubbles: true }));
+                  })()`,
+                },
+              ],
+            );
+          } else {
+            page.focus();
+            page.sendInputEvent({ type: "mouseMove", x, y });
+            page.sendInputEvent({
+              type: "mouseDown",
+              x,
+              y,
+              button: "left",
+              clickCount: 1,
+            });
+            page.sendInputEvent({
+              type: "mouseUp",
+              x,
+              y,
+              button: "left",
+              clickCount: 1,
+            });
+            await page.executeJavaScriptInIsolatedWorld(
+              YASHNA_ISOLATED_WORLD_ID,
+              [
+                {
+                  code: `(() => {
+                    const el = globalThis.__yashnaDomStore?.refs?.get(${JSON.stringify(req.refKey)});
+                    if (el && el.isConnected) el.focus({ preventScroll: true });
+                  })()`,
+                },
+              ],
+            );
+            await page.insertText(String(req.text || ""));
+            await new Promise((r) => setTimeout(r, 40));
+          }
         } else if (req.action === "focus") {
-          page.focus();
+          if (isBackgroundView) {
+            await page.executeJavaScriptInIsolatedWorld(
+              YASHNA_ISOLATED_WORLD_ID,
+              [
+                {
+                  code: `(() => {
+                    const el = globalThis.__yashnaDomStore?.refs?.get(${JSON.stringify(req.refKey)});
+                    if (el && el.isConnected) el.focus({ preventScroll: true });
+                  })()`,
+                },
+              ],
+            );
+          } else {
+            page.focus();
+          }
         }
       } catch {
         return {
@@ -1277,6 +1375,7 @@ export function createGuest(
       expectedOrigin = "",
     ): Promise<DomInteractionResult> {
       assertAuthorized(expectedSession);
+      await ensureViewportLayout();
       const url = page.getURL();
       const origin = url && url !== "about:blank" ? new URL(url).origin : "";
       if (expectedOrigin && origin !== expectedOrigin) {
@@ -1327,6 +1426,7 @@ export function createGuest(
       signal?: AbortSignal,
     ): Promise<DomWaitResult> {
       assertAuthorized(expectedSession);
+      await ensureViewportLayout();
       const url = page.getURL();
       const origin = url && url !== "about:blank" ? new URL(url).origin : "";
       if (expectedOrigin && origin !== expectedOrigin) {
@@ -1512,9 +1612,21 @@ export function createGuest(
         15000,
       );
     },
+    prepareBackground() {
+      ensureBackgroundLayout();
+    },
     show(visible: boolean) {
-      if (visible) resize();
-      view.setVisible(visible);
+      foregroundVisible = visible;
+      if (visible) {
+        backgroundPinned = false;
+        resize();
+        win.contentView.addChildView(view);
+        view.setVisible(true);
+      } else if (backgroundPinned) {
+        ensureBackgroundLayout();
+      } else {
+        view.setVisible(false);
+      }
     },
     async navigate(value: unknown) {
       const url = webURL(value, true);

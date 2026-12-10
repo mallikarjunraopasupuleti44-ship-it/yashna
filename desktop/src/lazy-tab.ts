@@ -70,6 +70,7 @@ interface LiveTab<TSession = unknown> {
     expectedSession: TSession,
     direction: "back" | "forward",
   ): Promise<VerifiedNavigationResult>;
+  prepareBackground?(): void;
   show(visible: boolean): void;
   navigate(url: unknown): Promise<void>;
   action(name: unknown): void;
@@ -205,7 +206,9 @@ export function lazyTab<TSession = unknown>(
       );
     },
     async navigateVerified(expectedSession: TSession, url: unknown) {
-      const tab = requireLive();
+      if (!normal) throw Error("Private tab is excluded from AI access");
+      const tab = live ?? materialize();
+      tab.prepareBackground?.();
       if (typeof tab.navigateVerified !== "function")
         throw Error("Verified navigation unavailable");
       return tab.navigateVerified(expectedSession, url);
@@ -224,6 +227,11 @@ export function lazyTab<TSession = unknown>(
       if (typeof tab.goHistoryVerified !== "function")
         throw Error("Verified history navigation unavailable");
       return tab.goHistoryVerified(expectedSession, direction);
+    },
+    prepareBackground() {
+      if (!normal || closed) return;
+      const tab = materialize();
+      tab.prepareBackground?.();
     },
     show(visible: boolean) {
       if (visible) loadInitial().show(true);

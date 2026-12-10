@@ -6,7 +6,7 @@ import asyncio
 import hmac
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from yashna.adapters import AdapterRegistry
 from yashna.ai.provider import DisabledLocalModelProvider, LocalModelProvider
+from yashna.automation.resources import ResourceManager
 
 from .conversation import ConversationSession, ConversationStore, PendingClarification
 from .intent import (
@@ -268,12 +269,14 @@ class _ApprovalEntry:
     session_id: str
     consumed: bool = False
     decision_event: asyncio.Event = field(default_factory=asyncio.Event)
-    decision: Literal["approve", "reject"] | None = None
+    decision: Literal["approve", "reject", "cancel"] | None = None
 
 
 def _outcome_status_for_state(state: TaskState) -> str:
     if state == TaskState.COMPLETED:
         return "verified"
+    if state == TaskState.INTERRUPTED:
+        return "interrupted"
     if state == TaskState.UNCERTAIN:
         return "uncertain"
     if state == TaskState.FAILED:
@@ -296,6 +299,14 @@ class _CommandRecord:
     started_at: str
     started_mono: float
     session_id: str = ""
+    task_id: str | None = None
+    execution_mode: Literal["foreground", "background"] = "foreground"
+    priority: int = 5
+    workflow_id: str | None = None
+    workflow_version: str | None = None
+    schedule_id: str | None = None
+    task_owned_tab_id: str | None = None
+    emergency_generation: int = 0
     state: TaskState = TaskState.PENDING
     capability: str | None = None
     intent_source: str | None = None
@@ -316,11 +327,21 @@ class _CommandRecord:
     exec_ms: int = 0
     verify_ms: int = 0
     dispatched_side_effect: bool = False
+    paused_at_step_id: str | None = None
+    pause_requested: bool = False
+    recoverable: bool = False
+    target_origin: str = ""
+    target_url: str = ""
+    target_title: str = ""
     history: list[TaskTransition] = field(default_factory=list)
     pending_action: BrokerActionRequest | None = None
     task: asyncio.Task[None] | None = None
     done_event: asyncio.Event = field(default_factory=asyncio.Event)
+    resume_event: asyncio.Event = field(default_factory=asyncio.Event)
     subscribers: list[asyncio.Queue[CommandResult | None]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.resume_event.set()
 
     def snapshot(self) -> CommandResult:
         metrics = (
@@ -346,8 +367,12 @@ class _CommandRecord:
             )
             else None
         )
+        completed_step_ids = [
+            step.step_id for step in self.steps if step.state == TaskState.COMPLETED
+        ]
         return CommandResult(
             command_id=self.command_id,
+            task_id=self.task_id or self.command_id,
             conversation_id=self.conversation_id,
             state=self.state,
             outcome_status=_outcome_status_for_state(self.state),  # type: ignore[arg-type]
@@ -358,6 +383,20 @@ class _CommandRecord:
             model_latency_ms=self.model_latency_ms,
             authorized_tab_id=self.authorized_tab_id,
             execution_scope=self.execution_scope,
+            execution_mode=self.execution_mode,
+            priority=self.priority,
+            workflow_id=self.workflow_id,
+            workflow_version=self.workflow_version,
+            schedule_id=self.schedule_id,
+            task_owned_tab_id=self.task_owned_tab_id,
+            emergency_generation=self.emergency_generation,
+            paused_at_step_id=self.paused_at_step_id,
+            completed_step_ids=completed_step_ids,
+            dispatched_side_effect=self.dispatched_side_effect,
+            recoverable=self.recoverable,
+            target_origin=self.target_origin,
+            target_url=self.target_url,
+            target_title=self.target_title,
             plan=self.plan,
             steps=list(self.steps),
             proposal=self.proposal,
@@ -385,6 +424,7 @@ class CommandCoordinator:
         local_model: LocalModelProvider | None = None,
         conversations: ConversationStore | None = None,
         adapters: AdapterRegistry | None = None,
+        resource_manager: ResourceManager | None = None,
         max_retained_commands: int = 200,
     ) -> None:
         self.registry = registry or ToolRegistry()
@@ -396,16 +436,54 @@ class CommandCoordinator:
         self.dispatcher: ActionDispatcher = dispatcher or HttpBrokerDispatcher()
         self.conversations = conversations or ConversationStore()
         self.adapters = adapters or AdapterRegistry()
+        self.resource_manager = resource_manager or ResourceManager()
         self._records: dict[str, _CommandRecord] = {}
         self._approvals: dict[str, _ApprovalEntry] = {}
         self._max_retained = max(10, max_retained_commands)
+        self._emergency_generation = 0
+        self._record_observer: Callable[[CommandResult], None] | None = None
+        self._task_controller: Any | None = None
+
+    @property
+    def emergency_generation(self) -> int:
+        return self._emergency_generation
+
+    def set_record_observer(
+        self, observer: Callable[[CommandResult], None] | None
+    ) -> None:
+        self._record_observer = observer
+
+    def attach_scheduler(self, scheduler: Any) -> None:
+        self._task_controller = scheduler
+
+    def list_records(self, session_id: str | None = None) -> list[CommandResult]:
+        out: list[CommandResult] = []
+        for rec in self._records.values():
+            if session_id and rec.session_id and rec.session_id != session_id:
+                continue
+            out.append(rec.snapshot())
+        return out
+
+    def delete_record(self, command_id: str) -> bool:
+        rec = self._records.get(command_id)
+        if rec is None or rec.state not in TERMINAL_TASK_STATES:
+            return False
+        self._records.pop(command_id, None)
+        return True
 
     def _emit(self, record: _CommandRecord) -> None:
         snap = record.snapshot()
         for q in list(record.subscribers):
             q.put_nowait(snap)
+        if self._record_observer is not None:
+            try:
+                self._record_observer(snap)
+            except (RuntimeError, ValueError, TypeError):
+                # Never allow an observer hook error to abort state transitions.
+                pass
         if record.state in TERMINAL_TASK_STATES:
             record.done_event.set()
+            record.resume_event.set()
             for q in list(record.subscribers):
                 q.put_nowait(None)
 
@@ -509,11 +587,19 @@ class CommandCoordinator:
         )
         record = _CommandRecord(
             command_id=command_id,
+            task_id=normalized_sub.task_id or command_id,
             conversation_id=conv.conversation_id
             if conv
             else normalized_sub.conversation_id,
             authorized_tab_id=normalized_sub.authorized_tab_id,
             execution_scope=normalized_sub.execution_scope,
+            execution_mode=normalized_sub.execution_mode,
+            priority=normalized_sub.priority,
+            workflow_id=normalized_sub.workflow_id,
+            workflow_version=normalized_sub.workflow_version,
+            schedule_id=normalized_sub.schedule_id,
+            task_owned_tab_id=normalized_sub.task_owned_tab_id,
+            emergency_generation=self._emergency_generation,
             started_at=utc_iso_now(),
             started_mono=time.monotonic(),
             session_id=session_id,
@@ -524,6 +610,104 @@ class CommandCoordinator:
         record.task = asyncio.create_task(
             self._run_command(record, normalized_sub, session_id, expected_session_id)
         )
+        return record.snapshot()
+
+    async def execute_managed_command(
+        self,
+        *,
+        submission: CommandSubmission,
+        session_id: str,
+        expected_session_id: str,
+        pre_resolution: PlanResolution | None = None,
+        allowed_origins: list[str] | None = None,
+    ) -> CommandResult:
+        """Execute a scheduler-managed task bound cleanly to coordinator tracking."""
+        command_id = submission.command_id or submission.task_id or str(uuid4())
+        if command_id in self._records:
+            raise CommandValidationError(
+                "DUPLICATE_COMMAND_ID", "Command ID already exists."
+            )
+        normalized_sub = submission.model_copy(update={"command_id": command_id})
+        conv = (
+            self.conversations.get_or_create(session_id, normalized_sub.conversation_id)
+            if session_id and session_id == expected_session_id
+            else None
+        )
+        record = _CommandRecord(
+            command_id=command_id,
+            task_id=normalized_sub.task_id or command_id,
+            conversation_id=conv.conversation_id
+            if conv
+            else normalized_sub.conversation_id,
+            authorized_tab_id=normalized_sub.authorized_tab_id,
+            execution_scope=normalized_sub.execution_scope,
+            execution_mode=normalized_sub.execution_mode,
+            priority=normalized_sub.priority,
+            workflow_id=normalized_sub.workflow_id,
+            workflow_version=normalized_sub.workflow_version,
+            schedule_id=normalized_sub.schedule_id,
+            task_owned_tab_id=normalized_sub.task_owned_tab_id,
+            emergency_generation=self._emergency_generation,
+            started_at=utc_iso_now(),
+            started_mono=time.monotonic(),
+            session_id=session_id,
+        )
+        self._records[command_id] = record
+        self._prune_old_records()
+        self._transition(record, TaskState.PLANNING, "Scheduled task started")
+        await self._run_command(
+            record,
+            normalized_sub,
+            session_id,
+            expected_session_id,
+            pre_resolution=pre_resolution,
+            allowed_origins=allowed_origins,
+        )
+        return record.snapshot()
+
+    async def pause(self, command_id: str) -> CommandResult:
+        """Request cooperative pause at the next safe step boundary."""
+        record = self._records.get(command_id)
+        if record is None:
+            raise CommandNotFoundError("Unknown command")
+        if record.state in TERMINAL_TASK_STATES or record.state == TaskState.PAUSED:
+            return record.snapshot()
+        record.pause_requested = True
+        record.resume_event.clear()
+        if record.state in {
+            TaskState.PENDING,
+            TaskState.QUEUED,
+            TaskState.ROUTING,
+            TaskState.PLANNING,
+        }:
+            self._transition(
+                record,
+                TaskState.PAUSED,
+                "Paused safely before action execution",
+            )
+        else:
+            # Running interactive step completes & verifies before yielding at boundary
+            self._emit(record)
+        return record.snapshot()
+
+    async def resume(self, command_id: str) -> CommandResult:
+        """Resume a safely paused command if emergency generation matches."""
+        record = self._records.get(command_id)
+        if record is None:
+            raise CommandNotFoundError("Unknown command")
+        if record.emergency_generation != self._emergency_generation:
+            raise CommandValidationError(
+                "EMERGENCY_STOPPED",
+                "Emergency stop revoked this task; create a fresh request.",
+            )
+        if record.state in TERMINAL_TASK_STATES:
+            raise CommandValidationError(
+                "TASK_TERMINAL", "Completed or stopped tasks cannot be resumed."
+            )
+        record.pause_requested = False
+        if record.state == TaskState.PAUSED:
+            self._transition(record, TaskState.RUNNING, "Resumed from checkpoint")
+        record.resume_event.set()
         return record.snapshot()
 
     async def execute(
@@ -690,12 +874,15 @@ class CommandCoordinator:
         return conv.summary()
 
     async def emergency_stop(self, session_id: str | None = None) -> dict[str, Any]:
-        """Immediately halt all queued/running commands and revoke unconsumed approvals."""
+        """Immediately halt all queued/running commands, advance stop generation, and revoke approvals."""
+        self._emergency_generation += 1
         stopped_ids: list[str] = []
         uncertain_ids: list[str] = []
         for cid, rec in list(self._records.items()):
             if session_id and rec.session_id and rec.session_id != session_id:
                 continue
+            rec.pause_requested = False
+            rec.resume_event.set()
             if rec.state not in TERMINAL_TASK_STATES:
                 res = await self.cancel(cid)
                 stopped_ids.append(cid)
@@ -709,7 +896,7 @@ class CommandCoordinator:
                 not session_id or entry.session_id == session_id
             ) and not entry.consumed:
                 entry.consumed = True
-                entry.decision = "reject"
+                entry.decision = "cancel"
                 entry.proposal = entry.proposal.model_copy(
                     update={"status": "rejected"}
                 )
@@ -720,6 +907,7 @@ class CommandCoordinator:
         return {
             "stopped_command_ids": stopped_ids,
             "uncertain_command_ids": uncertain_ids,
+            "emergency_generation": self._emergency_generation,
         }
 
     async def cancel(self, command_id: str) -> CommandResult:
@@ -729,36 +917,51 @@ class CommandCoordinator:
         if record.state in TERMINAL_TASK_STATES:
             return record.snapshot()
 
-        if record.proposal is not None:
-            entry = self._approvals.get(record.proposal.proposal_id)
-            if entry is not None and not entry.consumed:
-                entry.consumed = True
-                entry.decision = "reject"
-                entry.proposal = entry.proposal.model_copy(
-                    update={"status": "rejected"}
-                )
-                record.proposal = entry.proposal
-                entry.decision_event.set()
+        record.pause_requested = False
+        record.resume_event.set()
 
         if record.task is not None and not record.task.done():
+            if record.proposal is not None:
+                entry = self._approvals.get(record.proposal.proposal_id)
+                if entry is not None and not entry.consumed:
+                    entry.consumed = True
+                    entry.decision = "cancel"
+                    entry.proposal = entry.proposal.model_copy(
+                        update={"status": "rejected"}
+                    )
+                    record.proposal = entry.proposal
+                    entry.decision_event.set()
             record.task.cancel()
             try:
                 await record.task
             except asyncio.CancelledError:
                 pass
         else:
-            await self.dispatcher.cancel(command_id)
+            cancel_err = CommandError(
+                code="CANCELLED", message="Command was cancelled."
+            )
             self._mark_incomplete_steps(
                 record,
                 TaskState.CANCELLED,
-                CommandError(code="CANCELLED", message="Command was cancelled."),
+                cancel_err,
             )
             self._transition(
                 record,
                 TaskState.CANCELLED,
                 "Command cancelled",
-                error=CommandError(code="CANCELLED", message="Command was cancelled."),
+                error=cancel_err,
             )
+            if record.proposal is not None:
+                entry = self._approvals.get(record.proposal.proposal_id)
+                if entry is not None and not entry.consumed:
+                    entry.consumed = True
+                    entry.decision = "cancel"
+                    entry.proposal = entry.proposal.model_copy(
+                        update={"status": "rejected"}
+                    )
+                    record.proposal = entry.proposal
+                    entry.decision_event.set()
+            await self.dispatcher.cancel(command_id)
         return record.snapshot()
 
     def _mark_incomplete_steps(
@@ -816,12 +1019,20 @@ class CommandCoordinator:
         submission: CommandSubmission,
         session_id: str,
         expected_session_id: str,
+        *,
+        pre_resolution: PlanResolution | None = None,
+        allowed_origins: list[str] | None = None,
     ) -> None:
         deadline_seconds = max(0.1, submission.deadline_ms / 1000.0)
         try:
             await asyncio.wait_for(
                 self._execute_pipeline(
-                    record, submission, session_id, expected_session_id
+                    record,
+                    submission,
+                    session_id,
+                    expected_session_id,
+                    pre_resolution=pre_resolution,
+                    allowed_origins=allowed_origins,
                 ),
                 timeout=deadline_seconds,
             )
@@ -1163,6 +1374,9 @@ class CommandCoordinator:
 
         conv.last_url = snapshot.sanitized_url or conv.last_url
         conv.last_title = snapshot.title or conv.last_title
+        record.target_origin = snapshot.origin or record.target_origin
+        record.target_url = snapshot.sanitized_url or record.target_url
+        record.target_title = snapshot.title or record.target_title
         adapter = self.adapters.resolve(snapshot.origin, snapshot.title)
         ident = adapter.detect_page_state(snapshot)
         if ident.login_state in {"expired", "challenge_required"}:
@@ -1190,6 +1404,28 @@ class CommandCoordinator:
                     preconditions=["normal_scope", f"origin:{snapshot.origin}"],
                     expected_postconditions=["elements_extracted"],
                     verification_method="dom_snapshot_schema",
+                )
+                resolved_steps.append(step)
+                last_step_id = step_id
+                continue
+
+            if spec.capability in {
+                "tab.read_title",
+                "tab.read_url",
+                "tab.read_text",
+                "tab.read_headings_links",
+                "tab.read_metadata",
+            }:
+                step = self.recognizer._step(
+                    step_id,
+                    spec.capability,
+                    submission.authorized_tab_id,
+                    depends_on=deps,
+                    target_origin=snapshot.origin,
+                    expected_doc_revision=snapshot.document_revision,
+                    preconditions=["normal_scope", f"origin:{snapshot.origin}"],
+                    expected_postconditions=["read_completed"],
+                    verification_method="schema_and_metadata_recheck",
                 )
                 resolved_steps.append(step)
                 last_step_id = step_id
@@ -1459,12 +1695,239 @@ class CommandCoordinator:
             source="deterministic",
         )
 
+    async def _handle_task_control_resolution(
+        self,
+        record: _CommandRecord,
+        submission: CommandSubmission,
+        conv: ConversationSession,
+        resolution: PlanResolution,
+        session_id: str,
+        expected_session_id: str,
+    ) -> None:
+        if resolution.status == "list_tasks":
+            tasks = (
+                self._task_controller.list_tasks(session_id=session_id)
+                if self._task_controller is not None
+                else [
+                    r.model_dump()
+                    for r in self.list_records(session_id=session_id)
+                    if r.command_id != record.command_id
+                ]
+            )
+            visible = [t for t in tasks if t.get("command_id") != record.command_id]
+            active_cnt = sum(
+                1
+                for t in visible
+                if t.get("state") not in {s.value for s in TERMINAL_TASK_STATES}
+            )
+            msg = (
+                f"{active_cnt} active task(s), {len(visible)} total recorded."
+                if visible
+                else "No tasks are currently running or queued."
+            )
+            conv.add_turn(
+                "assistant",
+                msg,
+                command_id=record.command_id,
+                tab_id=submission.authorized_tab_id,
+                state=TaskState.COMPLETED.value,
+            )
+            out = ConversationActionOutput(
+                action="list_tasks",
+                conversation_id=conv.conversation_id,
+                message=msg,
+                tasks=visible[:20],
+            ).model_dump()
+            self._transition(record, TaskState.COMPLETED, "Listed tasks", output=out)
+            return
+
+        if resolution.status == "pause_task":
+            target_id = str(resolution.clarification_subject or "").strip()
+            affected: list[str] = []
+            if target_id:
+                try:
+                    if self._task_controller is not None:
+                        await self._task_controller.pause_task(target_id)
+                    else:
+                        await self.pause(target_id)
+                    affected.append(target_id)
+                except (
+                    CommandNotFoundError,
+                    CommandValidationError,
+                    RuntimeError,
+                    ValueError,
+                ) as exc:
+                    err = CommandError(code="TASK_PAUSE_FAILED", message=str(exc))
+                    self._transition(
+                        record, TaskState.FAILED, "Pause failed", error=err
+                    )
+                    return
+            else:
+                candidates = (
+                    self._task_controller.list_tasks(session_id=session_id)
+                    if self._task_controller is not None
+                    else [
+                        r.model_dump() for r in self.list_records(session_id=session_id)
+                    ]
+                )
+                for item in reversed(candidates):
+                    tid = str(item.get("task_id") or item.get("command_id") or "")
+                    st = str(item.get("state") or "")
+                    if (
+                        tid
+                        and tid != record.command_id
+                        and st not in {s.value for s in TERMINAL_TASK_STATES}
+                        and st != TaskState.PAUSED.value
+                    ):
+                        if self._task_controller is not None:
+                            await self._task_controller.pause_task(tid)
+                        else:
+                            await self.pause(tid)
+                        affected.append(tid)
+                        break
+            msg = (
+                f"Paused task {affected[0]}."
+                if affected
+                else "No running task available to pause."
+            )
+            out = ConversationActionOutput(
+                action="pause",
+                conversation_id=conv.conversation_id,
+                message=msg,
+                affected_task_ids=affected,
+            ).model_dump()
+            self._transition(record, TaskState.COMPLETED, "Paused task", output=out)
+            return
+
+        if resolution.status == "resume_task":
+            target_id = str(resolution.clarification_subject or "").strip()
+            affected = []
+            if not target_id:
+                candidates = (
+                    self._task_controller.list_tasks(session_id=session_id)
+                    if self._task_controller is not None
+                    else [
+                        r.model_dump() for r in self.list_records(session_id=session_id)
+                    ]
+                )
+                for item in reversed(candidates):
+                    tid = str(item.get("task_id") or item.get("command_id") or "")
+                    st = str(item.get("state") or "")
+                    if tid and st in {
+                        TaskState.PAUSED.value,
+                        TaskState.INTERRUPTED.value,
+                    }:
+                        target_id = tid
+                        break
+            if target_id:
+                try:
+                    if self._task_controller is not None:
+                        await self._task_controller.resume_task(target_id)
+                    else:
+                        await self.resume(target_id)
+                    affected.append(target_id)
+                except (
+                    CommandNotFoundError,
+                    CommandValidationError,
+                    RuntimeError,
+                    ValueError,
+                ) as exc:
+                    err = CommandError(code="TASK_RESUME_FAILED", message=str(exc))
+                    self._transition(
+                        record, TaskState.FAILED, "Resume failed", error=err
+                    )
+                    return
+            msg = (
+                f"Resumed task {affected[0]}."
+                if affected
+                else "No paused task found to resume."
+            )
+            out = ConversationActionOutput(
+                action="resume",
+                conversation_id=conv.conversation_id,
+                message=msg,
+                affected_task_ids=affected,
+            ).model_dump()
+            self._transition(record, TaskState.COMPLETED, "Resumed task", output=out)
+            return
+
+        if resolution.status == "background_enqueue":
+            inner_instruction = str(resolution.reason or "").strip()
+            if self._task_controller is None:
+                err = CommandError(
+                    code="SCHEDULER_UNAVAILABLE",
+                    message="Background task scheduler is not active.",
+                )
+                self._transition(
+                    record, TaskState.FAILED, "Scheduler unavailable", error=err
+                )
+                return
+            from yashna.automation.scheduler import TaskSubmissionRequest
+
+            bg_snap = self._task_controller.submit_task(
+                TaskSubmissionRequest(
+                    instruction=inner_instruction,
+                    authorized_tab_id=submission.authorized_tab_id,
+                    execution_scope="normal",
+                    execution_mode="background",
+                    priority=5,
+                    deadline_ms=submission.deadline_ms,
+                    browser_context=submission.browser_context,
+                    conversation_id=conv.conversation_id,
+                ),
+                session_id=session_id,
+                expected_session_id=expected_session_id,
+            )
+            msg = f"Queued background task {bg_snap['task_id']} for '{inner_instruction}'."
+            out = ConversationActionOutput(
+                action="list_tasks",
+                conversation_id=conv.conversation_id,
+                message=msg,
+                affected_task_ids=[str(bg_snap["task_id"])],
+                tasks=[bg_snap],
+            ).model_dump()
+            self._transition(
+                record, TaskState.COMPLETED, "Queued background task", output=out
+            )
+            return
+
+    async def _wait_if_paused_at_boundary(
+        self, record: _CommandRecord, step: PlanStep
+    ) -> CommandError | None:
+        if record.emergency_generation != self._emergency_generation:
+            return CommandError(
+                code="EMERGENCY_STOPPED",
+                message="Task halted by Emergency Stop.",
+            )
+        if record.pause_requested:
+            record.resume_event.clear()
+            record.paused_at_step_id = step.step_id
+            self._transition(
+                record,
+                TaskState.PAUSED,
+                f"Paused safely before step {step.step_id}",
+            )
+            await record.resume_event.wait()
+            if record.emergency_generation != self._emergency_generation:
+                return CommandError(
+                    code="EMERGENCY_STOPPED",
+                    message="Paused task invalidated by Emergency Stop.",
+                )
+            record.paused_at_step_id = None
+            self._transition(
+                record, TaskState.RUNNING, f"Resumed at step {step.step_id}"
+            )
+        return None
+
     async def _execute_pipeline(
         self,
         record: _CommandRecord,
         submission: CommandSubmission,
         session_id: str,
         expected_session_id: str,
+        *,
+        pre_resolution: PlanResolution | None = None,
+        allowed_origins: list[str] | None = None,
     ) -> None:
         # 1. Fail-closed policy/session/scope check before routing or local models.
         try:
@@ -1477,6 +1940,16 @@ class CommandCoordinator:
                 TaskState.REJECTED,
                 "Policy rejected submission",
                 error=CommandError(code=exc.code, message=exc.message),
+            )
+            return
+
+        if record.emergency_generation != self._emergency_generation:
+            err = CommandError(
+                code="EMERGENCY_STOPPED",
+                message="Task invalidated by Emergency Stop.",
+            )
+            self._transition(
+                record, TaskState.CANCELLED, "Emergency stop active", error=err
             )
             return
 
@@ -1497,15 +1970,19 @@ class CommandCoordinator:
             submission.deadline_ms
             - int((time.monotonic() - record.started_mono) * 1000),
         )
-        resolution = await self.recognizer.plan(
-            command_id=record.command_id,
-            instruction=submission.instruction,
-            authorized_tab_id=submission.authorized_tab_id,
-            requested_capability=submission.requested_capability,
-            deadline_ms=remaining_ms,
-            conversation=conv,
-            browser_context=submission.browser_context,
-        )
+        if pre_resolution is not None:
+            resolution = pre_resolution
+        else:
+            async with self.resource_manager.ollama_slot():
+                resolution = await self.recognizer.plan(
+                    command_id=record.command_id,
+                    instruction=submission.instruction,
+                    authorized_tab_id=submission.authorized_tab_id,
+                    requested_capability=submission.requested_capability,
+                    deadline_ms=remaining_ms,
+                    conversation=conv,
+                    browser_context=submission.browser_context,
+                )
 
         if resolution.status == "needs_link_lookup":
             resolution = await self._resolve_link_lookup(
@@ -1520,6 +1997,33 @@ class CommandCoordinator:
         record.intent_source = resolution.source
         record.model_name = resolution.model_name
         record.model_latency_ms = resolution.model_latency_ms
+
+        if resolution.status in {
+            "list_tasks",
+            "pause_task",
+            "resume_task",
+            "background_enqueue",
+        }:
+            await self._handle_task_control_resolution(
+                record, submission, conv, resolution, session_id, expected_session_id
+            )
+            return
+
+        if allowed_origins and record.target_origin:
+            norm_o = record.target_origin.rstrip("/").lower()
+            if not any(
+                norm_o == p.rstrip("/").rstrip("*").rstrip(":").lower()
+                or norm_o.startswith(p.rstrip("*").lower())
+                for p in allowed_origins
+            ):
+                err = CommandError(
+                    code="ORIGIN_MISMATCH",
+                    message=f"Active page origin '{record.target_origin}' does not match workflow origin allowlist.",
+                )
+                self._transition(
+                    record, TaskState.REJECTED, "Workflow origin mismatch", error=err
+                )
+                return
 
         if resolution.status == "conversation_reset":
             fresh = self.conversations.reset(session_id, conv.conversation_id)
@@ -1718,6 +2222,19 @@ class CommandCoordinator:
         active_adapter = self.adapters.resolve(active_origin, conv.last_title)
 
         for idx, (step, tool) in enumerate(zip(plan.steps, tools, strict=True)):
+            pause_err = await self._wait_if_paused_at_boundary(record, step)
+            if pause_err is not None:
+                term_st = (
+                    TaskState.CANCELLED
+                    if pause_err.code == "EMERGENCY_STOPPED"
+                    else TaskState.FAILED
+                )
+                self._mark_incomplete_steps(record, term_st, pause_err)
+                self._transition(
+                    record, term_st, "Task halted at step boundary", error=pause_err
+                )
+                return
+
             try:
                 self.validator.validate_session_and_scope(
                     submission, session_id, expected_session_id
@@ -1763,6 +2280,21 @@ class CommandCoordinator:
                         initial_meta=preflight_meta,
                     )
                     if gate_err is not None:
+                        if (
+                            gate_err.code == "CANCELLED"
+                            or record.state == TaskState.CANCELLED
+                        ):
+                            self._mark_incomplete_steps(
+                                record, TaskState.CANCELLED, gate_err
+                            )
+                            if record.state != TaskState.CANCELLED:
+                                self._transition(
+                                    record,
+                                    TaskState.CANCELLED,
+                                    "Command cancelled",
+                                    error=gate_err,
+                                )
+                            return
                         term_state = (
                             TaskState.TIMED_OUT
                             if gate_err.code == "APPROVAL_EXPIRED"
@@ -1818,15 +2350,26 @@ class CommandCoordinator:
                     remaining_ms=remaining_ms,
                     approval_token=step_approval_token,
                 )
-                if tool.requires_approval:
-                    record.dispatched_side_effect = True
-                self._update_step(
-                    record, idx, TaskState.EXECUTING, pending_action=action
-                )
-                broker_result = await self.dispatcher.dispatch(
-                    action, timeout_seconds=remaining_ms / 1000.0
-                )
-                record.dispatched_side_effect = False
+                async with self.resource_manager.tab_guard(
+                    step.authorized_tab_id, exclusive=tool.requires_approval
+                ):
+                    if not tool.requires_approval:
+                        async with self.resource_manager.readonly_slot():
+                            self._update_step(
+                                record, idx, TaskState.EXECUTING, pending_action=action
+                            )
+                            broker_result = await self.dispatcher.dispatch(
+                                action, timeout_seconds=remaining_ms / 1000.0
+                            )
+                    else:
+                        record.dispatched_side_effect = True
+                        self._update_step(
+                            record, idx, TaskState.EXECUTING, pending_action=action
+                        )
+                        broker_result = await self.dispatcher.dispatch(
+                            action, timeout_seconds=remaining_ms / 1000.0
+                        )
+                        record.dispatched_side_effect = False
                 step_dur = max(0, int((time.monotonic() - step_start) * 1000))
                 record.exec_ms += step_dur
                 if not broker_result.ok:
@@ -1992,6 +2535,20 @@ class CommandCoordinator:
                 step_dur = max(0, int((time.monotonic() - step_start) * 1000))
 
             self._update_conversation_after_step(conv, step.capability, validated)
+            if (
+                isinstance(validated.get("sanitized_url"), str)
+                and validated["sanitized_url"]
+            ):
+                record.target_url = str(validated["sanitized_url"])
+                record.target_origin = "/".join(record.target_url.split("/")[:3])
+            elif (
+                isinstance(validated.get("sanitized_final_url"), str)
+                and validated["sanitized_final_url"]
+            ):
+                record.target_url = str(validated["sanitized_final_url"])
+                record.target_origin = "/".join(record.target_url.split("/")[:3])
+            if isinstance(validated.get("title"), str) and validated["title"]:
+                record.target_title = str(validated["title"])
             step_outputs[step.step_id] = validated
             self._update_step(
                 record,
@@ -2308,6 +2865,19 @@ class CommandCoordinator:
                 None,
             )
 
+        if (
+            entry.decision == "cancel"
+            or record.state == TaskState.CANCELLED
+            or record.emergency_generation != self._emergency_generation
+        ):
+            return (
+                CommandError(
+                    code="CANCELLED",
+                    message="Proposed browser action was halted by cancellation or emergency stop.",
+                ),
+                None,
+            )
+
         if entry.decision != "approve":
             return (
                 CommandError(
@@ -2474,12 +3044,13 @@ class CommandCoordinator:
             and visible_text.strip()
             and remaining_ms >= 1000
         ):
-            proposal = await self.local_model.summarize_text(
-                title=title,
-                sanitized_url=sanitized_url,
-                visible_text=visible_text,
-                deadline_ms=remaining_ms,
-            )
+            async with self.resource_manager.ollama_slot():
+                proposal = await self.local_model.summarize_text(
+                    title=title,
+                    sanitized_url=sanitized_url,
+                    visible_text=visible_text,
+                    deadline_ms=remaining_ms,
+                )
             if proposal is not None:
                 if proposal.model_name:
                     record.model_name = proposal.model_name

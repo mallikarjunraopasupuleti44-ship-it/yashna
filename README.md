@@ -141,6 +141,13 @@ Normal windows include offline local English speech recognition (`Faster-Whisper
 
 Set variables in the launching shell, for example `$env:YASHNA_PORT = "8770"`. The launcher binds IPv4 loopback. An occupied port causes startup to fail. Health reports that this process can serve an HTTP request. Future components will have independent readiness checks.
 
+## Background tasks, workflows & schedules (Phase 5, milestone 2)
+
+- **Asynchronous Task Scheduler & Resource Manager (`backend/yashna/automation/`)**: Supports foreground and background tasks, priority aging (`-0.15/s`), bounded concurrent execution (`max_concurrent_tasks=3`, `max_concurrent_readonly=3`, `max_concurrent_ollama=1`), per-tab read/write locks (`tab_guard`), step-boundary pause/resume, task dependencies, bounded queue backpressure (`max_queue_size=32`), and real-time `/v1/tasks/stream` SSE events.
+- **Background Chromium Execution (`desktop/src/tabs.ts`, `desktop/src/guest.ts`, `desktop/src/action-broker.ts`)**: Allocates task-owned background tabs (`max_background_tabs=4`) at occluded z-index `0` without stealing focus or disrupting active tabs, serializes per-tab DOM writes, protects user-created tabs, and releases background tabs cleanly upon completion, cancellation, or Emergency Stop.
+- **Versioned Workflows & Local In-Runtime Schedules**: Runs schema-validated versioned workflows (`local_portal_catalog_read_v1`, `local_portal_catalog_search_v1`, plus the non-sending `whatsapp_session_check_v1` scaffold) and optional local-timezone schedules (`once`, `interval`, `daily`) strictly within the active YASHNA runtime and controlled localhost origins.
+- **Opt-In Encrypted Checkpoints & Safe Recovery (`desktop/src/task-store.ts`)**: Disabled by default (`enabled: false`). When enabled in the **Tasks & Schedules** panel, stores sanitized task checkpoints and schedules in an OS-key-protected AES-256-GCM `tasks.sqlite` database (`1–90` day retention), refusing secret fields, Private-window data, tampered rows, and automatic replay of `INTERRUPTED` or `UNCERTAIN` actions across restarts.
+
 ## Validate
 
 ```powershell

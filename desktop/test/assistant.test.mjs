@@ -428,7 +428,28 @@ test("authenticated Python channel executes multi-step plans, rejects private sc
         ["tab.summarize", "COMPLETED"],
       ],
     );
-    assert.match(summary.output.summary, /Local browser data stays encrypted/);
+    assert.ok(
+      typeof summary.output.summary === "string" &&
+        summary.output.summary.trim().length > 0,
+    );
+    if (summary.output.summary_source === "deterministic") {
+      assert.match(
+        summary.output.summary,
+        /Local browser data stays encrypted/,
+      );
+    } else {
+      assert.equal(summary.output.summary_source, "local_model");
+      const combinedSummary = [
+        summary.output.summary,
+        ...(Array.isArray(summary.output.key_points)
+          ? summary.output.key_points
+          : []),
+      ].join(" ");
+      assert.match(
+        combinedSummary,
+        /(encrypt|isolated|private|security|local)/i,
+      );
+    }
 
     // 3. Private tab rejection
     const rejected = await client.run(
@@ -2008,6 +2029,427 @@ test("Assistant sidebar UI renders multi-step approved_steps, Emergency stop but
       doc.querySelector(".assistant-metrics").textContent,
       /inspect 8 .* total 39/,
     );
+  } finally {
+    window.close();
+  }
+});
+
+test("TaskStoreRepository seals sanitized checkpoints opt-in, strips secrets, refuses private/tampered rows and classifies restart recovery", async (t) => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const path = await import("node:path");
+  const { DatabaseSync } = await import("node:sqlite");
+  const { TaskStoreRepository } = await import("../src/task-store.ts");
+
+  const dir = mkdtempSync(path.join(tmpdir(), "yashna-taskstore-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = path.join(dir, "tasks.sqlite");
+  const protector = {
+    wrap: (s) => Buffer.from("w:" + s, "utf8"),
+    unwrap: (b) => b.toString("utf8").replace(/^w:/, ""),
+  };
+
+  let store = new TaskStoreRepository(dbPath, protector);
+  // Default opt-in must be disabled
+  assert.equal(store.taskPrefs().enabled, false);
+  assert.equal(
+    store.saveTaskCheckpoint({
+      checkpoint_version: 1,
+      task_id: "t-disabled",
+      command_id: "t-disabled",
+      execution_scope: "normal",
+      authorized_tab_id: "tab1",
+      state: "PAUSED",
+    }),
+    null,
+  );
+
+  store.configureTaskPersistence(true, 14);
+  assert.equal(store.taskPrefs().enabled, true);
+
+  // Reject private-window checkpoints and secret fields
+  assert.throws(
+    () =>
+      store.saveTaskCheckpoint({
+        checkpoint_version: 1,
+        task_id: "t-priv",
+        command_id: "t-priv",
+        execution_scope: "private",
+        authorized_tab_id: "tab-p",
+      }),
+    /normal browsing/,
+  );
+  assert.throws(
+    () =>
+      store.saveTaskCheckpoint({
+        checkpoint_version: 1,
+        task_id: "t-secret",
+        command_id: "t-secret",
+        execution_scope: "normal",
+        authorized_tab_id: "tab1",
+        approval_token: "leaked",
+      }),
+    /Disallowed secret/,
+  );
+
+  store.saveTaskCheckpoint({
+    checkpoint_version: 1,
+    task_id: "t-safe-paused",
+    command_id: "t-safe-paused",
+    title: "Local read workflow",
+    execution_scope: "normal",
+    execution_mode: "background",
+    authorized_tab_id: "tab-bg",
+    target_url: "http://127.0.0.1:41234/portal?token=secret",
+    state: "PAUSED",
+    outcome_status: "pending",
+    dispatched_side_effect: false,
+    was_uncertain: false,
+    recoverable: true,
+    created_at: "2026-12-09T00:00:00Z",
+    updated_at: "2026-12-09T00:00:01Z",
+  });
+  store.saveTaskCheckpoint({
+    checkpoint_version: 1,
+    task_id: "t-uncertain",
+    command_id: "t-uncertain",
+    title: "Side-effect dispatched",
+    execution_scope: "normal",
+    execution_mode: "background",
+    authorized_tab_id: "tab-bg",
+    state: "EXECUTING",
+    outcome_status: "pending",
+    dispatched_side_effect: true,
+    was_uncertain: false,
+    recoverable: true,
+    created_at: "2026-12-09T00:00:00Z",
+    updated_at: "2026-12-09T00:00:01Z",
+  });
+  store.close();
+
+  // Reopen and verify AES-256-GCM unseal, URL query sanitization, and restart recovery classification
+  store = new TaskStoreRepository(dbPath, protector);
+  const recovered = store.listTaskCheckpoints(Date.now(), true);
+  const safeItem = recovered.find((c) => c.task_id === "t-safe-paused");
+  const uncItem = recovered.find((c) => c.task_id === "t-uncertain");
+  assert.equal(safeItem.target_url, "http://127.0.0.1:41234/portal");
+  assert.equal(safeItem.state, "INTERRUPTED");
+  assert.equal(safeItem.recoverable, true);
+  assert.equal(uncItem.state, "UNCERTAIN");
+  assert.equal(uncItem.recoverable, false);
+
+  // Tamper cipher row & refuse future DB version
+  store.close();
+  const rawDb = new DatabaseSync(dbPath);
+  rawDb
+    .prepare(
+      "UPDATE task_checkpoints SET payload=? WHERE task_id='t-safe-paused'",
+    )
+    .run(Buffer.from("corrupted-bytes"));
+  rawDb.close();
+  store = new TaskStoreRepository(dbPath, protector);
+  const afterTamper = store.listTaskCheckpoints(Date.now(), true);
+  assert.equal(
+    afterTamper.some((c) => c.task_id === "t-safe-paused"),
+    false,
+  );
+  store.close();
+
+  const futureDb = new DatabaseSync(dbPath);
+  futureDb.exec("PRAGMA user_version=99");
+  futureDb.close();
+  assert.throws(
+    () => new TaskStoreRepository(dbPath, protector),
+    /Unsupported/,
+  );
+});
+
+test("ActionBroker allocates/releases task-owned background tabs without stealing focus, protects user tabs and enforces emergency generation", async () => {
+  const { ActionBroker } = await import("../src/action-broker.ts");
+  const { PrivacyPolicy } = await import("../src/privacy.ts");
+  const fakeNormalSession = { isPersistent: () => true };
+  const fakePrivSession = { isPersistent: () => false };
+  const privacy = new PrivacyPolicy(fakeNormalSession);
+  const createdTabs = [];
+  const tabsRegistry = {
+    active: "user-tab-1",
+    list: [
+      { id: "user-tab-1", url: "http://127.0.0.1:4000/", title: "User Work" },
+    ],
+    has(id) {
+      return this.list.some((t) => t.id === id);
+    },
+    states() {
+      return this.list.map((t) => ({
+        ...t,
+        loading: false,
+        back: false,
+        forward: false,
+        error: "",
+      }));
+    },
+    get(id) {
+      const found = this.list.find((t) => t.id === id);
+      if (!found) throw Error("Missing");
+      return {
+        state: {
+          ...found,
+          loading: false,
+          back: false,
+          forward: false,
+          error: "",
+        },
+        readTitle: (s) => ({ session: s, title: found.title }),
+        navigateVerified: async (_s, url) => {
+          found.url = String(url);
+          found.title = "Background Portal";
+          return {
+            ok: true,
+            actualUrl: found.url,
+            title: found.title,
+            docRevision: 1,
+          };
+        },
+      };
+    },
+    createBackground(initial) {
+      const id = `bg-tab-${createdTabs.length + 1}`;
+      createdTabs.push(id);
+      this.list.push({ id, url: initial || "", title: "BG" });
+      // Active tab MUST NOT change!
+      return id;
+    },
+    close(id) {
+      this.list = this.list.filter((t) => t.id !== id);
+    },
+  };
+
+  const broker = new ActionBroker({
+    privacy,
+    normalSession: fakeNormalSession,
+    tabs: tabsRegistry,
+    sessionId: "sess-bg",
+    isClosing: () => false,
+  });
+
+  // Private scope denied
+  const privAlloc = await broker.allocateTaskTab({
+    taskId: "t1",
+    sessionId: "sess-bg",
+    executionScope: "private",
+  });
+  assert.equal(privAlloc.ok, false);
+  assert.equal(privAlloc.error_code, "PRIVATE_TAB_DENIED");
+
+  // External initial URL denied for automatic background init
+  const extAlloc = await broker.allocateTaskTab({
+    taskId: "t2",
+    sessionId: "sess-bg",
+    executionScope: "normal",
+    initialUrl: "https://external.example.com",
+  });
+  assert.equal(extAlloc.ok, false);
+  assert.equal(extAlloc.error_code, "SCHEDULE_ORIGIN_RESTRICTED");
+
+  // Local acceptance portal background tab allocates cleanly WITHOUT stealing tabs.active
+  const okAlloc = await broker.allocateTaskTab({
+    taskId: "t3",
+    sessionId: "sess-bg",
+    executionScope: "normal",
+    initialUrl: "http://127.0.0.1:41234/portal",
+    emergencyGeneration: broker.getEmergencyGeneration(),
+  });
+  assert.equal(okAlloc.ok, true);
+  assert.equal(tabsRegistry.active, "user-tab-1");
+  assert.equal(tabsRegistry.has(okAlloc.tab_id), true);
+
+  // Protecting user-created tabs from task cleanup
+  const userCloseAttempt = broker.releaseTaskTab("user-tab-1", "t3", "sess-bg");
+  assert.equal(userCloseAttempt.ok, false);
+  assert.equal(userCloseAttempt.error_code, "USER_TAB_PROTECTED");
+  assert.equal(tabsRegistry.has("user-tab-1"), true);
+
+  // Task-owned tab releases cleanly
+  const bgClose = broker.releaseTaskTab(okAlloc.tab_id, "t3", "sess-bg");
+  assert.equal(bgClose.ok, true);
+  assert.equal(bgClose.closed, true);
+  assert.equal(tabsRegistry.has(okAlloc.tab_id), false);
+
+  // Emergency generation increment blocks stale task allocation
+  broker.revokeAllApprovals();
+  const staleAlloc = await broker.allocateTaskTab({
+    taskId: "t4",
+    sessionId: "sess-bg",
+    executionScope: "normal",
+    emergencyGeneration: 0,
+  });
+  assert.equal(staleAlloc.ok, false);
+  assert.equal(staleAlloc.error_code, "EMERGENCY_STOPPED");
+  void fakePrivSession;
+});
+
+test("TasksPanel renders active/queued/scheduled/recovered tasks and dispatches pause, resume, cancel and recovery actions", async () => {
+  const dom = new JSDOM(
+    '<!doctype html><html><body><div id="root"></div></body></html>',
+    { url: "https://shell.local/", runScripts: "outside-only" },
+  );
+  const { window } = dom;
+  globalThis.window = window;
+  globalThis.document = window.document;
+  Object.defineProperty(globalThis, "navigator", {
+    value: window.navigator,
+    configurable: true,
+  });
+  globalThis.HTMLElement = window.HTMLElement;
+
+  let pausedId = "";
+  let recoveredId = "";
+  let changed = () => {};
+  const tabState = {
+    id: "t1",
+    title: "Portal",
+    url: "http://127.0.0.1:41234/",
+    loading: false,
+    back: false,
+    forward: false,
+    error: "",
+  };
+  window.yashna = {
+    async showDownloads() {},
+    async openPrivate() {},
+    async showLibrary() {},
+    async tab() {},
+    async navigate() {},
+    async action() {},
+    async pauseTask(id) {
+      pausedId = id;
+      return { task_id: id, command_id: id, state: "PAUSED" };
+    },
+    async recoverTask(id) {
+      recoveredId = id;
+      return { task_id: id + "_r", command_id: id + "_r", state: "QUEUED" };
+    },
+    async state() {
+      return {
+        tabs: [tabState],
+        active: "t1",
+        backend: "Online",
+        assistantReady: true,
+        tasks: [],
+        workflows: [],
+        schedules: [],
+        taskPrefs: { enabled: false, retentionDays: 7 },
+      };
+    },
+    listen(fn) {
+      changed = fn;
+      return () => {};
+    },
+  };
+
+  try {
+    await import("../dist/ui.js?" + Math.random());
+    const doc = window.document;
+    const waitFor = async (fn) => {
+      for (let i = 0; i < 60; i++) {
+        const res = fn();
+        if (res) return res;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw Error("Timed out waiting for TasksPanel UI");
+    };
+    await waitFor(() => doc.querySelector(".tasks-panel"));
+    changed({
+      tabs: [tabState],
+      active: "t1",
+      backend: "Online",
+      assistantReady: true,
+      tasks: [
+        {
+          command_id: "bg-1",
+          task_id: "bg-1",
+          state: "RUNNING",
+          capability: "tab.read_text",
+          authorized_tab_id: "t1",
+          execution_scope: "normal",
+          execution_mode: "background",
+          interpretation: "Read portal in background",
+          completed_step_ids: ["s1"],
+          steps: [{ step_id: "s1" }, { step_id: "s2" }],
+          started_at: "2026-12-09T00:00:00Z",
+        },
+        {
+          command_id: "rec-1",
+          task_id: "rec-1",
+          state: "INTERRUPTED",
+          capability: null,
+          authorized_tab_id: "t1",
+          execution_scope: "normal",
+          execution_mode: "background",
+          interpretation: "Interrupted read workflow",
+          recoverable: true,
+          started_at: "2026-12-09T00:00:00Z",
+        },
+      ],
+      workflows: [
+        {
+          workflow_id: "local_portal_catalog_read_v1",
+          version: "1.0.0",
+          compatible_min_version: "1.0.0",
+          name: "Local Portal Read",
+          description: "Read local portal",
+          allowed_origins: ["http://127.0.0.1:*"],
+          read_only: true,
+          required_capabilities: ["tab.read_title"],
+          input_schema: [],
+        },
+      ],
+      schedules: [
+        {
+          schedule_id: "sc-1",
+          name: "Local poll",
+          workflow_id: "local_portal_catalog_read_v1",
+          workflow_version: "1.0.0",
+          authorized_tab_id: "t1",
+          allowed_origin: "http://127.0.0.1:41234",
+          schedule_kind: "interval",
+          missed_run_policy: "skip",
+          enabled: true,
+          runtime_active_only: true,
+          run_count: 2,
+          last_status: "COMPLETED",
+        },
+      ],
+      runtimeMetrics: {
+        max_concurrent_tasks: 3,
+        active_tasks: 1,
+        active_readonly: 1,
+        active_ollama: 0,
+        queued_tasks: 0,
+        voice_stage: "idle",
+        constrained: false,
+        busy_tab_locks: 0,
+        process_rss_mb: 88.5,
+      },
+      taskPrefs: { enabled: true, retentionDays: 7 },
+    });
+
+    const recBanner = await waitFor(() => doc.querySelector(".tasks-recovery"));
+    assert.match(recBanner.textContent, /Interrupted read workflow/i);
+    const counts = doc.querySelector(".tasks-counts").textContent;
+    assert.match(counts, /Active 1 .* BG 2 .* Sched 1 .* 89 MB/);
+
+    const pauseBtn = Array.from(
+      doc.querySelectorAll(".tasks-panel button"),
+    ).find((b) => b.textContent.trim() === "Pause");
+    pauseBtn.click();
+    await waitFor(() => pausedId === "bg-1");
+
+    const recoverBtn = Array.from(
+      doc.querySelectorAll(".tasks-recovery button"),
+    ).find((b) => b.textContent.includes("Restore"));
+    recoverBtn.click();
+    await waitFor(() => recoveredId === "rec-1");
   } finally {
     window.close();
   }

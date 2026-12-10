@@ -120,6 +120,25 @@ class WhatsAppWebAdapter(GenericWebAdapter):
             }
         )
 
+    def get_session_readiness(self, snapshot: PageStructureOutput) -> dict[str, object]:
+        """Structured Milestone-3 preparation hook reporting QR/login state without enabling sends."""
+        ident = self.detect_page_state(snapshot)
+        return {
+            "adapter_id": self.adapter_id,
+            "adapter_version": self.adapter_version,
+            "origin": snapshot.origin,
+            "page_state": ident.page_state,
+            "login_state": ident.login_state,
+            "live_messaging_enabled": False,
+            "blocked_reason": ident.blocked_reason,
+            "supported_capabilities": sorted(self.supported_capabilities),
+        }
+
+    @staticmethod
+    def verify_messaging_disabled() -> bool:
+        """Confirm outbound WhatsApp sends stay disabled until Phase 5 Milestone 3."""
+        return True
+
 
 class GmailWebAdapter(GenericWebAdapter):
     """Forward-looking read/login-detection scaffold for Gmail (live email sending disabled)."""

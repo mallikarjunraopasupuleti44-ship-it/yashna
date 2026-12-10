@@ -4,6 +4,7 @@ import type { TabState } from "./contract";
 interface Tab {
   state: TabState;
   show(visible: boolean): void;
+  prepareBackground?(): void;
   dispose(): void;
 }
 export class TabManager<T extends Tab> {
@@ -25,6 +26,9 @@ export class TabManager<T extends Tab> {
   states() {
     return this.ordered.map((tab) => ({ ...tab.state }));
   }
+  has(id: unknown): boolean {
+    return this.ordered.some((item) => item.state.id === id);
+  }
   get(id: unknown) {
     const tab = this.ordered.find((item) => item.state.id === id);
     if (!tab) throw Error("Tab no longer exists");
@@ -35,6 +39,16 @@ export class TabManager<T extends Tab> {
     const tab = this.factory(randomUUID());
     this.ordered.push(tab);
     this.select(tab.state.id);
+    return tab.state.id;
+  }
+  createBackground(initial?: string, explicitId?: string): string {
+    if (this.stopped) throw Error("Window is closing");
+    const id = explicitId && !this.has(explicitId) ? explicitId : randomUUID();
+    const tab = this.factory(id, initial);
+    this.ordered.push(tab);
+    tab.prepareBackground?.();
+    tab.show(false);
+    this.changed();
     return tab.state.id;
   }
   restore(layout: Layout) {

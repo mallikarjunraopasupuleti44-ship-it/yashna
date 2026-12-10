@@ -93,12 +93,18 @@ class EffectClass(StrEnum):
 
 class TaskState(StrEnum):
     PENDING = "PENDING"
+    QUEUED = "QUEUED"
     ROUTING = "ROUTING"
     PLANNING = "PLANNING"
     VALIDATING = "VALIDATING"
     AWAITING_APPROVAL = "AWAITING_APPROVAL"
+    WAITING_FOR_USER = "WAITING_FOR_USER"
     EXECUTING = "EXECUTING"
+    RUNNING = "RUNNING"
+    VERIFYING = "VERIFYING"
+    PAUSED = "PAUSED"
     COMPLETED = "COMPLETED"
+    INTERRUPTED = "INTERRUPTED"
     UNCERTAIN = "UNCERTAIN"
     FAILED = "FAILED"
     REJECTED = "REJECTED"
@@ -109,6 +115,7 @@ class TaskState(StrEnum):
 TERMINAL_TASK_STATES = frozenset(
     {
         TaskState.COMPLETED,
+        TaskState.INTERRUPTED,
         TaskState.UNCERTAIN,
         TaskState.FAILED,
         TaskState.REJECTED,
@@ -185,17 +192,33 @@ class CommandSubmission(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     command_id: str | None = Field(default=None, min_length=1, max_length=128)
+    task_id: str | None = Field(default=None, min_length=1, max_length=128)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
     instruction: str = Field(min_length=1, max_length=2000)
     authorized_tab_id: str = Field(min_length=1, max_length=128)
     execution_scope: str = Field(min_length=1, max_length=32)
+    execution_mode: Literal["foreground", "background"] = "foreground"
+    priority: int = Field(default=5, ge=1, le=10)
     deadline_ms: int = Field(default=45000, ge=100, le=120000)
     approval_ttl_ms: int = Field(default=30000, ge=100, le=120000)
     requested_capability: str | None = Field(default=None, min_length=3, max_length=128)
     arguments: dict[str, Any] = Field(default_factory=dict)
     browser_context: BrowserContextSnapshot | None = None
+    workflow_id: str | None = Field(default=None, min_length=1, max_length=128)
+    workflow_version: str | None = Field(default=None, min_length=1, max_length=32)
+    schedule_id: str | None = Field(default=None, min_length=1, max_length=128)
+    task_owned_tab_id: str | None = Field(default=None, min_length=1, max_length=128)
+    release_task_tab_on_finish: bool = False
+    depends_on_task_ids: list[str] = Field(default_factory=list, max_length=6)
 
-    @field_validator("command_id", "conversation_id")
+    @field_validator(
+        "command_id",
+        "task_id",
+        "conversation_id",
+        "workflow_id",
+        "schedule_id",
+        "task_owned_tab_id",
+    )
     @classmethod
     def _validate_ids(cls, value: str | None) -> str | None:
         if value is not None and not _ID_RE.fullmatch(value):
@@ -844,14 +867,16 @@ class ExecutionMetrics(BaseModel):
 
 
 class ConversationActionOutput(BaseModel):
-    """Validated output schema for local conversation-control actions such as reset or cancel."""
+    """Validated output schema for local conversation and task-control actions."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    action: Literal["reset", "cancel"] = "reset"
+    action: Literal["reset", "cancel", "list_tasks", "pause", "resume"] = "reset"
     conversation_id: str
     message: str
     cancelled_command_ids: list[str] = Field(default_factory=list)
+    affected_task_ids: list[str] = Field(default_factory=list)
+    tasks: list[dict[str, Any]] = Field(default_factory=list)
     untrusted: Literal[False] = False
     source: Literal["assistant_session"] = "assistant_session"
 
@@ -906,6 +931,7 @@ class CommandResult(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     command_id: str
+    task_id: str | None = None
     conversation_id: str | None = None
     state: TaskState
     outcome_status: Literal[
@@ -916,6 +942,7 @@ class CommandResult(BaseModel):
         "rejected",
         "cancelled",
         "timed_out",
+        "interrupted",
     ] = "pending"
     capability: str | None = None
     intent_source: Literal["deterministic", "local_model", "explicit"] | None = None
@@ -924,6 +951,20 @@ class CommandResult(BaseModel):
     model_latency_ms: int | None = None
     authorized_tab_id: str
     execution_scope: str
+    execution_mode: Literal["foreground", "background"] = "foreground"
+    priority: int = 5
+    workflow_id: str | None = None
+    workflow_version: str | None = None
+    schedule_id: str | None = None
+    task_owned_tab_id: str | None = None
+    emergency_generation: int = 0
+    paused_at_step_id: str | None = None
+    completed_step_ids: list[str] = Field(default_factory=list)
+    dispatched_side_effect: bool = False
+    recoverable: bool = False
+    target_origin: str = ""
+    target_url: str = ""
+    target_title: str = ""
     plan: ExecutionPlan | None = None
     steps: list[PlanStepResult] = Field(default_factory=list)
     proposal: ActionProposal | None = None

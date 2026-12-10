@@ -96,7 +96,13 @@ def format_spoken_command_response(result: dict[str, Any]) -> str:
             if isinstance(candidate, dict):
                 item = candidate
 
-        if item.get("action") in {"reset", "cancel"} and item.get("message"):
+        if item.get("action") in {
+            "reset",
+            "cancel",
+            "list_tasks",
+            "pause",
+            "resume",
+        } and item.get("message"):
             return sanitize_transcript_text(str(item["message"]), 200)
 
         if "summary" in item and isinstance(item["summary"], str):

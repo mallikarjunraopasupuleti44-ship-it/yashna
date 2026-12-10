@@ -7,8 +7,12 @@ import type {
   TabState,
   AssistantCommandResult,
   LocalModelStatus,
+  RuntimeMetricsSnapshot,
+  ScheduleSummarySnapshot,
+  TaskPersistencePrefsSnapshot,
   VoiceStatus,
   VoiceTranscriptionResult,
+  WorkflowSummarySnapshot,
 } from "./contract";
 import {
   createWebAudioSpeaker,
@@ -43,6 +47,7 @@ export type MicActivityLabel =
 const isPrivate = document.body.classList.contains("private");
 const TERMINAL_STATES = new Set([
   "COMPLETED",
+  "INTERRUPTED",
   "FAILED",
   "REJECTED",
   "TIMED_OUT",
@@ -202,6 +207,11 @@ function Shell() {
           assistantReady={Boolean(state.assistantReady)}
           localModel={state.localModel}
           assistant={state.assistant ?? null}
+          tasks={state.tasks ?? []}
+          workflows={state.workflows ?? []}
+          schedules={state.schedules ?? []}
+          runtimeMetrics={state.runtimeMetrics ?? null}
+          taskPrefs={state.taskPrefs ?? null}
           voiceReady={Boolean(state.voiceReady)}
           voiceStatus={state.voiceStatus ?? null}
           globalMicOff={globalMicOff}
@@ -220,6 +230,11 @@ function Toolbar({
   assistantReady,
   localModel,
   assistant,
+  tasks,
+  workflows,
+  schedules,
+  runtimeMetrics,
+  taskPrefs,
   voiceReady,
   voiceStatus,
   globalMicOff,
@@ -231,6 +246,11 @@ function Toolbar({
   assistantReady: boolean;
   localModel?: LocalModelStatus;
   assistant: AssistantCommandResult | null;
+  tasks: AssistantCommandResult[];
+  workflows: WorkflowSummarySnapshot[];
+  schedules: ScheduleSummarySnapshot[];
+  runtimeMetrics: RuntimeMetricsSnapshot | null;
+  taskPrefs: TaskPersistencePrefsSnapshot | null;
   voiceReady: boolean;
   voiceStatus?: VoiceStatus | null;
   globalMicOff: boolean;
@@ -241,7 +261,7 @@ function Toolbar({
     [issue, fail] = useState("");
   useEffect(() => {
     edit(state.url === "about:blank" ? "" : state.url);
-  }, [state.url]);
+  }, [state.id, state.url]);
   function act(name: Action) {
     fail("");
     window.yashna
@@ -302,10 +322,16 @@ function Toolbar({
         ) : (
           <AssistantSidebar
             tabId={state.id}
+            tabUrl={state.url}
             backend={backend}
             assistantReady={assistantReady}
             localModel={localModel}
             assistant={assistant}
+            tasks={tasks}
+            workflows={workflows}
+            schedules={schedules}
+            runtimeMetrics={runtimeMetrics}
+            taskPrefs={taskPrefs}
             voiceReady={voiceReady}
             voiceStatus={voiceStatus}
             globalMicOff={globalMicOff}
@@ -319,20 +345,32 @@ function Toolbar({
 }
 function AssistantSidebar({
   tabId,
+  tabUrl,
   backend,
   assistantReady,
   localModel,
   assistant,
+  tasks,
+  workflows,
+  schedules,
+  runtimeMetrics,
+  taskPrefs,
   voiceReady,
   voiceStatus,
   globalMicOff,
   onMicActivityChange,
 }: {
   tabId: string;
+  tabUrl: string;
   backend: string;
   assistantReady: boolean;
   localModel?: LocalModelStatus;
   assistant: AssistantCommandResult | null;
+  tasks: AssistantCommandResult[];
+  workflows: WorkflowSummarySnapshot[];
+  schedules: ScheduleSummarySnapshot[];
+  runtimeMetrics: RuntimeMetricsSnapshot | null;
+  taskPrefs: TaskPersistencePrefsSnapshot | null;
   voiceReady: boolean;
   voiceStatus?: VoiceStatus | null;
   globalMicOff: boolean;
@@ -1541,6 +1579,18 @@ function AssistantSidebar({
           )}
         </div>
       )}
+      <TasksPanel
+        tabId={tabId}
+        tabUrl={tabUrl}
+        assistantReady={assistantReady}
+        activeCommandId={displayed?.command_id ?? null}
+        tasks={tasks}
+        workflows={workflows}
+        schedules={schedules}
+        runtimeMetrics={runtimeMetrics}
+        taskPrefs={taskPrefs}
+        onReportError={setAssistantError}
+      />
     </section>
   );
 }
@@ -1559,12 +1609,33 @@ function AssistantOutputView({ output }: { output: Record<string, unknown> }) {
         return (
           <div key={idx} className="assistant-output-block">
             {"action" in item &&
-              (item.action === "reset" || item.action === "cancel") &&
+              (item.action === "reset" ||
+                item.action === "cancel" ||
+                item.action === "list_tasks" ||
+                item.action === "pause" ||
+                item.action === "resume") &&
               "message" in item && (
-                <p>
-                  {item.action === "cancel" ? "Task:" : "Session:"}{" "}
-                  <span>{String(item.message ?? "")}</span>
-                </p>
+                <div>
+                  <p>
+                    {item.action === "reset" ? "Session:" : "Task:"}{" "}
+                    <span>{String(item.message ?? "")}</span>
+                  </p>
+                  {Array.isArray(item.tasks) && item.tasks.length > 0 && (
+                    <ul>
+                      {(item.tasks as Array<Record<string, unknown>>)
+                        .slice(0, 6)
+                        .map((tk, i) => (
+                          <li key={i}>
+                            <code>
+                              {String(tk.task_id || tk.command_id || "")}
+                            </code>{" "}
+                            · {String(tk.state || "")} (
+                            {String(tk.execution_mode || "fg")})
+                          </li>
+                        ))}
+                    </ul>
+                  )}
+                </div>
               )}
             {"verified" in item && "sanitized_final_url" in item && (
               <div>
@@ -1772,6 +1843,604 @@ function AssistantOutputView({ output }: { output: Record<string, unknown> }) {
         );
       })}
     </div>
+  );
+}
+function TasksPanel({
+  tabId,
+  tabUrl,
+  assistantReady,
+  activeCommandId,
+  tasks,
+  workflows,
+  schedules,
+  runtimeMetrics,
+  taskPrefs,
+  onReportError,
+}: {
+  tabId: string;
+  tabUrl: string;
+  assistantReady: boolean;
+  activeCommandId: string | null;
+  tasks: AssistantCommandResult[];
+  workflows: WorkflowSummarySnapshot[];
+  schedules: ScheduleSummarySnapshot[];
+  runtimeMetrics: RuntimeMetricsSnapshot | null;
+  taskPrefs: TaskPersistencePrefsSnapshot | null;
+  onReportError: (msg: string) => void;
+}) {
+  const [filter, setFilter] = useState<
+    "all" | "active" | "background" | "scheduled" | "history"
+  >("all");
+  const [wfId, setWfId] = useState("local_portal_catalog_read_v1");
+  const [wfQuery, setWfQuery] = useState("laptop");
+  const [wfCategory, setWfCategory] = useState("Electronics");
+  const [wfBgTab, setWfBgTab] = useState(true);
+  const [wfTargetUrl, setWfTargetUrl] = useState("");
+  const [schedName, setSchedName] = useState("Local portal check");
+  const [schedInterval, setSchedInterval] = useState(60);
+  const [schedKind, setSchedKind] = useState<"interval" | "daily" | "once">(
+    "interval",
+  );
+  const [schedDaily, setSchedDaily] = useState("09:00");
+  const [schedPolicy, setSchedPolicy] = useState<"skip" | "run_once">("skip");
+  const [schedBgTab, setSchedBgTab] = useState(false);
+  const [retentionDays, setRetentionDays] = useState(
+    taskPrefs?.retentionDays ?? 7,
+  );
+  const [persistEnabled, setPersistEnabled] = useState(
+    taskPrefs?.enabled ?? false,
+  );
+
+  useEffect(() => {
+    if (taskPrefs) {
+      setRetentionDays(taskPrefs.retentionDays);
+      setPersistEnabled(taskPrefs.enabled);
+    }
+  }, [taskPrefs]);
+
+  const recoveredTasks = tasks.filter((t) => t.state === "INTERRUPTED");
+  const uncertainTasks = tasks.filter((t) => t.state === "UNCERTAIN");
+  const activeCount = tasks.filter((t) => !TERMINAL_STATES.has(t.state)).length;
+  const queuedCount = tasks.filter((t) => t.state === "QUEUED").length;
+  const bgCount = tasks.filter((t) => t.execution_mode === "background").length;
+  const awaitingCount = tasks.filter(
+    (t) => t.state === "AWAITING_APPROVAL",
+  ).length;
+
+  const filteredTasks = tasks.filter((t) => {
+    if (filter === "active") return !TERMINAL_STATES.has(t.state);
+    if (filter === "background") return t.execution_mode === "background";
+    if (filter === "scheduled") return Boolean(t.schedule_id);
+    if (filter === "history") return TERMINAL_STATES.has(t.state);
+    return true;
+  });
+
+  const currentOrigin = (() => {
+    try {
+      return tabUrl && tabUrl.startsWith("http")
+        ? new URL(tabUrl).origin
+        : "http://127.0.0.1";
+    } catch {
+      return "http://127.0.0.1";
+    }
+  })();
+
+  const runAction = async (work: () => Promise<unknown>) => {
+    onReportError("");
+    try {
+      await work();
+    } catch (err) {
+      onReportError(
+        err instanceof Error ? err.message : "Task operation failed.",
+      );
+    }
+  };
+
+  return (
+    <section className="tasks-panel" aria-label="Tasks & Schedules">
+      <div className="tasks-header">
+        <strong>Tasks &amp; Schedules</strong>
+        <span className="tasks-counts">
+          Active {activeCount} · Queued {queuedCount} · BG {bgCount} · Sched{" "}
+          {schedules.length}
+          {awaitingCount > 0 ? ` · Approval ${awaitingCount}` : ""}
+          {runtimeMetrics
+            ? ` · ${runtimeMetrics.process_rss_mb.toFixed(0)} MB`
+            : ""}
+        </span>
+      </div>
+
+      {recoveredTasks.length > 0 && (
+        <div className="tasks-recovery" role="status">
+          <p>
+            <strong>
+              Recovered {recoveredTasks.length} interrupted task(s)
+            </strong>{" "}
+            — confirm target inspection before resuming:
+          </p>
+          {recoveredTasks.map((t) => {
+            const tid = String(t.task_id || t.command_id);
+            return (
+              <div key={tid} className="task-row">
+                <span>
+                  {t.interpretation || tid} ({t.state})
+                </span>
+                <div className="task-row-actions">
+                  {t.recoverable && window.yashna.recoverTask && (
+                    <button
+                      type="button"
+                      disabled={!assistantReady}
+                      onClick={() =>
+                        void runAction(() =>
+                          window.yashna.recoverTask!(tid, tabId),
+                        )
+                      }
+                    >
+                      Restore &amp; Re-inspect
+                    </button>
+                  )}
+                  {window.yashna.deleteTask && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runAction(() => window.yashna.deleteTask!(tid))
+                      }
+                    >
+                      Dismiss
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {uncertainTasks.length > 0 && (
+        <p className="assistant-uncertain" role="status">
+          {uncertainTasks.length} task(s) stopped with UNCERTAIN outcome —
+          automatic retry disabled; inspect webpage manually.
+        </p>
+      )}
+
+      <div className="tasks-filters" role="tablist" aria-label="Task filters">
+        {(
+          [
+            ["all", "All"],
+            ["active", "Active"],
+            ["background", "Background"],
+            ["scheduled", "Scheduled"],
+            ["history", "History"],
+          ] as const
+        ).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={filter === key}
+            onClick={() => setFilter(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className="tasks-list">
+        {filteredTasks.length === 0 ? (
+          <p className="tasks-empty">No matching tasks.</p>
+        ) : (
+          filteredTasks.slice(0, 12).map((t) => {
+            const tid = String(t.task_id || t.command_id);
+            const stepsTotal = Array.isArray(t.steps) ? t.steps.length : 0;
+            const stepsDone = Array.isArray(t.completed_step_ids)
+              ? t.completed_step_ids.length
+              : 0;
+            const isTerminal = TERMINAL_STATES.has(t.state);
+            const isPaused = t.state === "PAUSED";
+            const outRecord =
+              t.output && typeof t.output === "object"
+                ? (t.output as Record<string, unknown>)
+                : null;
+            const outSnippet =
+              (outRecord && typeof outRecord.summary === "string"
+                ? outRecord.summary
+                : outRecord && typeof outRecord.title === "string"
+                  ? outRecord.title
+                  : outRecord && typeof outRecord.message === "string"
+                    ? outRecord.message
+                    : "") || "";
+            return (
+              <div key={tid} className="task-card" data-task-id={tid}>
+                <div className="task-card-top">
+                  <span className="task-title">
+                    {t.interpretation || t.workflow_id || tid}
+                  </span>
+                  <span className="task-badge">
+                    {t.execution_mode === "background" ? "BG" : "FG"} ·{" "}
+                    <strong>{t.state}</strong>
+                  </span>
+                </div>
+                <div className="task-card-meta">
+                  <span>
+                    {stepsTotal > 0 ? `Steps ${stepsDone}/${stepsTotal}` : tid}
+                    {typeof t.duration_ms === "number"
+                      ? ` · ${t.duration_ms} ms`
+                      : ""}
+                  </span>
+                </div>
+                {outSnippet && (
+                  <p className="task-snippet">{outSnippet.slice(0, 140)}</p>
+                )}
+                {t.error?.message && (
+                  <p className="task-snippet">{t.error.message}</p>
+                )}
+                <div className="task-row-actions">
+                  {!isTerminal && !isPaused && window.yashna.pauseTask && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runAction(() => window.yashna.pauseTask!(tid))
+                      }
+                    >
+                      Pause
+                    </button>
+                  )}
+                  {isPaused && window.yashna.resumeTask && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runAction(() => window.yashna.resumeTask!(tid))
+                      }
+                    >
+                      Resume
+                    </button>
+                  )}
+                  {!isTerminal && window.yashna.cancelTask && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runAction(() => window.yashna.cancelTask!(tid))
+                      }
+                    >
+                      Cancel
+                    </button>
+                  )}
+                  {t.state === "AWAITING_APPROVAL" &&
+                    t.proposal &&
+                    t.command_id !== activeCommandId &&
+                    window.yashna.approveAssistant &&
+                    window.yashna.rejectAssistant && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runAction(() =>
+                              window.yashna.approveAssistant!(
+                                t.command_id,
+                                t.proposal!.proposal_id,
+                              ),
+                            )
+                          }
+                        >
+                          Confirm task
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void runAction(() =>
+                              window.yashna.rejectAssistant!(
+                                t.command_id,
+                                t.proposal!.proposal_id,
+                              ),
+                            )
+                          }
+                        >
+                          Decline task
+                        </button>
+                      </>
+                    )}
+                  {isTerminal && window.yashna.deleteTask && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void runAction(() => window.yashna.deleteTask!(tid))
+                      }
+                    >
+                      Delete
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      <details className="tasks-section">
+        <summary>Workflows ({workflows.length})</summary>
+        <div className="tasks-form-grid">
+          <label>
+            Workflow
+            <select
+              aria-label="Workflow selection"
+              value={wfId}
+              onChange={(e) => setWfId(e.target.value)}
+            >
+              {workflows.map((wf) => (
+                <option key={wf.workflow_id} value={wf.workflow_id}>
+                  {wf.name} (v{wf.version})
+                </option>
+              ))}
+            </select>
+          </label>
+          {wfId === "local_portal_catalog_search_v1" && (
+            <>
+              <label>
+                Query
+                <input
+                  aria-label="Workflow query"
+                  value={wfQuery}
+                  onChange={(e) => setWfQuery(e.target.value)}
+                />
+              </label>
+              <label>
+                Category
+                <input
+                  aria-label="Workflow category"
+                  value={wfCategory}
+                  onChange={(e) => setWfCategory(e.target.value)}
+                />
+              </label>
+            </>
+          )}
+          <label className="voice-check">
+            <input
+              type="checkbox"
+              checked={wfBgTab}
+              onChange={(e) => setWfBgTab(e.target.checked)}
+            />
+            Dedicated background tab
+          </label>
+          {wfBgTab && (
+            <label>
+              Target portal URL (optional)
+              <input
+                aria-label="Workflow target URL"
+                placeholder="Uses active tab URL if blank"
+                value={wfTargetUrl}
+                onChange={(e) => setWfTargetUrl(e.target.value)}
+              />
+            </label>
+          )}
+          {window.yashna.runWorkflow && (
+            <button
+              type="button"
+              disabled={!assistantReady}
+              onClick={() =>
+                void runAction(() =>
+                  window.yashna.runWorkflow!({
+                    workflow_id: wfId,
+                    inputs:
+                      wfId === "local_portal_catalog_search_v1"
+                        ? { query: wfQuery, category: wfCategory }
+                        : {},
+                    authorized_tab_id: tabId,
+                    execution_mode: "background",
+                    task_owned_tab: wfBgTab,
+                    target_url: wfBgTab
+                      ? wfTargetUrl.trim() ||
+                        (tabUrl.startsWith("http") ? tabUrl : undefined)
+                      : undefined,
+                    opt_in_confirmed: true,
+                  }),
+                )
+              }
+            >
+              Run workflow
+            </button>
+          )}
+        </div>
+      </details>
+
+      <details className="tasks-section">
+        <summary>Schedules ({schedules.length}) · Active runtime only</summary>
+        <div className="tasks-form-grid">
+          <label>
+            Name
+            <input
+              aria-label="Schedule name"
+              value={schedName}
+              onChange={(e) => setSchedName(e.target.value)}
+            />
+          </label>
+          <label>
+            Kind
+            <select
+              aria-label="Schedule kind"
+              value={schedKind}
+              onChange={(e) =>
+                setSchedKind(e.target.value as "interval" | "daily" | "once")
+              }
+            >
+              <option value="interval">Interval</option>
+              <option value="daily">Daily</option>
+              <option value="once">One-time</option>
+            </select>
+          </label>
+          {schedKind === "interval" ? (
+            <label>
+              Every (sec)
+              <input
+                aria-label="Interval seconds"
+                type="number"
+                min={5}
+                max={86400}
+                value={schedInterval}
+                onChange={(e) => setSchedInterval(Number(e.target.value) || 60)}
+              />
+            </label>
+          ) : schedKind === "daily" ? (
+            <label>
+              Time (HH:MM)
+              <input
+                aria-label="Daily time"
+                value={schedDaily}
+                onChange={(e) => setSchedDaily(e.target.value)}
+              />
+            </label>
+          ) : null}
+          <label>
+            Missed run
+            <select
+              aria-label="Missed run policy"
+              value={schedPolicy}
+              onChange={(e) =>
+                setSchedPolicy(e.target.value as "skip" | "run_once")
+              }
+            >
+              <option value="skip">Skip missed</option>
+              <option value="run_once">Run once</option>
+            </select>
+          </label>
+          <label className="voice-check">
+            <input
+              type="checkbox"
+              checked={schedBgTab}
+              onChange={(e) => setSchedBgTab(e.target.checked)}
+            />
+            Background tab
+          </label>
+          {window.yashna.createSchedule && (
+            <button
+              type="button"
+              disabled={!assistantReady}
+              onClick={() =>
+                void runAction(() =>
+                  window.yashna.createSchedule!({
+                    name: schedName,
+                    workflow_id: "local_portal_catalog_read_v1",
+                    authorized_tab_id: tabId,
+                    allowed_origin: currentOrigin,
+                    schedule_kind: schedKind,
+                    interval_seconds:
+                      schedKind === "interval" ? schedInterval : undefined,
+                    daily_time: schedKind === "daily" ? schedDaily : undefined,
+                    run_at:
+                      schedKind === "once"
+                        ? new Date(Date.now() + 10000).toISOString()
+                        : undefined,
+                    missed_run_policy: schedPolicy,
+                    enabled: true,
+                    allocate_task_tab: schedBgTab,
+                    target_url:
+                      schedBgTab && tabUrl.startsWith("http")
+                        ? tabUrl
+                        : undefined,
+                  }),
+                )
+              }
+            >
+              Create schedule
+            </button>
+          )}
+        </div>
+        {schedules.map((s) => (
+          <div key={s.schedule_id} className="task-row">
+            <span>
+              {s.name} ({s.schedule_kind} · {s.last_status || "idle"} · runs{" "}
+              {s.run_count ?? 0})
+            </span>
+            <div className="task-row-actions">
+              {window.yashna.updateSchedule && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runAction(() =>
+                      window.yashna.updateSchedule!(s.schedule_id, {
+                        enabled: !s.enabled,
+                      }),
+                    )
+                  }
+                >
+                  {s.enabled ? "Disable" : "Enable"}
+                </button>
+              )}
+              {window.yashna.deleteSchedule && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void runAction(() =>
+                      window.yashna.deleteSchedule!(s.schedule_id),
+                    )
+                  }
+                >
+                  Remove
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+      </details>
+
+      <details className="tasks-section">
+        <summary>Checkpoint storage (encrypted opt-in)</summary>
+        <div className="tasks-form-grid">
+          <label className="voice-check">
+            <input
+              type="checkbox"
+              checked={persistEnabled}
+              onChange={(e) => {
+                const next = e.target.checked;
+                setPersistEnabled(next);
+                void window.yashna.configureTaskPersistence!(
+                  next,
+                  retentionDays,
+                ).catch((err) => {
+                  setPersistEnabled(!next);
+                  onReportError(
+                    err instanceof Error
+                      ? err.message
+                      : "Unable to update checkpoint setting.",
+                  );
+                });
+              }}
+            />
+            Persist sanitized task checkpoints locally
+          </label>
+          <label>
+            Retention (days)
+            <input
+              aria-label="Checkpoint retention days"
+              type="number"
+              min={1}
+              max={90}
+              value={retentionDays}
+              onChange={(e) => {
+                const days = Math.max(
+                  1,
+                  Math.min(90, Number(e.target.value) || 7),
+                );
+                setRetentionDays(days);
+                if (persistEnabled) {
+                  void runAction(() =>
+                    window.yashna.configureTaskPersistence!(true, days),
+                  );
+                }
+              }}
+            />
+          </label>
+          {window.yashna.clearTaskCheckpoints && (
+            <button
+              type="button"
+              onClick={() =>
+                void runAction(() => window.yashna.clearTaskCheckpoints!())
+              }
+            >
+              Clear checkpoints
+            </button>
+          )}
+        </div>
+      </details>
+    </section>
   );
 }
 createRoot(document.getElementById("root")!).render(<Shell />);

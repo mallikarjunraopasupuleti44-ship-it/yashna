@@ -20,11 +20,17 @@ import { startBackend } from "./backend";
 import type {
   AssistantCommandResult,
   BrowserContextSnapshot,
+  RuntimeMetricsSnapshot,
+  ScheduleCreatePayload,
+  ScheduleSummarySnapshot,
+  TaskPersistencePrefsSnapshot,
+  TaskSubmitPayload,
   TtsSynthesizePayload,
   VoiceAudioPayload,
   VoiceSettingsUpdatePayload,
   VoiceStatus,
   WakeChunkPayload,
+  WorkflowSummarySnapshot,
 } from "./contract";
 import { ShellMicGate, VoiceClient } from "./voice-client";
 import { installDownloads } from "./download-window";
@@ -32,6 +38,7 @@ import { Workspace } from "./workspace";
 import { lazyTab } from "./lazy-tab";
 import { TabManager } from "./tabs";
 import { createGuest } from "./guest";
+import { TaskStoreRepository } from "./task-store";
 
 import { Repository } from "./repository";
 import { libraryCommand } from "./library-service";
@@ -87,6 +94,11 @@ else
       closing = false,
       shellReady = false,
       assistantState: AssistantCommandResult | null = null,
+      tasksState: AssistantCommandResult[] = [],
+      workflowsState: WorkflowSummarySnapshot[] = [],
+      schedulesState: ScheduleSummarySnapshot[] = [],
+      runtimeMetricsState: RuntimeMetricsSnapshot | null = null,
+      taskPrefsState: TaskPersistencePrefsSnapshot | null = null,
       voiceStatusState: VoiceStatus | null = null;
     const assistant = new AssistantClient();
     const voice = new VoiceClient();
@@ -104,6 +116,7 @@ else
         callback(micGate.canRequest(webContents, permission, details)),
     );
     let repository: Repository | undefined;
+    let taskStore: TaskStoreRepository | undefined;
     let storageProblem = false;
     try {
       if (
@@ -113,18 +126,60 @@ else
             safeStorage.getSelectedStorageBackend(),
           ))
       ) {
+        const protector = {
+          wrap: (s: string) => safeStorage.encryptString(s),
+          unwrap: (b: Buffer) => safeStorage.decryptString(b),
+        };
         repository = new Repository(
           path.join(app.getPath("userData"), "browser.sqlite"),
-          {
-            wrap: (s) => safeStorage.encryptString(s),
-            unwrap: (b) => safeStorage.decryptString(b),
-          },
+          protector,
+        );
+        taskStore = new TaskStoreRepository(
+          path.join(app.getPath("userData"), "tasks.sqlite"),
+          protector,
         );
       }
     } catch {
       storageProblem = true;
     }
     storageProblem ||= !repository;
+    taskPrefsState = taskStore
+      ? taskStore.taskPrefs()
+      : { enabled: false, retentionDays: 7 };
+    assistant.setTaskCallbacks({
+      onTasksUpdated: (nextTasks, nextMetrics) => {
+        tasksState = nextTasks;
+        if (assistantState) {
+          const match = nextTasks.find(
+            (t) => t.command_id === assistantState!.command_id,
+          );
+          if (match && match.execution_mode !== "background") {
+            assistantState = match;
+          }
+        }
+        if (nextMetrics) runtimeMetricsState = nextMetrics;
+        if (nextTasks.some((t) => Boolean(t.schedule_id))) {
+          void assistant
+            .listSchedules()
+            .then((scheds) => {
+              schedulesState = scheds;
+              publish();
+            })
+            .catch(() => {});
+        }
+        publish();
+      },
+      onCheckpoint: (cp) => {
+        if (closing || !taskStore) return;
+        try {
+          if (taskStore.taskPrefs().enabled) {
+            taskStore.saveTaskCheckpoint(cp);
+          }
+        } catch {
+          /* Ignore invalid transient checkpoint writes. */
+        }
+      },
+    });
     function recordVisit(
       source: Electron.Session,
       status: number,
@@ -207,6 +262,11 @@ else
         assistantReady: assistant.ready,
         localModel: assistant.localModel,
         assistant: assistantState,
+        tasks: tasksState,
+        workflows: workflowsState,
+        schedules: schedulesState,
+        runtimeMetrics: runtimeMetricsState,
+        taskPrefs: taskPrefsState,
         voiceReady: voice.ready,
         voiceStatus: voiceStatusState,
         storageProblem,
@@ -316,7 +376,14 @@ else
         )
           throw Error("Invalid approval request.");
         const res = await assistant.approve(commandId, proposalId);
-        assistantState = res;
+        if (res.execution_mode !== "background") {
+          assistantState = res;
+        }
+        const listed = await assistant.listTasks().catch(() => null);
+        if (listed) {
+          tasksState = listed.tasks;
+          runtimeMetricsState = listed.metrics;
+        }
         publish();
         return res;
       },
@@ -335,7 +402,14 @@ else
         )
           throw Error("Invalid rejection request.");
         const res = await assistant.reject(commandId, proposalId);
-        assistantState = res;
+        if (res.execution_mode !== "background") {
+          assistantState = res;
+        }
+        const listed = await assistant.listTasks().catch(() => null);
+        if (listed) {
+          tasksState = listed.tasks;
+          runtimeMetricsState = listed.metrics;
+        }
         publish();
         return res;
       },
@@ -371,8 +445,296 @@ else
           error: { code: "CANCELLED", message: "Halted by emergency stop." },
         };
       }
+      void assistant
+        .listTasks()
+        .then((resTasks) => {
+          tasksState = resTasks.tasks;
+          runtimeMetricsState = resTasks.metrics;
+          publish();
+        })
+        .catch(() => {});
+      void assistant
+        .listSchedules()
+        .then((scheds) => {
+          schedulesState = scheds;
+          if (taskStore?.taskPrefs().enabled) {
+            for (const s of scheds) {
+              try {
+                taskStore.saveTaskSchedule(s);
+              } catch {
+                /* Skip invalid rows. */
+              }
+            }
+          }
+          publish();
+        })
+        .catch(() => {});
       publish();
       return res;
+    });
+    win.webContents.ipc.handle("tasks-list", async (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("AI access is disabled for this session.");
+      const data = await assistant.listTasks();
+      tasksState = data.tasks;
+      runtimeMetricsState = data.metrics;
+      publish();
+      return data;
+    });
+    win.webContents.ipc.handle(
+      "task-submit",
+      async (e, payload: TaskSubmitPayload) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        const targetId =
+          payload?.authorized_tab_id && tabs.has(payload.authorized_tab_id)
+            ? payload.authorized_tab_id
+            : tabs.active;
+        const ctx = targetId ? buildBrowserContext(targetId) : undefined;
+        const task = await assistant.submitTask(
+          {
+            ...payload,
+            authorized_tab_id: targetId,
+          },
+          ctx,
+        );
+        const listed = await assistant.listTasks().catch(() => null);
+        if (listed) {
+          tasksState = listed.tasks;
+          runtimeMetricsState = listed.metrics;
+        }
+        publish();
+        return task;
+      },
+    );
+    win.webContents.ipc.handle("task-pause", async (e, taskId: unknown) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("AI access is disabled for this session.");
+      if (typeof taskId !== "string" || !taskId)
+        throw Error("Invalid task ID.");
+      const task = await assistant.pauseTask(taskId);
+      const listed = await assistant.listTasks().catch(() => null);
+      if (listed) {
+        tasksState = listed.tasks;
+        runtimeMetricsState = listed.metrics;
+      }
+      publish();
+      return task;
+    });
+    win.webContents.ipc.handle("task-resume", async (e, taskId: unknown) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("AI access is disabled for this session.");
+      if (typeof taskId !== "string" || !taskId)
+        throw Error("Invalid task ID.");
+      const task = await assistant.resumeTask(taskId);
+      const listed = await assistant.listTasks().catch(() => null);
+      if (listed) {
+        tasksState = listed.tasks;
+        runtimeMetricsState = listed.metrics;
+      }
+      publish();
+      return task;
+    });
+    win.webContents.ipc.handle("task-cancel", async (e, taskId: unknown) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("AI access is disabled for this session.");
+      if (typeof taskId !== "string" || !taskId)
+        throw Error("Invalid task ID.");
+      const task = await assistant.cancelTask(taskId);
+      const listed = await assistant.listTasks().catch(() => null);
+      if (listed) {
+        tasksState = listed.tasks;
+        runtimeMetricsState = listed.metrics;
+      }
+      publish();
+      return task;
+    });
+    win.webContents.ipc.handle("task-delete", async (e, taskId: unknown) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("AI access is disabled for this session.");
+      if (typeof taskId !== "string" || !taskId)
+        throw Error("Invalid task ID.");
+      const res = await assistant.deleteTask(taskId);
+      taskStore?.deleteTaskCheckpoint(taskId);
+      const listed = await assistant.listTasks().catch(() => null);
+      if (listed) {
+        tasksState = listed.tasks;
+        runtimeMetricsState = listed.metrics;
+      }
+      publish();
+      return res;
+    });
+    win.webContents.ipc.handle(
+      "task-recover",
+      async (e, taskId: unknown, tabId?: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        if (typeof taskId !== "string" || !taskId)
+          throw Error("Invalid task ID.");
+        const targetTab =
+          typeof tabId === "string" && tabId && tabs.has(tabId)
+            ? tabId
+            : tabs.active;
+        const recovered = await assistant.recoverTask(taskId, targetTab);
+        taskStore?.deleteTaskCheckpoint(taskId);
+        const listed = await assistant.listTasks().catch(() => null);
+        if (listed) {
+          tasksState = listed.tasks;
+          runtimeMetricsState = listed.metrics;
+        }
+        publish();
+        return recovered;
+      },
+    );
+    win.webContents.ipc.handle("workflows-list", async (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true)) return [];
+      workflowsState = await assistant.listWorkflows();
+      publish();
+      return workflowsState;
+    });
+    win.webContents.ipc.handle(
+      "workflow-run",
+      async (
+        e,
+        payload: {
+          workflow_id: string;
+          version?: string;
+          inputs?: Record<string, unknown>;
+          authorized_tab_id?: string;
+          execution_mode?: "foreground" | "background";
+          task_owned_tab?: boolean;
+          target_url?: string;
+          opt_in_confirmed?: boolean;
+        },
+      ) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        const targetId =
+          payload?.authorized_tab_id && tabs.has(payload.authorized_tab_id)
+            ? payload.authorized_tab_id
+            : tabs.active;
+        const res = await assistant.runWorkflow({
+          ...payload,
+          authorized_tab_id: payload?.task_owned_tab ? "" : targetId,
+          execution_mode: payload?.execution_mode ?? "background",
+          opt_in_confirmed: payload?.opt_in_confirmed !== false,
+        });
+        const listed = await assistant.listTasks().catch(() => null);
+        if (listed) {
+          tasksState = listed.tasks;
+          runtimeMetricsState = listed.metrics;
+        }
+        publish();
+        return res;
+      },
+    );
+    win.webContents.ipc.handle("schedules-list", async (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true)) return [];
+      schedulesState = await assistant.listSchedules();
+      publish();
+      return schedulesState;
+    });
+    win.webContents.ipc.handle(
+      "schedule-create",
+      async (e, payload: ScheduleCreatePayload) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        const targetId =
+          payload?.authorized_tab_id && tabs.has(payload.authorized_tab_id)
+            ? payload.authorized_tab_id
+            : tabs.active;
+        const created = await assistant.createSchedule({
+          ...payload,
+          authorized_tab_id: payload?.allocate_task_tab ? "" : targetId,
+        });
+        try {
+          taskStore?.saveTaskSchedule(created);
+        } catch {
+          /* Non-persisted unless opt-in is enabled. */
+        }
+        schedulesState = await assistant.listSchedules();
+        publish();
+        return created;
+      },
+    );
+    win.webContents.ipc.handle(
+      "schedule-update",
+      async (e, scheduleId: unknown, patch: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        if (typeof scheduleId !== "string" || !scheduleId)
+          throw Error("Invalid schedule ID.");
+        const updated = await assistant.updateSchedule(
+          scheduleId,
+          (patch || {}) as Record<string, unknown>,
+        );
+        try {
+          taskStore?.saveTaskSchedule(updated);
+        } catch {
+          /* Skip unless opt-in enabled. */
+        }
+        schedulesState = await assistant.listSchedules();
+        publish();
+        return updated;
+      },
+    );
+    win.webContents.ipc.handle(
+      "schedule-delete",
+      async (e, scheduleId: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        if (typeof scheduleId !== "string" || !scheduleId)
+          throw Error("Invalid schedule ID.");
+        const res = await assistant.deleteSchedule(scheduleId);
+        taskStore?.deleteTaskSchedule(scheduleId);
+        schedulesState = await assistant.listSchedules();
+        publish();
+        return res;
+      },
+    );
+    win.webContents.ipc.handle(
+      "task-persistence-configure",
+      (e, enabled: unknown, retentionDays: unknown) => {
+        trusted(e);
+        if (!privacy.permits(profile, "ai", true))
+          throw Error("AI access is disabled for this session.");
+        if (!taskStore) throw Error("Encrypted task repository unavailable.");
+        taskPrefsState = taskStore.configureTaskPersistence(
+          enabled,
+          retentionDays,
+        );
+        if (taskPrefsState.enabled) {
+          for (const sched of schedulesState) {
+            try {
+              taskStore.saveTaskSchedule(sched);
+            } catch {
+              /* Ignore non-local schedules. */
+            }
+          }
+        }
+        publish();
+        return taskPrefsState;
+      },
+    );
+    win.webContents.ipc.handle("task-checkpoints-clear", (e) => {
+      trusted(e);
+      if (!privacy.permits(profile, "ai", true))
+        throw Error("AI access is disabled for this session.");
+      taskStore?.clearTaskCheckpoints();
+      publish();
     });
     win.webContents.ipc.handle("assistant-reset", async (e) => {
       trusted(e);
@@ -636,6 +998,43 @@ else
           });
           assistant.setChannel(channel, broker);
           voice.setChannel(channel);
+          void (async () => {
+            try {
+              if (taskStore && taskStore.taskPrefs().enabled) {
+                const savedCheckpoints = taskStore.listTaskCheckpoints(
+                  Date.now(),
+                  true,
+                );
+                if (savedCheckpoints.length) {
+                  await assistant.restoreCheckpoints(
+                    savedCheckpoints as unknown as Array<
+                      Record<string, unknown>
+                    >,
+                  );
+                }
+                const savedSchedules = taskStore.listTaskSchedules();
+                if (savedSchedules.length) {
+                  schedulesState = await assistant.restoreSchedules(
+                    savedSchedules as unknown as Array<Record<string, unknown>>,
+                  );
+                }
+              }
+              const [wfs, listed, scheds] = await Promise.all([
+                assistant.listWorkflows().catch(() => []),
+                assistant.listTasks().catch(() => null),
+                assistant.listSchedules().catch(() => []),
+              ]);
+              workflowsState = wfs;
+              if (listed) {
+                tasksState = listed.tasks;
+                runtimeMetricsState = listed.metrics;
+              }
+              if (scheds.length) schedulesState = scheds;
+              publish();
+            } catch {
+              /* Ignore startup sync cancellation on shutdown. */
+            }
+          })();
           void voice
             .status()
             .then((st) => {
@@ -681,6 +1080,7 @@ else
           /* leave dirty on disk for recovery */
         }
         repository?.close();
+        taskStore?.close();
         win.destroy();
       });
     });

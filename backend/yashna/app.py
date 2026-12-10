@@ -21,6 +21,19 @@ from .auth import (
     ChannelUnavailableError,
     DesktopChannelAuth,
 )
+from .automation import (
+    ScheduleError,
+    ScheduleManager,
+    ScheduleSubmission,
+    ScheduleUpdate,
+    TaskScheduler,
+    TaskSchedulerError,
+    TaskSubmissionRequest,
+    WorkflowDefinition,
+    WorkflowError,
+    WorkflowRegistry,
+    WorkflowRunSubmission,
+)
 from .commands import (
     ActionNotFoundError,
     ApprovalDecisionSubmission,
@@ -142,13 +155,22 @@ def create_app(
         dispatcher=HttpBrokerDispatcher(),
         local_model=model_provider,
     )
+    resources = active_coordinator.resource_manager
+    workflows = WorkflowRegistry(registry.list_names())
+    scheduler = TaskScheduler(active_coordinator, resources, workflows)
+    active_coordinator.attach_scheduler(scheduler)
+    schedules = ScheduleManager(scheduler, workflows)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        scheduler.ensure_started()
+        schedules.ensure_started()
         logger.info("Backend started")
         try:
             yield
         finally:
+            await schedules.shutdown()
+            await scheduler.shutdown()
             await active_tts.shutdown()
             await active_wake.shutdown()
             await active_voice.shutdown()
@@ -159,6 +181,10 @@ def create_app(
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[HOST, "localhost"])
     app.state.desktop_auth = auth
     app.state.coordinator = active_coordinator
+    app.state.resources = resources
+    app.state.workflows = workflows
+    app.state.scheduler = scheduler
+    app.state.schedules = schedules
     app.state.local_model = model_provider
     app.state.voice_transcriber = active_voice
     app.state.wake_manager = active_wake
@@ -291,7 +317,11 @@ def create_app(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Voice commands are disabled outside the normal window.",
             )
-        return await active_voice.transcribe(submission)
+        resources.set_voice_stage("stt")
+        try:
+            return await active_voice.transcribe(submission)
+        finally:
+            resources.set_voice_stage("idle")
 
     @app.post("/v1/voice/cancel")
     async def voice_cancel(
@@ -349,7 +379,11 @@ def create_app(
                 else float(voice_runtime["volume"]),
             }
         )
-        return await active_tts.synthesize(normalized)
+        resources.set_voice_stage("tts")
+        try:
+            return await active_tts.synthesize(normalized)
+        finally:
+            resources.set_voice_stage("idle")
 
     @app.post("/v1/voice/tts/cancel")
     async def voice_tts_cancel(
@@ -411,7 +445,7 @@ def create_app(
     async def emergency_stop(
         session_id: str = Depends(require_desktop_channel),
     ) -> dict[str, Any]:
-        res = await active_coordinator.emergency_stop(session_id)
+        res = await scheduler.emergency_stop(session_id)
         await active_wake.reset_listening()
         await active_tts.cancel(None)
         return res
@@ -599,5 +633,317 @@ def create_app(
                 for tool in [active_coordinator.registry.get(name)]
             ]
         }
+
+    @app.get("/v1/metrics/runtime")
+    async def runtime_metrics(
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return {
+            **resources.metrics(),
+            "emergency_generation": active_coordinator.emergency_generation,
+            "scheduled_count": len(schedules.list_schedules()),
+        }
+
+    @app.get("/v1/tasks")
+    async def list_tasks(
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return {
+            "tasks": scheduler.list_tasks(session_id=session_id),
+            "metrics": resources.metrics(),
+            "emergency_generation": active_coordinator.emergency_generation,
+        }
+
+    @app.get("/v1/tasks/stream")
+    async def stream_tasks(
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> StreamingResponse:
+        async def task_stream():
+            async for event in scheduler.stream_events():
+                payload = json.dumps(event)
+                yield f"event: task\ndata: {payload}\n\n"
+
+        return StreamingResponse(task_stream(), media_type="text/event-stream")
+
+    @app.get("/v1/tasks/checkpoints/export")
+    async def export_checkpoints(
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return {"checkpoints": scheduler.export_checkpoints(session_id=session_id)}
+
+    @app.post("/v1/tasks/checkpoints/restore")
+    async def restore_checkpoints(
+        payload: dict[str, Any],
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        raw_list = payload.get("checkpoints")
+        if not isinstance(raw_list, list):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="checkpoints list required",
+            )
+        restored = scheduler.restore_checkpoints(raw_list, session_id=session_id)
+        return {
+            "restored": restored,
+            "tasks": scheduler.list_tasks(session_id=session_id),
+        }
+
+    @app.post("/v1/tasks")
+    async def submit_task(
+        submission: TaskSubmissionRequest,
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        expected_session_id = auth.session_id or ""
+        try:
+            return scheduler.submit_task(
+                submission,
+                session_id=session_id,
+                expected_session_id=expected_session_id,
+            )
+        except TaskSchedulerError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.get("/v1/tasks/{task_id}")
+    async def get_task(
+        task_id: str,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        try:
+            return scheduler.get_task(task_id)
+        except (TaskSchedulerError, CommandNotFoundError) as exc:
+            code = getattr(exc, "status_code", status.HTTP_404_NOT_FOUND)
+            raise HTTPException(status_code=code, detail="Task not found") from None
+
+    @app.post("/v1/tasks/{task_id}/attach-tab")
+    async def attach_task_tab(
+        task_id: str,
+        payload: dict[str, Any],
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        tab_id = str(payload.get("tab_id") or "").strip()
+        if not tab_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="tab_id is required"
+            )
+        try:
+            return scheduler.attach_task_tab(
+                task_id, tab_id=tab_id, session_id=session_id
+            )
+        except TaskSchedulerError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.post("/v1/tasks/{task_id}/pause")
+    async def pause_task(
+        task_id: str,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        try:
+            return await scheduler.pause_task(task_id)
+        except (TaskSchedulerError, CommandNotFoundError) as exc:
+            code = getattr(exc, "status_code", status.HTTP_404_NOT_FOUND)
+            raise HTTPException(status_code=code, detail=str(exc)) from None
+
+    @app.post("/v1/tasks/{task_id}/resume")
+    async def resume_task(
+        task_id: str,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        try:
+            return await scheduler.resume_task(task_id)
+        except TaskSchedulerError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+        except CommandValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+        except CommandNotFoundError:
+            raise HTTPException(status_code=404, detail="Task not found") from None
+
+    @app.post("/v1/tasks/{task_id}/recover")
+    async def recover_interrupted_task(
+        task_id: str,
+        payload: dict[str, Any] | None = None,
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        expected_session_id = auth.session_id or ""
+        tab_override = (
+            str(payload.get("authorized_tab_id")).strip()
+            if isinstance(payload, dict) and payload.get("authorized_tab_id")
+            else None
+        )
+        try:
+            return scheduler.resume_interrupted_task(
+                task_id,
+                session_id=session_id,
+                expected_session_id=expected_session_id,
+                authorized_tab_id=tab_override,
+            )
+        except TaskSchedulerError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.post("/v1/tasks/{task_id}/cancel")
+    async def cancel_task(
+        task_id: str,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        try:
+            return await scheduler.cancel_task(task_id)
+        except (TaskSchedulerError, CommandNotFoundError):
+            raise HTTPException(status_code=404, detail="Task not found") from None
+
+    @app.delete("/v1/tasks/{task_id}")
+    async def delete_task(
+        task_id: str,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, bool]:
+        try:
+            return scheduler.delete_task(task_id)
+        except TaskSchedulerError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.get("/v1/workflows")
+    async def list_workflows(
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return {"workflows": workflows.list_workflows()}
+
+    @app.post("/v1/workflows")
+    async def register_workflow(
+        definition: WorkflowDefinition,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        try:
+            saved = workflows.register(definition)
+            return saved.model_dump()
+        except WorkflowError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.post("/v1/workflows/run")
+    async def run_workflow(
+        submission: WorkflowRunSubmission,
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        if not submission.opt_in_confirmed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "OPT_IN_REQUIRED",
+                    "message": "Explicit user opt-in is required to execute a workflow.",
+                },
+            )
+        expected_session_id = auth.session_id or ""
+        try:
+            return scheduler.submit_task(
+                TaskSubmissionRequest(
+                    workflow_id=submission.workflow_id,
+                    workflow_version=submission.version,
+                    inputs=submission.inputs,
+                    authorized_tab_id=submission.authorized_tab_id,
+                    execution_scope=submission.execution_scope,
+                    execution_mode=submission.execution_mode,
+                    priority=submission.priority,
+                    deadline_ms=submission.deadline_ms,
+                    allocate_task_tab=submission.task_owned_tab,
+                    task_owned_tab_id=submission.task_owned_tab_id,
+                    release_task_tab_on_finish=submission.release_task_tab_on_finish,
+                    target_url=submission.target_url,
+                ),
+                session_id=session_id,
+                expected_session_id=expected_session_id,
+            )
+        except TaskSchedulerError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.get("/v1/schedules")
+    async def list_schedules(
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        return {"schedules": schedules.list_schedules()}
+
+    @app.post("/v1/schedules")
+    async def create_schedule(
+        submission: ScheduleSubmission,
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        expected_session_id = auth.session_id or ""
+        try:
+            rec = schedules.create(
+                submission,
+                session_id=session_id,
+                expected_session_id=expected_session_id,
+            )
+            return rec.model_dump()
+        except ScheduleError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.patch("/v1/schedules/{schedule_id}")
+    async def update_schedule(
+        schedule_id: str,
+        patch: ScheduleUpdate,
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        expected_session_id = auth.session_id or ""
+        try:
+            rec = schedules.update(
+                schedule_id,
+                patch,
+                session_id=session_id,
+                expected_session_id=expected_session_id,
+            )
+            return rec.model_dump()
+        except ScheduleError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.delete("/v1/schedules/{schedule_id}")
+    async def delete_schedule(
+        schedule_id: str,
+        _session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, bool]:
+        try:
+            return schedules.delete(schedule_id)
+        except ScheduleError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message},
+            ) from None
+
+    @app.post("/v1/schedules/restore")
+    async def restore_schedules(
+        payload: dict[str, Any],
+        session_id: str = Depends(require_desktop_channel),
+    ) -> dict[str, Any]:
+        raw_list = payload.get("schedules")
+        if not isinstance(raw_list, list):
+            raise HTTPException(status_code=400, detail="schedules list required")
+        restored = schedules.restore_schedules(raw_list, session_id=session_id)
+        return {"restored": restored, "schedules": schedules.list_schedules()}
 
     return app

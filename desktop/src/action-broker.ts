@@ -62,9 +62,12 @@ export interface BrokerReadableTab<TSession extends SessionIdentity> {
 export interface BrokerTabRegistry<TSession extends SessionIdentity> {
   active?: string;
   get(id: unknown): BrokerReadableTab<TSession>;
+  has?(id: unknown): boolean;
   states(): TabState[];
   create?(): string | void;
+  createBackground?(initial?: string, explicitId?: string): string;
   select?(id: unknown): void;
+  close?(id: unknown): void;
 }
 
 export interface BrokerActionRequest {
@@ -111,6 +114,7 @@ interface SingleUseApprovalGrant {
   pageUrl: string;
   sessionId: string;
   expiresAtMs: number;
+  emergencyGeneration: number;
   used: boolean;
   approvedSteps: Map<string, ApprovedActionStepSnapshot>;
   usedSteps: Set<string>;
@@ -257,6 +261,8 @@ function canonicalParameters(
   return JSON.stringify(sorted);
 }
 
+const MAX_TASK_OWNED_TABS = 4;
+
 export class ActionBroker<TSession extends SessionIdentity> {
   private readonly privacy: PrivacyPolicy<TSession>;
   private readonly normalSession: TSession;
@@ -265,6 +271,256 @@ export class ActionBroker<TSession extends SessionIdentity> {
   private readonly isClosing: () => boolean;
   private readonly grants = new Map<string, SingleUseApprovalGrant>();
   private readonly elementBindings = new Map<string, TabElementBindingCache>();
+  private emergencyGeneration = 0;
+  private readonly tabWriteQueues = new Map<string, Promise<void>>();
+  private readonly taskOwnedTabs = new Map<
+    string,
+    { taskId: string; sessionId: string; createdAtMs: number }
+  >();
+
+  getEmergencyGeneration() {
+    return this.emergencyGeneration;
+  }
+
+  listTaskOwnedTabs() {
+    return Array.from(this.taskOwnedTabs.entries()).map(([tabId, meta]) => ({
+      tab_id: tabId,
+      ...meta,
+    }));
+  }
+
+  private async withTabWriteLock<T>(
+    tabId: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.tabWriteQueues.get(tabId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((res) => {
+      release = res;
+    });
+    const tail = prev.catch(() => {}).then(() => next);
+    this.tabWriteQueues.set(tabId, tail);
+    await prev.catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.tabWriteQueues.get(tabId) === tail) {
+        this.tabWriteQueues.delete(tabId);
+      }
+    }
+  }
+
+  async allocateTaskTab(options: {
+    taskId: string;
+    sessionId: string;
+    executionScope: string;
+    emergencyGeneration?: number;
+    initialUrl?: string;
+    allowedOrigins?: string[];
+  }): Promise<{
+    ok: boolean;
+    tab_id?: string;
+    error_code?: string;
+    error_message?: string;
+  }> {
+    if (this.isClosing()) {
+      return {
+        ok: false,
+        error_code: "WINDOW_CLOSING",
+        error_message: "Browser window is closing.",
+      };
+    }
+    if (options.sessionId !== this.sessionId || !this.sessionId) {
+      return {
+        ok: false,
+        error_code: "UNAUTHORIZED_SESSION",
+        error_message: "Browser session identity could not be verified.",
+      };
+    }
+    if (options.executionScope === "private") {
+      return {
+        ok: false,
+        error_code: "PRIVATE_TAB_DENIED",
+        error_message: "Private tabs cannot host AI background tasks.",
+      };
+    }
+    if (options.executionScope !== "normal") {
+      return {
+        ok: false,
+        error_code: "SCOPE_DENIED",
+        error_message: "Only normal browsing scope is permitted.",
+      };
+    }
+    if (
+      typeof options.emergencyGeneration === "number" &&
+      options.emergencyGeneration !== this.emergencyGeneration
+    ) {
+      return {
+        ok: false,
+        error_code: "EMERGENCY_STOPPED",
+        error_message: "Task was invalidated by emergency stop.",
+      };
+    }
+    if (!this.privacy.permits(this.normalSession, "ai", true)) {
+      return {
+        ok: false,
+        error_code: "POLICY_DENIED",
+        error_message: "Privacy policy denied AI background tab allocation.",
+      };
+    }
+    // Prune closed tabs before checking cap
+    for (const tid of Array.from(this.taskOwnedTabs.keys())) {
+      const alive =
+        typeof this.tabs.has === "function"
+          ? this.tabs.has(tid)
+          : this.tabs.states().some((s) => s.id === tid);
+      if (!alive) this.taskOwnedTabs.delete(tid);
+    }
+    if (this.taskOwnedTabs.size >= MAX_TASK_OWNED_TABS) {
+      return {
+        ok: false,
+        error_code: "BACKGROUND_TAB_LIMIT_REACHED",
+        error_message: `Background tab limit (${MAX_TASK_OWNED_TABS}) reached.`,
+      };
+    }
+    if (typeof this.tabs.createBackground !== "function") {
+      return {
+        ok: false,
+        error_code: "TAB_UNAVAILABLE",
+        error_message: "Background tab allocation is unavailable.",
+      };
+    }
+    let cleanUrl = "";
+    if (options.initialUrl) {
+      try {
+        const parsed = sanitizeHttpUrl(options.initialUrl, false);
+        const orig = parsed.origin.toLowerCase();
+        if (
+          !orig.startsWith("http://127.0.0.1") &&
+          !orig.startsWith("http://localhost")
+        ) {
+          return {
+            ok: false,
+            error_code: "SCHEDULE_ORIGIN_RESTRICTED",
+            error_message:
+              "Automated background tab initialization is restricted to the controlled local acceptance portal.",
+          };
+        }
+        if (
+          Array.isArray(options.allowedOrigins) &&
+          options.allowedOrigins.length > 0
+        ) {
+          const allowed = options.allowedOrigins.some((pat) => {
+            const p = pat.replace(/\/$/, "").replace(/:\*$/, "").toLowerCase();
+            return orig === p || orig.startsWith(p + ":");
+          });
+          if (!allowed) {
+            return {
+              ok: false,
+              error_code: "ORIGIN_MISMATCH",
+              error_message: "Initial URL origin is not allowed for this task.",
+            };
+          }
+        }
+        cleanUrl = options.initialUrl;
+      } catch {
+        return {
+          ok: false,
+          error_code: "INVALID_URL",
+          error_message: "Invalid initial URL for background task tab.",
+        };
+      }
+    }
+
+    const tabId = this.tabs.createBackground(cleanUrl || undefined);
+    this.taskOwnedTabs.set(tabId, {
+      taskId: options.taskId,
+      sessionId: options.sessionId,
+      createdAtMs: Date.now(),
+    });
+    if (cleanUrl) {
+      try {
+        const bgTab = this.tabs.get(tabId);
+        if (typeof bgTab.navigateVerified === "function") {
+          const navRes = await bgTab.navigateVerified(
+            this.normalSession,
+            cleanUrl,
+          );
+          if (!navRes.ok) {
+            this.releaseTaskTab(tabId, options.taskId, options.sessionId);
+            return {
+              ok: false,
+              error_code: navRes.errorCode || "NAVIGATION_FAILED",
+              error_message:
+                navRes.errorMessage || "Background portal navigation failed.",
+            };
+          }
+        }
+      } catch {
+        this.releaseTaskTab(tabId, options.taskId, options.sessionId);
+        return {
+          ok: false,
+          error_code: "TAB_UNAVAILABLE",
+          error_message: "Could not initialize background task tab.",
+        };
+      }
+    }
+    return { ok: true, tab_id: tabId };
+  }
+
+  releaseTaskTab(
+    tabId: string,
+    taskId: string,
+    sessionId: string,
+  ): {
+    ok: boolean;
+    closed: boolean;
+    error_code?: string;
+    error_message?: string;
+  } {
+    if (sessionId !== this.sessionId || !this.sessionId) {
+      return {
+        ok: false,
+        closed: false,
+        error_code: "UNAUTHORIZED_SESSION",
+        error_message: "Session verification failed.",
+      };
+    }
+    const owned = this.taskOwnedTabs.get(tabId);
+    if (!owned) {
+      return {
+        ok: false,
+        closed: false,
+        error_code: "USER_TAB_PROTECTED",
+        error_message:
+          "User-created tabs cannot be closed automatically by tasks.",
+      };
+    }
+    if (owned.taskId !== taskId || owned.sessionId !== sessionId) {
+      return {
+        ok: false,
+        closed: false,
+        error_code: "UNAUTHORIZED_TAB",
+        error_message: "Task does not own this browser tab.",
+      };
+    }
+    this.taskOwnedTabs.delete(tabId);
+    this.elementBindings.delete(tabId);
+    if (this.tabs.active === tabId) {
+      // If user clicked into the tab intentionally to inspect it, preserve it safely
+      return { ok: true, closed: false };
+    }
+    if (typeof this.tabs.close === "function") {
+      try {
+        this.tabs.close(tabId);
+        return { ok: true, closed: true };
+      } catch {
+        return { ok: true, closed: false };
+      }
+    }
+    return { ok: true, closed: false };
+  }
 
   constructor(options: {
     privacy: PrivacyPolicy<TSession>;
@@ -333,6 +589,7 @@ export class ActionBroker<TSession extends SessionIdentity> {
       pageUrl: proposal.page_url,
       sessionId: proposal.session_id,
       expiresAtMs,
+      emergencyGeneration: this.emergencyGeneration,
       used: false,
       approvedSteps: approvedStepsMap,
       usedSteps: new Set<string>(),
@@ -354,12 +611,32 @@ export class ActionBroker<TSession extends SessionIdentity> {
   }
 
   revokeAllApprovals() {
+    this.emergencyGeneration += 1;
     for (const grant of this.grants.values()) {
       grant.used = true;
     }
   }
 
   async execute(
+    action: BrokerActionRequest,
+    signal?: AbortSignal,
+  ): Promise<BrokerActionResult> {
+    if (
+      action &&
+      typeof action === "object" &&
+      typeof action.tab_id === "string" &&
+      action.tab_id &&
+      typeof action.capability === "string" &&
+      USER_ACTION_CAPABILITIES.has(action.capability)
+    ) {
+      return this.withTabWriteLock(action.tab_id, () =>
+        this.executeUnlocked(action, signal),
+      );
+    }
+    return this.executeUnlocked(action, signal);
+  }
+
+  private async executeUnlocked(
     action: BrokerActionRequest,
     signal?: AbortSignal,
   ): Promise<BrokerActionResult> {
@@ -440,6 +717,19 @@ export class ActionBroker<TSession extends SessionIdentity> {
             "Action approval is single-use and has already been consumed.",
           );
         }
+        if (grant.emergencyGeneration !== this.emergencyGeneration) {
+          grant.used = true;
+          return fail(
+            "EMERGENCY_STOPPED",
+            "User approval was revoked by Emergency Stop.",
+          );
+        }
+        if (grant.used) {
+          return fail(
+            "APPROVAL_REPLAYED",
+            "Action approval is single-use and has already been consumed.",
+          );
+        }
         const stepId =
           typeof action.step_id === "string" && action.step_id
             ? action.step_id
@@ -500,6 +790,12 @@ export class ActionBroker<TSession extends SessionIdentity> {
         }
         // Consume immediately before revalidation/execution to prevent replay.
         grant.used = true;
+        if (grant.emergencyGeneration !== this.emergencyGeneration) {
+          return fail(
+            "EMERGENCY_STOPPED",
+            "User approval was revoked by Emergency Stop.",
+          );
+        }
         if (Date.now() > grant.expiresAtMs) {
           return fail(
             "APPROVAL_EXPIRED",

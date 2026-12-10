@@ -10,12 +10,18 @@ export interface TabState {
 }
 export type AssistantTaskState =
   | "PENDING"
+  | "QUEUED"
   | "ROUTING"
   | "PLANNING"
   | "VALIDATING"
   | "AWAITING_APPROVAL"
+  | "WAITING_FOR_USER"
   | "EXECUTING"
+  | "RUNNING"
+  | "VERIFYING"
+  | "PAUSED"
   | "COMPLETED"
+  | "INTERRUPTED"
   | "UNCERTAIN"
   | "FAILED"
   | "REJECTED"
@@ -126,6 +132,7 @@ export interface BrowserContextSnapshot {
 }
 export interface AssistantCommandResult {
   command_id: string;
+  task_id?: string | null;
   conversation_id?: string | null;
   state: AssistantTaskState;
   outcome_status?:
@@ -135,7 +142,8 @@ export interface AssistantCommandResult {
     | "uncertain"
     | "rejected"
     | "cancelled"
-    | "timed_out";
+    | "timed_out"
+    | "interrupted";
   capability: string | null;
   intent_source?: "deterministic" | "local_model" | "explicit" | null;
   interpretation?: string | null;
@@ -143,6 +151,20 @@ export interface AssistantCommandResult {
   model_latency_ms?: number | null;
   authorized_tab_id: string;
   execution_scope: string;
+  execution_mode?: "foreground" | "background";
+  priority?: number;
+  workflow_id?: string | null;
+  workflow_version?: string | null;
+  schedule_id?: string | null;
+  task_owned_tab_id?: string | null;
+  emergency_generation?: number;
+  paused_at_step_id?: string | null;
+  completed_step_ids?: string[];
+  dispatched_side_effect?: boolean;
+  recoverable?: boolean;
+  target_origin?: string;
+  target_url?: string;
+  target_title?: string;
   steps?: AssistantPlanStepResult[];
   proposal?: ActionProposalSnapshot | null;
   output?: AssistantTitleOutput | Record<string, unknown> | null;
@@ -152,6 +174,91 @@ export interface AssistantCommandResult {
   started_at: string;
   finished_at?: string | null;
   duration_ms?: number | null;
+}
+export interface WorkflowSummarySnapshot {
+  workflow_id: string;
+  version: string;
+  compatible_min_version: string;
+  name: string;
+  description: string;
+  allowed_origins: string[];
+  read_only: boolean;
+  required_capabilities: string[];
+  input_schema: Array<{
+    name: string;
+    param_type: "string" | "int" | "bool";
+    required: boolean;
+    default?: string | number | boolean | null;
+    description?: string;
+  }>;
+}
+export interface ScheduleSummarySnapshot {
+  schedule_id: string;
+  name: string;
+  workflow_id: string;
+  workflow_version: string;
+  authorized_tab_id: string;
+  allowed_origin: string;
+  schedule_kind: "once" | "interval" | "daily";
+  run_at?: string | null;
+  interval_seconds?: number | null;
+  daily_time?: string | null;
+  timezone_name?: string;
+  missed_run_policy: "skip" | "run_once";
+  enabled: boolean;
+  halted_by_emergency?: boolean;
+  runtime_active_only: true;
+  next_run_at?: string | null;
+  last_run_at?: string | null;
+  last_status?: string;
+  run_count?: number;
+  missed_skipped_count?: number;
+  allocate_task_tab?: boolean;
+  target_url?: string | null;
+}
+export interface TaskSubmitPayload {
+  instruction?: string;
+  workflow_id?: string;
+  workflow_version?: string;
+  inputs?: Record<string, unknown>;
+  authorized_tab_id?: string;
+  execution_mode?: "foreground" | "background";
+  priority?: number;
+  deadline_ms?: number;
+  allocate_task_tab?: boolean;
+  target_url?: string;
+  depends_on_task_ids?: string[];
+}
+export interface ScheduleCreatePayload {
+  name: string;
+  workflow_id: string;
+  authorized_tab_id?: string;
+  allowed_origin: string;
+  schedule_kind: "once" | "interval" | "daily";
+  run_at?: string;
+  interval_seconds?: number;
+  daily_time?: string;
+  missed_run_policy?: "skip" | "run_once";
+  enabled?: boolean;
+  allocate_task_tab?: boolean;
+  target_url?: string;
+}
+export interface TaskPersistencePrefsSnapshot {
+  enabled: boolean;
+  retentionDays: number;
+}
+export interface RuntimeMetricsSnapshot {
+  max_concurrent_tasks: number;
+  active_tasks: number;
+  active_readonly: number;
+  active_ollama: number;
+  queued_tasks: number;
+  voice_stage: string;
+  constrained: boolean;
+  busy_tab_locks: number;
+  process_rss_mb: number;
+  emergency_generation?: number;
+  scheduled_count?: number;
 }
 export interface LocalModelStatus {
   provider: string;
@@ -286,6 +393,11 @@ export interface Snapshot {
   assistantReady?: boolean;
   localModel?: LocalModelStatus;
   assistant?: AssistantCommandResult | null;
+  tasks?: AssistantCommandResult[];
+  workflows?: WorkflowSummarySnapshot[];
+  schedules?: ScheduleSummarySnapshot[];
+  runtimeMetrics?: RuntimeMetricsSnapshot | null;
+  taskPrefs?: TaskPersistencePrefsSnapshot | null;
   voiceReady?: boolean;
   voiceStatus?: VoiceStatus | null;
   storageProblem?: boolean;
@@ -315,8 +427,44 @@ export interface Bridge {
   emergencyStopAssistant?(): Promise<{
     stopped_command_ids: string[];
     uncertain_command_ids: string[];
+    emergency_generation?: number;
   }>;
   resetAssistant?(): Promise<void>;
+  listTasks?(): Promise<{
+    tasks: AssistantCommandResult[];
+    metrics: RuntimeMetricsSnapshot;
+  }>;
+  submitTask?(payload: TaskSubmitPayload): Promise<AssistantCommandResult>;
+  pauseTask?(taskId: string): Promise<AssistantCommandResult>;
+  resumeTask?(taskId: string): Promise<AssistantCommandResult>;
+  cancelTask?(taskId: string): Promise<AssistantCommandResult>;
+  deleteTask?(taskId: string): Promise<{ deleted: boolean }>;
+  recoverTask?(taskId: string, tabId?: string): Promise<AssistantCommandResult>;
+  listWorkflows?(): Promise<WorkflowSummarySnapshot[]>;
+  runWorkflow?(payload: {
+    workflow_id: string;
+    version?: string;
+    inputs?: Record<string, unknown>;
+    authorized_tab_id?: string;
+    execution_mode?: "foreground" | "background";
+    task_owned_tab?: boolean;
+    target_url?: string;
+    opt_in_confirmed?: boolean;
+  }): Promise<AssistantCommandResult>;
+  listSchedules?(): Promise<ScheduleSummarySnapshot[]>;
+  createSchedule?(
+    payload: ScheduleCreatePayload,
+  ): Promise<ScheduleSummarySnapshot>;
+  updateSchedule?(
+    scheduleId: string,
+    patch: Record<string, unknown>,
+  ): Promise<ScheduleSummarySnapshot>;
+  deleteSchedule?(scheduleId: string): Promise<{ deleted: boolean }>;
+  configureTaskPersistence?(
+    enabled: boolean,
+    retentionDays: number,
+  ): Promise<TaskPersistencePrefsSnapshot>;
+  clearTaskCheckpoints?(): Promise<void>;
   voiceStatus?(): Promise<VoiceStatus | null>;
   updateVoiceSettings?(
     update: VoiceSettingsUpdatePayload,
